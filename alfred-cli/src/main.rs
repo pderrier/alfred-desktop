@@ -83,6 +83,18 @@ mod llm_backend;
 mod openai_client;
 #[path = "../../src-tauri/src/chat_wizard.rs"]
 mod chat_wizard;
+#[path = "../../src-tauri/src/run_narrator.rs"]
+mod run_narrator;
+#[path = "../../src-tauri/src/services/signal_accuracy.rs"]
+mod signal_accuracy;
+#[path = "../../src-tauri/src/services/llm_post_processing.rs"]
+mod llm_post_processing;
+#[path = "../../src-tauri/src/services/force_reanalyse.rs"]
+mod force_reanalyse;
+#[path = "../../src-tauri/src/services/run_deletion.rs"]
+mod run_deletion;
+#[path = "../../src-tauri/src/services/macro_briefing.rs"]
+mod macro_briefing;
 
 use std::env;
 

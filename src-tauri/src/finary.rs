@@ -325,26 +325,38 @@ fn fetch_finary_snapshot_with_token(token: &str) -> Result<Value> {
         .map_err(|e| anyhow!("finary_securities_fetch_failed:{e}"))?;
     let holdings = finary_api_get("/users/me/holdings_accounts", token).unwrap_or_else(|_| json!({}));
     let transactions = finary_api_get("/users/me/transactions", token).unwrap_or_else(|_| json!({}));
-    let orders = match finary_api_get("/users/me/orders", token) {
-        Ok(payload) => {
-            let count = payload.get("result")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            if count == 0 {
-                eprintln!("[finary] /users/me/orders returned 0 items (keys: {:?})",
-                    payload.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default());
-            }
-            payload
-        }
-        Err(e) => {
-            eprintln!("[finary] /users/me/orders failed: {e} — trying /users/me/securities_orders");
-            finary_api_get("/users/me/securities_orders", token).unwrap_or_else(|e2| {
-                eprintln!("[finary] /users/me/securities_orders also failed: {e2}");
-                json!({})
-            })
-        }
-    };
+    // Securities orders/trades. The legacy `/users/me/orders` and
+    // `/users/me/securities_orders` endpoints were removed from the Finary API
+    // (both now 404 — confirmed absent from the current API surface via the
+    // maintained community clients lasconic/finary_uapi + lasconic/openapi-finary
+    // and the abrisse/finary gem). The securities trade history now lives under
+    // the portfolio surface at `/users/me/portfolio/investments/transactions`,
+    // which returns the same `{ "result": [...] }` envelope every other Finary
+    // endpoint uses, with trade-like rows (`transaction_type`, `display_name`,
+    // `date`, `value`, `currency`) — the exact shape
+    // `native_collection::extract_result_list` and `home-recent-trades.js`
+    // already consume, so no extra mapping is needed.
+    //
+    // UNVERIFIED-AGAINST-LIVE (2026-09-20): the endpoint path is corroborated by
+    // three independent maintained sources, but this exact call has NOT yet been
+    // exercised against a live Finary session (no session token was available on
+    // the build host). If Finary paginates or wraps the array differently, the
+    // graceful-empty fallback below keeps the rest of the snapshot intact.
+    // To confirm: capture the request app.finary.com issues for the investment
+    // transactions view in browser devtools (Network tab) and check the path +
+    // that the response body is `{ "result": [ {transaction_type, display_name,
+    // date, value, currency, ...}, ... ] }`. Remove this notice once verified.
+    let orders = finary_api_get("/users/me/portfolio/investments/transactions", token)
+        .unwrap_or_else(|e| {
+            eprintln!("[finary] /users/me/portfolio/investments/transactions failed: {e}");
+            json!({})
+        });
+    if orders.get("result").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) == 0 {
+        eprintln!(
+            "[finary] /users/me/portfolio/investments/transactions returned 0 items (keys: {:?})",
+            orders.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default()
+        );
+    }
 
     // Use the JS mapper logic replicated in Rust via the snapshot mapper
     Ok(json!({

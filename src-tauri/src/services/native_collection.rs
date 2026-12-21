@@ -1797,6 +1797,8 @@ fn build_cash_mapping_with_links(
     }
 
     struct HoldingsEntry {
+        /// Position in `entries` — the identity used by `matched_cash_indices`.
+        idx: usize,
         name: String,
         slug: String,
         connection_id: Option<i64>,
@@ -1808,7 +1810,7 @@ fn build_cash_mapping_with_links(
 
     // Parse all holdings accounts
     let mut entries: Vec<HoldingsEntry> = Vec::new();
-    for acct in holdings_accounts {
+    for (idx, acct) in holdings_accounts.iter().enumerate() {
         let name = acct.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let connection_id = acct.get("connection_id")
             .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
@@ -1845,17 +1847,23 @@ fn build_cash_mapping_with_links(
             })
             .sum();
         let slug = acct.get("slug").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        entries.push(HoldingsEntry { name, slug, connection_id, correlation_id, institution_name, securities_count, fiats_sum });
+        entries.push(HoldingsEntry { idx, name, slug, connection_id, correlation_id, institution_name, securities_count, fiats_sum });
     }
 
-    // Classify into investment vs cash accounts
+    // Classify into investment vs cash accounts.
+    // `cash_entries` (funded) feed the auto-pairing heuristics; a saved link
+    // resolves against EVERY non-investment account (`link_targets`): a cash
+    // account the user linked stays linked when its balance is 0.00 € — that
+    // is a known balance, not a missing account (prod 2026-12: the PEA-PME's
+    // linked 'Compte espèce PEA' at 0.00 € sent it back to the wizard).
     let investment_entries: Vec<&HoldingsEntry> = entries.iter().filter(|e| e.securities_count > 0).collect();
-    let cash_entries: Vec<&HoldingsEntry> = entries.iter().filter(|e| e.fiats_sum > 0.0 && e.securities_count == 0).collect();
+    let link_targets: Vec<&HoldingsEntry> = entries.iter().filter(|e| e.securities_count == 0).collect();
+    let cash_entries: Vec<&HoldingsEntry> = link_targets.iter().copied().filter(|e| e.fiats_sum > 0.0).collect();
 
     // Build name → entries and slug → entry lookups for saved links resolution.
     let mut cash_by_name: HashMap<String, Vec<&HoldingsEntry>> = HashMap::new();
     let mut cash_by_slug: HashMap<String, &HoldingsEntry> = HashMap::new();
-    for e in &cash_entries {
+    for e in &link_targets {
         cash_by_name.entry(e.name.clone()).or_default().push(*e);
         // Also insert with compound key for explicit disambiguation
         let compound = format!("{}::{}", e.institution_name, e.name);
@@ -1919,13 +1927,12 @@ fn build_cash_mapping_with_links(
                         } else {
                             cands.iter().collect()
                         };
-                        let pool = if same_conn.is_empty() { cands.iter().collect::<Vec<_>>() } else { same_conn };
+                        let mut pool = if same_conn.is_empty() { cands.iter().collect::<Vec<_>>() } else { same_conn };
+                        // Among same-named accounts prefer a funded one (stable
+                        // sort keeps Finary order within each group).
+                        pool.sort_by_key(|c| c.fiats_sum <= 0.0);
                         pool.iter()
-                            .find(|c| {
-                                cash_entries.iter().position(|e| std::ptr::eq(*e, ***c))
-                                    .map(|idx| !matched_cash_indices.contains(&idx))
-                                    .unwrap_or(true)
-                            })
+                            .find(|c| !matched_cash_indices.contains(&c.idx))
                             .copied()
                             .copied()
                     }
@@ -1933,12 +1940,15 @@ fn build_cash_mapping_with_links(
             };
             if let Some(cash_entry) = cash_entry {
                 result.insert(inv.name.clone(), cash_entry.fiats_sum);
-                if let Some(idx) = cash_entries.iter().position(|e| std::ptr::eq(*e, cash_entry)) {
-                    matched_cash_indices.insert(idx);
-                }
+                matched_cash_indices.insert(cash_entry.idx);
                 crate::debug_log(&format!(
                     "finary_cash_mapping: matched '{}' (conn={:?}) → cash {:.2} (user preference → '{}', slug='{}', cash conn={:?})",
                     inv.name, inv.connection_id, cash_entry.fiats_sum, cash_ref, cash_entry.slug, cash_entry.connection_id
+                ));
+            } else {
+                crate::debug_log(&format!(
+                    "finary_cash_mapping: saved link '{}' → '{}' matches no account in this snapshot (deleted or renamed in Finary?) — ignoring it, falling back to auto-pairing",
+                    inv.name, cash_ref
                 ));
             }
         }
@@ -1955,12 +1965,12 @@ fn build_cash_mapping_with_links(
             inv_by_conn.entry(cid).or_default().push(inv);
         }
     }
-    for (idx, ce) in cash_entries.iter().enumerate() {
-        if matched_cash_indices.contains(&idx) {
+    for ce in &cash_entries {
+        if matched_cash_indices.contains(&ce.idx) {
             continue; // Already matched via saved preferences
         }
         if let Some(cid) = ce.connection_id {
-            cash_by_conn.entry(cid).or_default().push((idx, ce));
+            cash_by_conn.entry(cid).or_default().push((ce.idx, ce));
         }
     }
 
@@ -2019,9 +2029,9 @@ fn build_cash_mapping_with_links(
             .filter(|inv| !result.contains_key(&inv.name))
             .copied()
             .collect();
-        let unmatched_cash: Vec<(usize, &HoldingsEntry)> = cash_entries.iter().enumerate()
-            .filter(|(idx, _)| !matched_cash_indices.contains(idx))
-            .map(|(idx, e)| (idx, *e))
+        let unmatched_cash: Vec<(usize, &HoldingsEntry)> = cash_entries.iter()
+            .filter(|e| !matched_cash_indices.contains(&e.idx))
+            .map(|e| (e.idx, *e))
             .collect();
 
         for inv in &unmatched_invs {
@@ -2066,9 +2076,9 @@ fn build_cash_mapping_with_links(
             .filter(|inv| !result.contains_key(&inv.name))
             .copied()
             .collect();
-        let unmatched_cash: Vec<(usize, &HoldingsEntry)> = cash_entries.iter().enumerate()
-            .filter(|(idx, _)| !matched_cash_indices.contains(idx))
-            .map(|(idx, e)| (idx, *e))
+        let unmatched_cash: Vec<(usize, &HoldingsEntry)> = cash_entries.iter()
+            .filter(|e| !matched_cash_indices.contains(&e.idx))
+            .map(|e| (e.idx, *e))
             .collect();
         if !unmatched_invs.is_empty() && !unmatched_cash.is_empty() {
             let inv_json: Vec<Value> = unmatched_invs.iter().map(|e| json!({
@@ -2096,8 +2106,8 @@ fn build_cash_mapping_with_links(
     }
 
     // Log unmatched cash accounts
-    for (idx, ce) in cash_entries.iter().enumerate() {
-        if !matched_cash_indices.contains(&idx) {
+    for ce in &cash_entries {
+        if !matched_cash_indices.contains(&ce.idx) {
             crate::debug_log(&format!(
                 "finary_cash_mapping: unmatched cash account '{}' ({:.2}€, connection_id={:?})",
                 ce.name, ce.fiats_sum, ce.connection_id
@@ -4340,6 +4350,63 @@ mod tests {
             result.mapping.get("Plan d'Epargne en Actions PME").copied(), Some(0.82),
             "PEA-PME should match slug espece-pea-b (0.82€)"
         );
+    }
+
+    /// Finary-shaped account for the saved-link tests: EUR fiats entry is
+    /// always present (a zero-balance cash account reports `current_value: 0`).
+    fn finary_account(name: &str, slug: &str, conn: i64, secs: usize, fiats: f64) -> Value {
+        let securities_arr: Vec<Value> = (0..secs).map(|_| json!({"symbol": "X"})).collect();
+        json!({"name": name, "slug": slug, "connection_id": conn,
+               "securities": securities_arr,
+               "fiats": [{"current_value": fiats, "currency": {"code": "EUR"}}],
+               "institution": {"name": "CA"}})
+    }
+
+    #[test]
+    fn build_cash_mapping_saved_slug_link_to_zero_balance_cash_still_matches() {
+        use std::collections::HashMap;
+        // Prod 2026-12 (conn REDACTED): the PEA-PME's saved link points at
+        // 'Compte espèce PEA' whose balance is now 0.00 €. The link must still
+        // resolve — 0.00 is a known balance — and the PEA-PME must not be
+        // handed back to the wizard.
+        let accounts = vec![
+            finary_account("Plan Epargne en Action", "pea-main", REDACTED, 28, 0.0),
+            finary_account("Plan d'Epargne en Actions PME", "pea-pme", REDACTED, 4, 0.0),
+            finary_account("Compte espèce PEA", "compte-espece-pea-main", REDACTED, 0, 412.5),
+            finary_account("Compte espèce PEA", "compte-espece-pea-REDACTED", REDACTED, 0, 0.0),
+            finary_account("Livret A", "livret-a", REDACTED, 0, 1200.0),
+            finary_account("Compte chèque", "compte-cheque", REDACTED, 0, 830.0),
+        ];
+        let mut saved_links = HashMap::new();
+        saved_links.insert("Plan Epargne en Action".to_string(), "compte-espece-pea-main".to_string());
+        saved_links.insert(
+            "Plan d'Epargne en Actions PME".to_string(),
+            "compte-espece-pea-REDACTED".to_string(),
+        );
+        let result = build_cash_mapping_with_links(&accounts, &saved_links);
+        assert_eq!(result.mapping.get("Plan d'Epargne en Actions PME").copied(), Some(0.0));
+        assert_eq!(result.mapping.get("Plan Epargne en Action").copied(), Some(412.5));
+        let flagged = serde_json::to_string(&result.ambiguous_groups).unwrap();
+        assert!(
+            !flagged.contains("Plan d'Epargne en Actions PME") && !flagged.contains("Plan Epargne en Action"),
+            "linked investment accounts must not be flagged for the wizard: {flagged}"
+        );
+    }
+
+    #[test]
+    fn build_cash_mapping_saved_link_to_vanished_account_falls_back_to_heuristics() {
+        use std::collections::HashMap;
+        // The linked cash account no longer exists in the snapshot: the link
+        // is dropped (logged) and the 1:1 connection heuristic applies.
+        let accounts = vec![
+            finary_account("PEA", "pea", 7, 10, 0.0),
+            finary_account("Compte espèce PEA", "espece-new", 7, 0, 50.0),
+        ];
+        let mut saved_links = HashMap::new();
+        saved_links.insert("PEA".to_string(), "espece-deleted".to_string());
+        let result = build_cash_mapping_with_links(&accounts, &saved_links);
+        assert_eq!(result.mapping.get("PEA").copied(), Some(50.0));
+        assert!(result.ambiguous_groups.is_empty());
     }
 
     // ── P0-77 hotfix v0.4.3 — compute_generic_tickers_at_risk ─────────

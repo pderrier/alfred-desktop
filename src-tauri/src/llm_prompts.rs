@@ -24,7 +24,7 @@ pub(crate) const TARGET_WEIGHT_PCT_SCHEMA_LINE: &str =
 // opportunity that is not necessarily valid. The line analysis must VALIDATE
 // or REJECT that proposal — it does not pretend the ticker is held (no PRU/PV,
 // no "renforcer/alléger"). The verdict vocabulary below is the single source
-// of truth shared by ALL line-prompt builders (codex / native / native-oauth /
+// of truth shared by ALL line-prompt builders (codex / native /
 // repair) so the three LLM modes render identically — see
 // `docs/llm-mode-parity-contract.md` and the parity test
 // `watchlist_verdict_schema_parity_across_line_builders`.
@@ -61,7 +61,7 @@ pub(crate) const WATCHLIST_ACTION_RULE_LINE: &str =
 /// Per-line schema fragments that differ between a held position and a
 /// watchlist proposal. Computed once from `is_watchlist` and threaded into
 /// every line-prompt builder so the watchlist verdict frame renders
-/// identically across codex / native / native-oauth / repair.
+/// identically across codex / native / repair.
 ///
 /// `held` mirrors the legacy held-position schema verbatim — extending the
 /// frame here must never change what a held line sees (parity guard).
@@ -409,7 +409,7 @@ pub(crate) fn build_line_analysis_prompt(
     // cutoff). When the block is empty, we also skip the INSTRUCTIONS
     // reference sentence to avoid pointing the LLM at a missing section.
     // Re-uses the same helper as `build_native_line_prompt` to satisfy
-    // BINDING `product_llm_mode_parity_2026_04` — all 3 LLM modes must
+    // BINDING `product_llm_mode_parity_2026_04` — both LLM modes must
     // see identical calibration rendering.
     let section_calibration: String = calibration_stats
         .map(build_conviction_calibration_section)
@@ -430,7 +430,7 @@ pub(crate) fn build_line_analysis_prompt(
 
     // Watchlist Curation v2 (D1): swap the verdict vocabulary + schema for
     // watchlist proposals. Single source via `LineSchemaFrame` so codex /
-    // native / native-oauth / repair stay byte-identical for the same line.
+    // native / repair stay byte-identical for the same line.
     let frame = LineSchemaFrame::for_line(is_watchlist);
     let watchlist_framing = if frame.framing_intro.is_empty() {
         String::new()
@@ -853,7 +853,7 @@ fn build_sector_cot_section(sector_cot: Option<&Value>) -> String {
 }
 
 /// Render the TECHNIQUE section consumed by all 4 prompt builders (codex
-/// MCP / native / native-oauth / repair). Output is identical across modes
+/// MCP / native / repair). Output is identical across modes
 /// (BINDING parity contract).
 ///
 /// Input is the `technical_snapshot` envelope as returned by the VPS
@@ -1156,7 +1156,7 @@ pub(crate) fn build_conviction_calibration_section(
 // (those tickers don't exist in `run_state` yet — they're the output, not
 // the input). Injecting an empty TECHNIQUE section here would only add a
 // "non disponible" line that the model can't act on. The 4 BINDING parity
-// builders (codex line / native line / native-oauth line / repair) all
+// builders (codex line / native line / repair) all
 // inject TECHNIQUE; watchlist is a 5th builder operating at a different
 // level and is exempt.
 
@@ -1949,7 +1949,7 @@ mod tests {
     // ── Parity test — all 4 builders inject the same TECHNIQUE section ──
     //
     // BINDING contract from docs/llm-mode-parity-contract.md : codex MCP /
-    // native / native-oauth (which share build_native_line_prompt) / repair
+    // native (build_native_line_prompt) / repair
     // must render TECHNIQUE identically for the same line_data. This test
     // calls all 4 builders with a fixed snapshot and asserts every line of
     // build_technical_section(snap) appears verbatim in each prompt.
@@ -2002,7 +2002,7 @@ mod tests {
             );
         }
 
-        // 3 + 4. native and native-oauth both go through build_native_line_prompt.
+        // 3 + 4. native goes through build_native_line_prompt.
         // It receives a different envelope shape (line_data flattened by
         // tool_get_line_data) — `market_data` instead of `market`, but
         // `technical_snapshot` keeps the same key. Build that envelope here.
@@ -2187,7 +2187,7 @@ mod tests {
 
     // ── P1-59 follow-up: parity for the 2 OTHER line-prompt builders ──
     //
-    // BINDING `product_llm_mode_parity_2026_04` — all 3 LLM modes must
+    // BINDING `product_llm_mode_parity_2026_04` — both LLM modes must
     // see identical calibration content. The native builder was wired
     // in the first P1-59 pass; these tests pin the codex (`build_line_analysis_prompt`)
     // and repair (`build_repair_prompt`) paths against the same helper.

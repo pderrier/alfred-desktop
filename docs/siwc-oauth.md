@@ -3,7 +3,7 @@
 Status: implemented 2026-12-21, not released, not yet validated live. OpenAI source of truth: https://developers.openai.com/siwc/llms-full.txt (open-source "ChatGPT plan usage" flow).
 
 ## What it is
-Alfred's own OAuth client for the `native` LLM backend. Inference draws on the user's ChatGPT plan (Plus/Pro) as **Alfred's own app** (ChatGPT Settings → Usage → App limits) instead of the Codex CLI login. The `codex` and `native-oauth` modes are untouched.
+Alfred's own OAuth client for the `native` LLM backend. Inference draws on the user's ChatGPT plan (Plus/Pro) as **Alfred's own app** (ChatGPT Settings → Usage → App limits) instead of the Codex CLI login. The `codex` mode is untouched (`native-oauth` was removed 2026-12-21; a persisted value migrates to `codex`).
 
 Auth source rule (`openai_client::resolve_native_auth`): ChatGPT while `registration.active` (set by a successful sign-in, cleared only by an explicit sign-out), else the API key. A ChatGPT failure (expired session, plan usage declined, usage limit) is an error — **never a silent switch to the API key** (docs: "OpenAI does not silently switch the request to another billing path").
 
@@ -18,7 +18,8 @@ Auth source rule (`openai_client::resolve_native_auth`): ChatGPT while `registra
 | `openai_client.rs` | `BearerSource` (API key / ChatGPT), SIWC request body, stateless tool loop, error mapping, `/v1/models` catalog |
 | `command_handlers.rs` + `main.rs` | `chatgpt_auth_status_local`, `chatgpt_login_local`, `chatgpt_logout_local` (bridge actions `chatgpt:auth-status-local` / `chatgpt:login-local` / `chatgpt:logout-local`) |
 | `test_http.rs` (tests only) | scripted 127.0.0.1 HTTP server: mock auth server, recorded SSE |
-| `../src/desktop-shell/chatgpt-auth-view.js` | pure view-model + French copy, used by `app.js` (Settings → LLM Backend) and `app-bootstrap.js` (splash) |
+| `../src/desktop-shell/chatgpt-auth-view.js` | pure view-model + French copy, used by `app.js` (Settings → Connexion à OpenAI) and `app-bootstrap.js` (splash) |
+| `../src/desktop-shell/llm-connection.js` | « Connexion à OpenAI » choice: derive / plan / apply over `llm_backend`, codex credential, SIWC, `openai_api_key` |
 
 ## Flow
 1. `ensure_registration()` creates and persists `ext_agent_host_id = urn:uuid:<v4>` before the first sign-in.
@@ -75,14 +76,17 @@ Auth source rule (`openai_client::resolve_native_auth`): ChatGPT while `registra
 Run-error hints (French): `src/shared/run-operations-controller.js` `ERROR_HINTS`; retry classes: `llm_models::classify_llm_error`.
 
 ## UI
-- Splash, native radio ("Natif (forfait ChatGPT ou clé API)"): "Se connecter avec ChatGPT" above the API-key input. Validating an API key while ChatGPT is selected signs out of ChatGPT first (explicit switch).
-- Settings → LLM Backend → Natif: "Forfait ChatGPT" block (status, Se connecter / Se reconnecter / Autoriser l'usage de ton forfait ChatGPT, Se déconnecter, Gérer l'usage).
+- « Connexion à OpenAI » (Settings card, splash selector, onboarding chat wording, account row / pill / popover — `llm-connection.js`):
+  - **Moteur Codex (recommandé)**: « Abonnement ChatGPT » (`codex login`) or « Clé API OpenAI » (`codex login --with-api-key`, billed per use on an OpenAI developer account).
+  - **Bêta — moteur d'analyse natif d'Alfred** (collapsed): « Abonnement ChatGPT (connexion Alfred) » = this SIWC flow (status, Se connecter / Se reconnecter / Autoriser l'usage de ton forfait ChatGPT, Se déconnecter, Gérer l'usage) or « Clé API OpenAI ».
+  - Choosing the native API key while ChatGPT is selected signs out of ChatGPT first (explicit switch). A failed credential step leaves `llm_backend` untouched.
+- Run narration uses SIWC directly (light `luna` model, no tool) whenever SIWC is connected, whatever the analysis backend.
 - Native account pill / Run gating: ChatGPT connected when selected, else API key saved — local facts only (the codex probe and the codex "OAuth proposal" banner are skipped for ChatGPT users).
 - Not done yet: first-sign-in "You're using your ChatGPT plan" modal, "Using ChatGPT plan" badge near model selection, onboarding chat-wizard intent, multi-account picker.
 
 ## Manual test checklist
 Steps 1–8 make no `/v1/responses` call.
-1. `npm run dev`. Settings → LLM Backend → "Natif (forfait ChatGPT ou clé API)" → the block shows "Non connecté à ChatGPT".
+1. `npm run dev`. Settings → Connexion à OpenAI → Bêta → « Abonnement ChatGPT (connexion Alfred) » → the block shows "Non connecté à ChatGPT".
 2. Click "Se connecter avec ChatGPT": the system browser opens on `auth.openai.com`; the consent screen proposes the agent name "Alfred" and asks for ChatGPT plan usage. Approve.
 3. The browser shows "Connexion réussie"; Alfred shows "Connecté avec ChatGPT (<email>)". Debug log: `siwc: signed in, plan usage granted`, no URL and no token.
 4. Files: `<data dir>/chatgpt-auth/registration.json` has `client_id` `oaiapp_…`, `ext_agent_host_id` `urn:uuid:…`, `active:true`; `tokens.bin` is binary (no `eyJ` visible). Windows: Credential Manager → Windows Credentials → Generic Credentials has an entry for `chatgpt-credentials-key` / `alfred-desktop` (keyring names it `chatgpt-credentials-key.alfred-desktop`).

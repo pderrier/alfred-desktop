@@ -771,7 +771,7 @@ use crate::storage::read_json_file;
     }
 
     /// Parity / non-regression for the "Partial latest-run artifact" bug
-    /// (native + native-oauth, runs 019edc1c0aeb / 019edc06b126 stuck at
+    /// (native, runs 019edc1c0aeb / 019edc06b126 stuck at
     /// orchestration.status=running / stage=llm_generating with an empty
     /// composed_payload while the report DID contain the synthesis).
     ///
@@ -799,7 +799,7 @@ use crate::storage::read_json_file;
 
         // Force the native (in-process finalize) path. Without this the test
         // could read the codex backend name and take a divergent branch; the
-        // bug is specific to native/native-oauth where finalize shares the cache.
+        // bug is specific to native where finalize shares the cache.
         std::env::set_var("LITELLM_GENERATION_MODE", "native");
 
         let base_dir = std::env::temp_dir().join(format!(
@@ -1118,8 +1118,8 @@ use crate::storage::read_json_file;
     // The `line_done` event's `completed` field feeds both the live UI counter
     // and the run narrator's ProgressSnapshot. It used to be derived by counting
     // `"recommendation"` lines in the `_mcp_results.jsonl` sidecar, which
-    // `merge_mcp_results` renames away after every batch — so in native /
-    // native-oauth (multi-batch) the count reset to ~1 each batch and the
+    // `merge_mcp_results` renames away after every batch — so in native
+    // (multi-batch) the count reset to ~1 each batch and the
     // narrator concluded Alfred was stuck/looping ("1/35"). It is now derived
     // from `pending_recommandations` (cumulative, deduped by line_id), the same
     // set the coverage gate counts.
@@ -5616,7 +5616,7 @@ use crate::storage::read_json_file;
     static NARRATOR_CALL_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    fn narrator_fake_capture_timeout(_prompt: &str, timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_capture_timeout(_run_id: &str, _prompt: &str, timeout_ms: u64) -> anyhow::Result<String> {
         let n = NARRATOR_CALL_COUNT.fetch_add(1, TestOrdering::SeqCst);
         if n == 0 {
             NARRATOR_TIMEOUT_FIRST.store(timeout_ms, TestOrdering::SeqCst);
@@ -5706,12 +5706,12 @@ use crate::storage::read_json_file;
     static NARRATOR_FAIL_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    fn narrator_fake_always_fail(_prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_always_fail(_run_id: &str, _prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
         NARRATOR_FAIL_COUNT.fetch_add(1, TestOrdering::SeqCst);
         Err(anyhow::anyhow!("simulated_llm_timeout"))
     }
 
-    fn narrator_fake_always_ok(_prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_always_ok(_run_id: &str, _prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
         Ok("Recovered narration.".to_string())
     }
 
@@ -6160,7 +6160,8 @@ use crate::storage::read_json_file;
         // 1 native call: 1M input + 1M output → $1.25 + $10 = $11.25 →
         // around 10.46 EUR at 0.93 conversion (we just assert ratio bounds).
         let events = vec![
-            json!({"type":"token_usage","mode":"native","total":2_000_000,"input":1_000_000,"output":1_000_000}),
+            json!({"type":"token_usage","mode":"native","total":2_000_000,"input":1_000_000,"output":1_000_000,
+                   "stream":"","auth_kind":"apikey","model":"gpt-5"}),
         ];
         write_progress_jsonl(&tmp, run_id, &events);
         let stats = crate::run_stats::aggregate_from_progress_file(
@@ -6174,10 +6175,114 @@ use crate::storage::read_json_file;
         // At any conversion in [0.85, 1.05] EUR/USD that lands within
         // [9.56, 11.81] EUR — bracket the published live rate.
         assert!(cost_eur > 9.5 && cost_eur < 12.0, "expected cost in [9.5, 12.0] EUR, got {cost_eur}");
-        let model = usage.get("model").and_then(|v| v.as_str())
-            .expect("model must be present and stringly typed");
-        assert!(!model.is_empty(), "model must not be empty");
+        assert_eq!(usage.get("model").and_then(|v| v.as_str()), Some("gpt-5"),
+            "model = the one the provider reported");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn token_usage_codex_sums_per_thread_maxima_across_parallel_batches() {
+        // Codex batches run on several app-server threads at once; each
+        // thread reports its own CUMULATIVE usage. The run consumed the sum
+        // of every thread's final count — a single max over the run kept
+        // only the largest batch.
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_tokens_threads_{}", now_epoch_ms()));
+        let run_id = "run_codex_threads";
+        let ev = |stream: &str, total: u64, input: u64, output: u64| json!({
+            "type":"token_usage","mode":"codex","total":total,"input":input,"output":output,
+            "stream":stream,"auth_kind":"codex-oauth","model":"gpt-6.3-astra"});
+        let events = vec![
+            ev("thr-a", 500, 400, 100),
+            ev("thr-b", 800, 700, 100),
+            ev("thr-a", 1200, 1000, 200),
+            ev("thr-b", 3000, 2600, 400),
+            ev("thr-c", 1000, 900, 100),
+        ];
+        write_progress_jsonl(&tmp, run_id, &events);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), run_id);
+        let usage = &stats["token_usage"];
+        assert_eq!(usage["total_tokens"], json!(1200 + 3000 + 1000));
+        assert_eq!(usage["input_tokens"], json!(1000 + 2600 + 900));
+        assert_eq!(usage["output_tokens"], json!(200 + 400 + 100));
+        assert_eq!(usage["codex_threads"], json!(3));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_statistics_record_the_engine_that_served_the_run() {
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_engine_{}", now_epoch_ms()));
+        let codex = vec![
+            json!({"type":"token_usage","mode":"codex","total":10,"input":8,"output":2,
+                   "stream":"t1","auth_kind":"codex-apikey","model":"gpt-6.3-astra"}),
+        ];
+        write_progress_jsonl(&tmp, "run_engine_codex", &codex);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_codex");
+        assert_eq!(stats["llm_engine"]["backend"], json!("codex"));
+        assert_eq!(stats["llm_engine"]["auth_kind"], json!("codex-apikey"));
+        assert_eq!(stats["llm_engine"]["model"], json!("gpt-6.3-astra"));
+
+        let native = vec![
+            json!({"type":"token_usage","mode":"native","total":10,"input":8,"output":2,
+                   "stream":"","auth_kind":"siwc","model":"gpt-6.3-astra"}),
+        ];
+        write_progress_jsonl(&tmp, "run_engine_native", &native);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_native");
+        assert_eq!(stats["llm_engine"]["backend"], json!("native"));
+        assert_eq!(stats["llm_engine"]["auth_kind"], json!("siwc"));
+
+        // Pre-engine-field runs: no claim.
+        write_progress_jsonl(&tmp, "run_engine_legacy", &[json!({"type":"token_usage","total":5,"input":4,"output":1})]);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_legacy");
+        assert!(stats["llm_engine"].is_null());
+        assert!(stats["token_usage"]["model"].is_null());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn narration_tokens_are_recorded_apart_from_the_analysis() {
+        // Narration toasts must be measurable (to verify the light-model /
+        // no-tools saving) without inflating the run's analysis totals or
+        // its engine.
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_narration_{}", now_epoch_ms()));
+        let run_id = "run_narration_tokens";
+        std::fs::create_dir_all(tmp.join("runtime-state")).unwrap();
+        // The narrator's writer: codex narration threads (cumulative per
+        // thread) and one SIWC direct call (one event per call).
+        let label = |total: u64, stream: &str, auth: &str| crate::llm_backend::TokenTelemetry {
+            total, input: total - 10, output: 10,
+            stream: stream.into(), auth_kind: auth.into(), model: "gpt-6-luna".into(),
+        }.label();
+        for l in [label(900, "n1", "codex-oauth"), label(1200, "n1", "codex-oauth"), label(1100, "n2", "codex-oauth"), label(400, "", "siwc")] {
+            crate::run_stats::append_telemetry_event(&tmp, run_id, &l, crate::run_stats::NARRATION_MODE);
+        }
+        crate::run_stats::append_telemetry_event(&tmp, run_id, &crate::llm_backend::TokenTelemetry {
+            total: 5000, input: 4000, output: 1000, stream: "a1".into(),
+            auth_kind: "codex-oauth".into(), model: "gpt-6.3-astra".into(),
+        }.label(), "codex");
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), run_id);
+        assert_eq!(stats["token_usage"]["total_tokens"], json!(5000), "analysis only");
+        assert_eq!(stats["llm_engine"]["model"], json!("gpt-6.3-astra"));
+        let narration = &stats["narration_tokens"];
+        assert_eq!(narration["total_tokens"], json!(1200 + 1100 + 400));
+        assert_eq!(narration["calls"], json!(3));
+        assert_eq!(narration["models"], json!(["gpt-6-luna"]));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_index_summary_exposes_engine_and_tokens() {
+        let run_state = json!({
+            "run_id": "r1",
+            "orchestration": {"status": "completed"},
+            "llm_engine": {"backend": "codex", "auth_kind": "codex-oauth", "model": "gpt-6.3-astra"},
+            "run_statistics": {"token_usage": {"total_tokens": 4200}},
+        });
+        let summary = crate::run_index::summary_from_run_state(&run_state);
+        assert_eq!(summary["llm_engine"]["auth_kind"], json!("codex-oauth"));
+        assert_eq!(summary["total_tokens"], json!(4200));
     }
     // ═════════════════════════════════════════════════════════════════════
     // v0.3.2 P0-1 + P0-4 + P0-5 — Canonical-key cluster (Worktree A)
@@ -8075,7 +8180,7 @@ use crate::storage::read_json_file;
     // ── Item 2 (2026-05-17): collective_memory=0 parity fix ──────────────
     //
     // Production audit revealed `deep_news_persisted=0`, `fundamentals_persisted=0`,
-    // `insights_persisted=0` on 3 consecutive native/native-oauth runs. Root
+    // `insights_persisted=0` on 3 consecutive native runs. Root
     // cause traced to `services/native_mcp_analysis::persist_line_extras`
     // dispatching tools without `run_id` (legacy bug) and routing deep-news
     // through `llm_parsing::persist_deep_news_if_present` (bypassed the MCP
@@ -8283,6 +8388,64 @@ use crate::storage::read_json_file;
             Some("growth"),
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cash_account_links_patch_merges_by_investment_account() {
+        // The cash wizard sends only the accounts the user just answered; the
+        // links confirmed earlier must survive, `null` removes one link, and
+        // a top-level `null` (Settings "Reset all links") clears the map.
+        let _guard = env_lock();
+        let base = isolate_user_prefs_dir();
+        let save = |patch: serde_json::Value| crate::runtime_settings::save_user_preferences(&patch).expect("save");
+        let links = || crate::runtime_settings::get_user_preferences()["cash_account_links"].clone();
+
+        save(json!({ "cash_account_links": { "Plan Epargne en Action": "compte-espece-pea-a" } }));
+        save(json!({ "cash_account_links": { "Compte Titre Ordinaire": "__none__" } }));
+        assert_eq!(links(), json!({
+            "Plan Epargne en Action": "compte-espece-pea-a",
+            "Compte Titre Ordinaire": "__none__",
+        }));
+        save(json!({ "cash_account_links": { "Compte Titre Ordinaire": null } }));
+        assert_eq!(links(), json!({ "Plan Epargne en Action": "compte-espece-pea-a" }));
+        save(json!({ "cash_account_links": null }));
+        assert!(crate::runtime_settings::get_user_preferences().get("cash_account_links").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_preference_saves_do_not_lose_updates() {
+        // Each `save_user_preferences_local` runs on its own blocking thread.
+        // Startup fires several at once (cash wizard, first_run_completed,
+        // dismissed update, device identity…): a read-merge-write that is
+        // not serialised let the later write drop the earlier one's keys.
+        let _guard = env_lock();
+        let base = isolate_user_prefs_dir();
+        let handles: Vec<_> = (0..24)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let patch = if i % 2 == 0 {
+                        json!({ "cash_account_links": { format!("inv-{i}"): format!("cash-{i}") } })
+                    } else {
+                        json!({ format!("flag_{i}"): true })
+                    };
+                    crate::runtime_settings::save_user_preferences(&patch).expect("save");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread");
+        }
+        let prefs = crate::runtime_settings::get_user_preferences();
+        for i in 0..24 {
+            if i % 2 == 0 {
+                assert_eq!(prefs["cash_account_links"][format!("inv-{i}")], json!(format!("cash-{i}")), "lost link {i}");
+            } else {
+                assert_eq!(prefs[format!("flag_{i}")], json!(true), "lost flag {i}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -9711,8 +9874,8 @@ use crate::storage::read_json_file;
     // Production audit (2026-05-28) showed `insights:<ISIN>` total = 41
     // entries, all `last_updated` between 2026-05-15 and 2026-05-16 —
     // frozen for 12 days across 11+ runs and 6 client hashes. The
-    // collaborative-analysis feature was silently dead in native /
-    // native-oauth mode.
+    // collaborative-analysis feature was silently dead in native
+    // mode.
     //
     // Root cause: `services/native_mcp_analysis::persist_line_extras`
     // gated the `dispatch_tool_direct("persist_shared_insights", …)`
@@ -9723,7 +9886,7 @@ use crate::storage::read_json_file;
     //     "catalyseurs": [...], "deep_news_summary": "...", ... }
     // There is no wrapper `shared_insights` object. The gate was therefore
     // ALWAYS None and the persist call was NEVER dispatched in
-    // native/native-oauth modes. Codex mode masked the bug because the
+    // native modes. Codex mode masked the bug because the
     // LLM in tool-use loop emitted `tools/call persist_shared_insights`
     // directly — the codex prompt (`build_batch_prompt`, step 8)
     // instructs the model to call the tool itself. When the default

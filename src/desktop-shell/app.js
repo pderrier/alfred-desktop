@@ -22,7 +22,23 @@ import {
   describeChatgptAuth,
   isNativeCredentialReady,
 } from "/desktop-shell/chatgpt-auth-view.js";
+import {
+  LLM_CONNECTION,
+  LLM_CONNECTION_COPY,
+  applyLlmConnectionPlan,
+  connectionBackend,
+  connectionUsesApiKey,
+  deriveLlmConnection,
+  fillLlmConnectionCopy,
+  llmConnectionLabel,
+  planLlmConnection,
+} from "/desktop-shell/llm-connection.js";
 import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
+import {
+  createCashLinkPrompter,
+  describeCashLink,
+  saveCashAccountLinks,
+} from "/desktop-shell/cash-account-links.js";
 import {
   resolveAgentGuidanceInputValue
 } from "/desktop-shell/agent-guidance-settings.js";
@@ -120,8 +136,11 @@ const settingsShellThemeNode = document.getElementById("settings-shell-theme");
 const settingsCredentialsNode = document.getElementById("settings-credentials");
 const settingsSaveBtn = document.getElementById("settings-save-btn");
 const settingsResetBtn = document.getElementById("settings-reset-btn");
-const settingsLlmBackendNode = document.getElementById("settings-llm-backend");
-const settingsNativeFieldsNode = document.getElementById("settings-native-fields");
+const settingsLlmCardNode = document.getElementById("settings-llm-connection");
+const settingsLlmRadios = Array.from(document.querySelectorAll('input[name="settings-llm-connection"]'));
+const settingsLlmBetaNode = document.getElementById("settings-llm-beta");
+const settingsApikeyFieldsNode = document.getElementById("settings-apikey-fields");
+const settingsCodexChatgptStatusNode = document.getElementById("settings-codex-chatgpt-status");
 const settingsOpenaiApiKeyNode = document.getElementById("settings-openai-api-key");
 const settingsOpenaiModelNode = document.getElementById("settings-openai-model");
 const settingsOpenaiApiBaseNode = document.getElementById("settings-openai-api-base");
@@ -369,7 +388,8 @@ const wizard = initWizard({
   showErrorModal,
   showToast,
   populateWizardAccounts,
-  setRetrySynthesisVisible
+  setRetrySynthesisVisible,
+  promptCashLinks: () => cashLinks.promptNow(currentAmbiguousCashGroups()),
 });
 
 // ── Events ───────────────────────────────────────────────────────
@@ -922,7 +942,8 @@ function renderReport(payload) {
   const reportCostNode = document.getElementById("report-cost");
   if (reportCostNode) {
     if (model.tokenUsage) {
-      reportCostNode.textContent = `${model.tokenUsage.costLabel} — ${model.tokenUsage.tokensLabel} (${model.tokenUsage.model})`;
+      const usedModel = model.tokenUsage.model ? ` (${model.tokenUsage.model})` : "";
+      reportCostNode.textContent = `${model.tokenUsage.costLabel} — ${model.tokenUsage.tokensLabel}${usedModel}`;
       reportCostNode.classList.remove("hidden");
     } else {
       reportCostNode.textContent = "";
@@ -1407,108 +1428,34 @@ async function refreshDashboardInner() {
     (snapshot.latest_run_summary?.status === "failed" && (snapshot.latest_run_summary?.pending_recommendations_count || 0) > 0);
   setRetrySynthesisVisible(canRetry);
 
-  // Check for ambiguous cash account groups that need user confirmation
-  checkAmbiguousCashGroups(finaryMeta).catch(() => {});
+  // Offer the cash-link question (at most once per session, after the splash)
+  cashLinks.offer(finaryMeta.ambiguous_cash_groups).catch(() => {});
 
   // Phase C: notify Alfred overlay that dashboard data is loaded
   alfredOverlay.notify("dashboard-loaded", { finaryMeta });
 }
 
-/**
- * Given a raw name (possibly decorated with parenthesized amounts), find the
- * closest canonical name from a list. Strips trailing `(...)`, tries exact,
- * case-insensitive, and substring containment matches.
- */
-function findClosestName(rawName, canonicalNames) {
-  const cleaned = (rawName || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
-  if (canonicalNames.includes(cleaned)) return cleaned;
-  const lower = cleaned.toLowerCase();
-  const ci = canonicalNames.find((n) => n.toLowerCase() === lower);
-  if (ci) return ci;
-  const sub = canonicalNames.find(
-    (n) => lower.includes(n.toLowerCase()) || n.toLowerCase().includes(lower)
-  );
-  if (sub) return sub;
-  return cleaned; // best effort
-}
+// ── Cash account links (single ask/save path: cash-account-links.js) ──
 
-/** Track whether we've already prompted for ambiguous cash groups this session */
-let cashWizardShownThisSession = false;
-
-async function checkAmbiguousCashGroups(finaryMeta) {
-  if (cashWizardShownThisSession) return;
-  const groups = Array.isArray(finaryMeta.ambiguous_cash_groups)
-    ? finaryMeta.ambiguous_cash_groups
-    : [];
-  if (groups.length === 0) return;
-
-  // Don't prompt if the user already has saved cash_account_links that cover all ambiguous accounts
-  const tauriInvoke = window?.__TAURI__?.core?.invoke;
-  if (!tauriInvoke) return;
-  try {
-    const prefs = await tauriInvoke("get_user_preferences_local") || {};
-    const savedLinks = prefs?.cash_account_links || {};
-    const allInvestmentNames = groups.flatMap((g) =>
-      (g.investment_accounts || []).map((a) => a.name)
-    );
-    const allCovered = allInvestmentNames.every((name) => savedLinks[name]);
-    if (allCovered) return; // User already confirmed all ambiguous mappings
-  } catch { /* proceed to show wizard */ }
-
-  cashWizardShownThisSession = true;
-
-  // Merge all groups into a single list — one modal with all accounts
-  const allInvAccounts = [];
-  const allCashAccounts = [];
-  const seenCashSlugs = new Set();
-  for (const group of groups) {
-    for (const inv of (group.investment_accounts || [])) allInvAccounts.push(inv);
-    for (const cash of (group.cash_accounts || [])) {
-      const key = cash.slug || cash.name;
-      if (!seenCashSlugs.has(key)) {
-        seenCashSlugs.add(key);
-        allCashAccounts.push(cash);
-      }
-    }
-  }
-  if (allInvAccounts.length === 0 || allCashAccounts.length === 0) return;
-
-  const result = await openCashMatchingWizard({
-    investmentAccounts: allInvAccounts,
-    cashAccounts: allCashAccounts,
-    currentMapping: {},
-  });
-
-  if (result) {
+const cashLinks = createCashLinkPrompter({
+  invoke: (cmd, args) => window.__TAURI__.core.invoke(cmd, args),
+  openWizard: (rows) => openCashMatchingWizard(rows),
+  notify: (message, tone) => showToast(message, tone),
+  // Re-project the snapshot so the new links reach cash / wizard groups.
+  afterSave: async () => {
+    const tauriInv = window?.__TAURI__?.core?.invoke;
     try {
-      const prefs = await tauriInvoke("get_user_preferences_local") || {};
-      if (!prefs.cash_account_links) prefs.cash_account_links = {};
+      await tauriInv("finary_invalidate_snapshot_local");
+      await tauriInv("finary_sync_snapshot_local");
+      await refreshDashboard();
+    } catch { /* links are saved; the next sync applies them */ }
+    await refreshCashLinksSettings();
+  },
+});
 
-      const knownInvNames = allInvAccounts.map((a) => a.name);
-      const knownCashSlugs = allCashAccounts.map((a) => a.slug || a.name);
-      for (const [rawKey, rawVal] of Object.entries(result)) {
-        if (rawKey === "confirmed") continue;
-        const cleanKey = findClosestName(rawKey, knownInvNames);
-        if (rawVal === "__none__") {
-          prefs.cash_account_links[cleanKey] = "__none__";
-        } else {
-          const isSlug = knownCashSlugs.includes(rawVal);
-          prefs.cash_account_links[cleanKey] = isSlug ? rawVal : findClosestName(rawVal, knownCashSlugs);
-        }
-      }
-
-      await tauriInvoke("save_user_preferences_local", { prefs });
-      try {
-        await tauriInvoke("finary_invalidate_snapshot_local");
-        await tauriInvoke("finary_sync_snapshot_local");
-        await refreshDashboard();
-      } catch { /* non-blocking */ }
-      const savedCount = Object.keys(prefs.cash_account_links || {}).length;
-      showToast(`Cash mapping saved (${savedCount} link${savedCount !== 1 ? "s" : ""})`, "success");
-    } catch (err) {
-      showToast(`Failed to save cash mapping: ${err?.message || err}`, "error");
-    }
-  }
+/** Ambiguous groups of the snapshot currently on screen. */
+function currentAmbiguousCashGroups() {
+  return latestDashboardPayload?.snapshot?.latest_finary_snapshot?.ambiguous_cash_groups || [];
 }
 
 function syncAutoRefreshPolicy() {
@@ -1563,8 +1510,8 @@ function collectRuntimeSettingsFormValues() {
   return {
     default_run_mode: settingsDefaultRunModeNode?.value || "finary_resync",
     shell_theme: settingsShellThemeNode?.value || "dark",
-    llm_backend: settingsLlmBackendNode?.value || "codex",
-    openai_api_key: settingsOpenaiApiKeyNode?.value || "",
+    // llm_backend / openai_api_key are written by the "Connexion à OpenAI"
+    // plan (applySettingsLlmConnection), never blindly from the form.
     openai_model: settingsOpenaiModelNode?.value || "",
     openai_api_base: settingsOpenaiApiBaseNode?.value || "",
   };
@@ -1575,11 +1522,10 @@ function renderRuntimeSettings(settings) {
   const values = settings?.values || {};
   if (settingsDefaultRunModeNode) settingsDefaultRunModeNode.value = values.default_run_mode || "finary_resync";
   if (settingsShellThemeNode) settingsShellThemeNode.value = values.shell_theme || "dark";
-  if (settingsLlmBackendNode) settingsLlmBackendNode.value = values.llm_backend || "codex";
   if (settingsOpenaiApiKeyNode) settingsOpenaiApiKeyNode.value = values.openai_api_key || "";
   if (settingsOpenaiModelNode) settingsOpenaiModelNode.value = values.openai_model || "gpt-4.1";
   if (settingsOpenaiApiBaseNode) settingsOpenaiApiBaseNode.value = values.openai_api_base || "";
-  toggleNativeFields();
+  void refreshLlmConnectionChoice(values);
   const credentials = Array.isArray(settings?.credentials) ? settings.credentials : [];
   if (settingsCredentialsNode) {
     settingsCredentialsNode.innerHTML = credentials.length === 0 ? "<li class=\"empty-hint\">No credentials.</li>" : "";
@@ -1620,8 +1566,9 @@ async function refreshCashLinksSettings() {
       return;
     }
     settingsCashLinksNode.innerHTML = "";
+    const holdings = latestDashboardPayload?.snapshot?.latest_finary_snapshot?.holdings_accounts || [];
     for (const [investmentName, cashNameRaw] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
-      const cashName = cashNameRaw === "__none__" ? "No cash account" : String(cashNameRaw || "");
+      const cashName = describeCashLink(cashNameRaw, holdings);
       const li = document.createElement("li");
       li.className = "memory-item";
       li.style.gap = "0.6rem";
@@ -1636,12 +1583,7 @@ async function refreshCashLinksSettings() {
       `;
       li.querySelector(".cash-link-delete")?.addEventListener("click", async () => {
         try {
-          const p = await tauriInv("get_user_preferences_local") || {};
-          if (p.cash_account_links) {
-            delete p.cash_account_links[investmentName];
-            if (Object.keys(p.cash_account_links).length === 0) delete p.cash_account_links;
-          }
-          await tauriInv("save_user_preferences_local", { prefs: p });
+          await saveCashAccountLinks(tauriInv, { [investmentName]: null });
           await refreshCashLinksSettings();
           showToast(`Removed link for ${investmentName}`, "success");
         } catch (err) {
@@ -1655,10 +1597,110 @@ async function refreshCashLinksSettings() {
   }
 }
 
-function toggleNativeFields() {
-  const isNative = settingsLlmBackendNode?.value === "native";
-  if (settingsNativeFieldsNode) settingsNativeFieldsNode.classList.toggle("hidden", !isNative);
-  if (isNative) void refreshChatgptAuth();
+// ── Connexion à OpenAI (choices + plan: llm-connection.js) ─────────
+
+/** Choice derived from the persisted facts at the last settings render. */
+let currentLlmConnection = LLM_CONNECTION.CODEX_CHATGPT;
+let latestCodexAuthMode = "none";
+
+fillLlmConnectionCopy(settingsLlmCardNode);
+
+function selectedLlmConnection() {
+  return settingsLlmRadios.find((r) => r.checked)?.value || currentLlmConnection;
+}
+
+/** Show the selected choice's fields (the shared API-key field moves under it). */
+function showLlmConnectionFields() {
+  const selected = selectedLlmConnection();
+  settingsLlmCardNode?.querySelectorAll("[data-llm-fields]").forEach((node) => {
+    node.classList.toggle("hidden", node.dataset.llmFields !== selected);
+  });
+  if (settingsLlmBetaNode && connectionBackend(selected) === "native") settingsLlmBetaNode.open = true;
+  const keyHost = connectionUsesApiKey(selected)
+    ? settingsLlmCardNode?.querySelector(`[data-llm-fields="${selected}"]`)
+    : null;
+  if (settingsApikeyFieldsNode) {
+    if (keyHost) keyHost.prepend(settingsApikeyFieldsNode);
+    settingsApikeyFieldsNode.classList.toggle("hidden", !keyHost);
+  }
+  if (settingsCodexChatgptStatusNode) {
+    const signedIn = currentLlmConnection === LLM_CONNECTION.CODEX_CHATGPT && latestCodexAuthMode === "chatgpt";
+    settingsCodexChatgptStatusNode.textContent = signedIn
+      ? LLM_CONNECTION_COPY.codexConnected
+      : LLM_CONNECTION_COPY.codexSignInOnSave;
+  }
+  if (selected === LLM_CONNECTION.NATIVE_CHATGPT) void refreshChatgptAuth();
+}
+
+async function fetchCodexAuthMode() {
+  const tauriInv = window?.__TAURI__?.core?.invoke;
+  if (!tauriInv) return "none";
+  try {
+    const envelope = await tauriInv("codex_auth_mode_local");
+    return (envelope?.result || envelope)?.mode || "none";
+  } catch {
+    return "none";
+  }
+}
+
+async function fetchCodexHasOauthBackup() {
+  const tauriInv = window?.__TAURI__?.core?.invoke;
+  if (!tauriInv) return false;
+  try {
+    const envelope = await tauriInv("codex_has_oauth_backup_local");
+    return (envelope?.result || envelope)?.has_backup === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Current choice from persisted facts (backend, codex credential, SIWC). */
+async function resolveCurrentLlmConnection(values) {
+  const [codexAuthMode, chatgptStatus] = await Promise.all([fetchCodexAuthMode(), fetchChatgptAuthStatus()]);
+  latestCodexAuthMode = codexAuthMode;
+  return { connection: deriveLlmConnection({ llmBackend: values?.llm_backend, codexAuthMode, chatgptStatus }), chatgptStatus };
+}
+
+async function refreshLlmConnectionChoice(values) {
+  const { connection, chatgptStatus } = await resolveCurrentLlmConnection(values);
+  currentLlmConnection = connection;
+  renderChatgptAuth(chatgptStatus);
+  for (const radio of settingsLlmRadios) radio.checked = radio.value === connection;
+  showLlmConnectionFields();
+}
+
+/**
+ * Apply the selected "Connexion à OpenAI" choice when it differs from the
+ * current one (or its API key changed). Returns the updated settings
+ * payload, or null when nothing had to change. Throws the plan's error.
+ */
+async function applySettingsLlmConnection(values) {
+  const target = selectedLlmConnection();
+  const apiKey = settingsOpenaiApiKeyNode?.value || "";
+  const savedApiKey = values?.openai_api_key || "";
+  const keyChanged = connectionUsesApiKey(target) && apiKey.trim() !== savedApiKey.trim();
+  if (target === currentLlmConnection && !keyChanged) return null;
+  const plan = planLlmConnection({
+    target,
+    apiKey,
+    savedApiKey,
+    codexAuthMode: latestCodexAuthMode,
+    codexLoggedIn: latestCodexAuthMode === "chatgpt",
+    codexHasOauthBackup: await fetchCodexHasOauthBackup(),
+    chatgptStatus: await fetchChatgptAuthStatus(),
+  });
+  if (plan.error) throw new Error(plan.error);
+  if (plan.steps.some((step) => step === "codex-login" || step === "codex-oauth")) {
+    setSettingsStatus(CHATGPT_COPY.loginHint);
+  }
+  const { settings } = await applyLlmConnectionPlan(plan, {
+    invoke: window?.__TAURI__?.core?.invoke,
+    bridge,
+  });
+  setSettingsStatus("");
+  if (plan.steps.includes("chatgpt-logout")) showToast(CHATGPT_COPY.logoutDone, "info");
+  showToast(LLM_CONNECTION_COPY.savedSwitch(target), "success");
+  return settings;
 }
 
 // ── Sign in with ChatGPT (native backend) ──────────────────────────
@@ -1698,12 +1740,8 @@ settingsChatgptLoginBtn?.addEventListener("click", async () => {
   try {
     const view = renderChatgptAuth(await bridge.chatgptLogin());
     // Signing in is an explicit choice of the native backend.
-    await bridge.updateRuntimeSettings({
-      llm_backend: "native",
-      llm_backend_auto_fallback: 0,
-      codex_auth_auto_fallback: 0,
-    });
-    if (settingsLlmBackendNode) settingsLlmBackendNode.value = "native";
+    const updated = await bridge.updateRuntimeSettings({ llm_backend: "native" });
+    await refreshLlmConnectionChoice(updated?.values);
     setSettingsStatus("");
     if (view.connected) {
       showToast(CHATGPT_COPY.loginSuccess, "success");
@@ -1747,15 +1785,14 @@ settingsChatgptUsageBtn?.addEventListener("click", async () => {
   }
 });
 
-// Backend selector toggle
-settingsLlmBackendNode?.addEventListener("change", toggleNativeFields);
+for (const radio of settingsLlmRadios) radio.addEventListener("change", showLlmConnectionFields);
 
 // API key show/hide toggle
 settingsApikeyToggleNode?.addEventListener("click", () => {
   if (!settingsOpenaiApiKeyNode) return;
   const isPassword = settingsOpenaiApiKeyNode.type === "password";
   settingsOpenaiApiKeyNode.type = isPassword ? "text" : "password";
-  settingsApikeyToggleNode.textContent = isPassword ? "Hide" : "Show";
+  settingsApikeyToggleNode.textContent = isPassword ? "Masquer" : "Afficher";
 });
 
 async function refreshRuntimeSettings() {
@@ -1921,6 +1958,8 @@ const bootstrap = initBootstrap({
   refreshHealthPill,
   refreshAccountStatus,
   getLatestFinarySessionPayload: () => latestFinarySessionPayload,
+  // Main UI visible: deferred startup prompts (cash links) may open now.
+  dismissSplash: () => { cashLinks.markUiReady().catch(() => {}); },
   // Root-cause fix (2026-06-18): a paying user holding a valid `redeemed_code`
   // must never land on the free wall. Before the splash health probe can
   // surface the "Quota atteint" modal, reconcile the local entitlement —
@@ -2159,7 +2198,9 @@ initEvents({
 settingsSaveBtn?.addEventListener("click", async () => {
   try {
     const updated = await bridge.updateRuntimeSettings(collectRuntimeSettingsFormValues());
-    renderRuntimeSettings(updated);
+    const switched = await applySettingsLlmConnection(updated?.values);
+    renderRuntimeSettings(switched || updated);
+    if (switched) await refreshAccountStatus();
     // Phase C: save Alfred suggestions preference
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (tauriInv && settingsAlfredSuggestionsNode) {
@@ -2192,10 +2233,9 @@ settingsCashLinksResetBtn?.addEventListener("click", async () => {
   try {
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (!tauriInv) return;
-    // Block the auto-wizard BEFORE refreshDashboard so it doesn't
-    // re-save the old name-based links immediately after we clear them.
-    cashWizardShownThisSession = true;
-    await tauriInv("save_user_preferences_local", { prefs: { cash_account_links: null } });
+    // "Reset" means unlinked until the user re-links: no automatic offer.
+    cashLinks.skipOfferThisSession();
+    await saveCashAccountLinks(tauriInv, null);
     try {
       await tauriInv("finary_invalidate_snapshot_local");
       await tauriInv("finary_sync_snapshot_local");
@@ -2212,24 +2252,18 @@ settingsCashLinksRelinkBtn?.addEventListener("click", async () => {
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (!tauriInv) return;
     // Reset saved links first, then re-fetch snapshot so all accounts become ambiguous
-    await tauriInv("save_user_preferences_local", { prefs: { cash_account_links: null } });
+    cashLinks.skipOfferThisSession();
+    await saveCashAccountLinks(tauriInv, null);
     try {
       await tauriInv("finary_invalidate_snapshot_local");
       await tauriInv("finary_sync_snapshot_local");
       await refreshDashboard();
     } catch { /* non-blocking */ }
     // Use freshly-loaded dashboard data
-    const finaryMeta = latestDashboardPayload?.snapshot?.latest_finary_snapshot || {};
-    const groups = Array.isArray(finaryMeta.ambiguous_cash_groups)
-      ? finaryMeta.ambiguous_cash_groups
-      : [];
-    if (groups.length === 0) {
-      showToast("No ambiguous cash groups found — try refreshing your data first", "info");
-      await refreshCashLinksSettings();
-      return;
+    const outcome = await cashLinks.promptNow(currentAmbiguousCashGroups());
+    if (outcome === "nothing") {
+      showToast("No cash account question left — every investment account is resolved", "info");
     }
-    cashWizardShownThisSession = false;
-    await checkAmbiguousCashGroups(finaryMeta);
     await refreshCashLinksSettings();
   } catch (error) {
     showToast(`Re-link failed: ${formatBridgeError(error)}`, "error");
@@ -2258,12 +2292,20 @@ const authPopoverFinaryConnect = document.getElementById("auth-popover-finary-co
 
 let lastOpenaiOk = false;
 let lastFinaryOk = false;
+/** "Connexion à OpenAI" choice shown on the account row / pill / popover. */
+let accountLlmConnection = LLM_CONNECTION.CODEX_CHATGPT;
+const settingsOpenaiLabel = document.getElementById("settings-openai-label");
+const authPopoverOpenaiLabel = document.getElementById("auth-popover-openai-label");
 
 function updateAuthPills() {
   // OpenAI pill
+  const connectionLabel = llmConnectionLabel(accountLlmConnection);
   if (authPillOpenai) {
     authPillOpenai.className = lastOpenaiOk ? "auth-pill tone-ok" : "auth-pill tone-error";
+    authPillOpenai.title = `OpenAI — ${connectionLabel}`;
   }
+  if (settingsOpenaiLabel) settingsOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
+  if (authPopoverOpenaiLabel) authPopoverOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
   // Finary pill
   if (authPillFinary) {
     authPillFinary.className = lastFinaryOk ? "auth-pill tone-ok" : "auth-pill tone-error";
@@ -2281,7 +2323,10 @@ function updateAuthPills() {
     authPopoverOpenaiStatus.style.color = lastOpenaiOk ? "#2f8f5d" : "#ba4b3a";
   }
   if (authPopoverOpenaiLogin) authPopoverOpenaiLogin.classList.toggle("hidden", lastOpenaiOk);
-  if (authPopoverOpenaiLogout) authPopoverOpenaiLogout.classList.toggle("hidden", !lastOpenaiOk);
+  // An API key has no session to sign out of (it is changed in Settings).
+  if (authPopoverOpenaiLogout) {
+    authPopoverOpenaiLogout.classList.toggle("hidden", !lastOpenaiOk || accountLlmConnection === LLM_CONNECTION.NATIVE_APIKEY);
+  }
   if (authPopoverFinaryStatus) {
     authPopoverFinaryStatus.textContent = lastFinaryOk ? "connected" : "session expired";
     authPopoverFinaryStatus.style.color = lastFinaryOk ? "#2f8f5d" : "#ba4b3a";
@@ -2329,6 +2374,7 @@ async function refreshAccountStatus() {
     } catch { runtimeValues = null; }
   }
   // OpenAI status
+  accountLlmConnection = (await resolveCurrentLlmConnection(runtimeValues)).connection;
   if (runtimeValues?.llm_backend === "native") {
     await refreshNativeAccountStatus(runtimeValues);
   } else {
@@ -2384,13 +2430,27 @@ document.addEventListener("click", (e) => {
 
 // Auth popover actions
 authPopoverOpenaiLogin?.addEventListener("click", async () => {
+  // API-key choices are fixed in Settings (the key field lives there).
+  if (connectionUsesApiKey(accountLlmConnection)) {
+    authPopover?.classList.add("hidden");
+    document.getElementById("gear-btn")?.click();
+    return;
+  }
   authPopoverOpenaiLogin.disabled = true;
   authPopoverOpenaiLogin.textContent = "Signing in...";
   try {
-    await bridge.codexSessionLogin();
-    showToast("OpenAI connected", "success");
+    if (accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT) {
+      const view = describeChatgptAuth(await bridge.chatgptLogin());
+      showToast(view.connected ? CHATGPT_COPY.loginSuccess : view.label, view.connected ? "success" : "warning");
+    } else {
+      await bridge.codexSessionLogin();
+      showToast("OpenAI connected", "success");
+    }
   } catch (error) {
-    showToast(`Sign-in failed: ${formatBridgeError(error)}`, "error");
+    const message = accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT
+      ? chatgptLoginErrorMessage(error)
+      : `Sign-in failed: ${formatBridgeError(error)}`;
+    showToast(message, "error");
   }
   authPopoverOpenaiLogin.textContent = "Sign in";
   authPopoverOpenaiLogin.disabled = false;
@@ -2399,7 +2459,11 @@ authPopoverOpenaiLogin?.addEventListener("click", async () => {
 authPopoverOpenaiLogout?.addEventListener("click", async () => {
   authPopoverOpenaiLogout.disabled = true;
   try {
-    await bridge.codexSessionLogout();
+    if (accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT) {
+      await bridge.chatgptLogout();
+    } else {
+      await bridge.codexSessionLogout();
+    }
     lastOpenaiOk = false;
     updateAuthPills();
     showToast("OpenAI signed out", "warning");
@@ -3193,16 +3257,10 @@ async function processOnboardingResult(history) {
   // 1. Save API key if provided
   if (apiKeyProvided && tauriInvoke) {
     try {
-      await tauriInvoke("runtime_settings_update_local", {
-        settings: {
-          llm_backend: "native",
-          openai_api_key: apiKeyProvided,
-          // Manual switch via chat wizard — clear both auto-fallback flags.
-          llm_backend_auto_fallback: 0,
-          codex_auth_auto_fallback: 0,
-        }
-      });
-      showToast("API key saved", "success");
+      // A pasted key goes to the recommended engine: Codex with an API key.
+      const plan = planLlmConnection({ target: LLM_CONNECTION.CODEX_APIKEY, apiKey: apiKeyProvided });
+      await applyLlmConnectionPlan(plan, { invoke: tauriInvoke, bridge });
+      showToast(LLM_CONNECTION_COPY.savedSwitch(LLM_CONNECTION.CODEX_APIKEY), "success");
       await refreshRuntimeSettings();
       await refreshAccountStatus();
       updateAuthPills();
@@ -3256,19 +3314,10 @@ window.__openWizardForAccount = (accountName) => {
 
 // Phase C: bridge functions for proactive triggers
 window.__processOnboardingResult = (history) => processOnboardingResult(history);
-window.__openCashWizard = (groups) => {
-  if (groups && groups.length > 0) {
-    const group = groups[0];
-    const investmentAccounts = group.investment_accounts || [];
-    const cashAccounts = group.cash_accounts || [];
-    if (investmentAccounts.length > 0 && cashAccounts.length > 0) {
-      openCashMatchingWizard({
-        investmentAccounts,
-        cashAccounts,
-        title: "Link Cash Accounts"
-      });
-    }
-  }
+// Alfred overlay "unlinked cash" trigger: same opener as everywhere else.
+window.__cashLinks = {
+  promptNow: () => cashLinks.promptNow(currentAmbiguousCashGroups()),
+  offeredThisSession: () => cashLinks.offeredThisSession(),
 };
 
 // View a specific run from the welcome page

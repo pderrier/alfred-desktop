@@ -403,15 +403,84 @@ fn app_server_pool() -> &'static AppServerPool {
     })
 }
 
-impl AppServerClient {
-    /// Spawn `codex app-server` and set up stdio pipes.
-    /// When `ALFRED_MCP_ENABLED=1`, passes MCP server config so Codex
-    /// can call alfred-mcp tools during turns.
-    fn spawn() -> Result<Self> {
-        Self::spawn_with_tools(None)
-    }
+/// Which alfred-mcp tools an app-server exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpTools {
+    /// Every alfred-mcp tool (line analysis).
+    All,
+    /// Only these tools (dedicated synthesis client).
+    Only(&'static [&'static str]),
+    /// No MCP server at all (run narration: no tool is ever needed, and each
+    /// tool schema is resent with every turn).
+    None,
+}
 
-    fn spawn_with_tools(tool_filter: Option<&[&str]>) -> Result<Self> {
+/// How an app-server process is configured at spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpawnProfile {
+    mcp: McpTools,
+    /// Extra `-c key=value` overrides (validated by codex: an unknown key
+    /// makes the app-server exit at spawn).
+    config: &'static [&'static str],
+}
+
+const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config: &[] };
+
+/// Run narration: no MCP server, no web search, no built-in tool, low
+/// reasoning effort. Every key verified against codex 0.179
+/// (`codex-rs/core/config.schema.json`) and accepted by the bundled binary
+/// in a zero-token check (spawn + initialize + thread/start, no turn).
+const NARRATION_PROFILE: SpawnProfile = SpawnProfile {
+    mcp: McpTools::None,
+    config: &[
+        "web_search=\"disabled\"",
+        "model_reasoning_effort=\"low\"",
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "features.view_image=false",
+        "features.image_generation=false",
+        "features.apps=false",
+        "features.plugins=false",
+        "features.multi_agent=false",
+        "features.memories=false",
+        "features.goals=false",
+        "features.js_repl=false",
+    ],
+};
+
+/// `codex app-server` arguments for `profile` (pure). `self_binary` is the
+/// Alfred executable serving alfred-mcp (`--mcp-server`); empty = no MCP.
+fn app_server_args(profile: SpawnProfile, self_binary: &str, data_dir: &str) -> Vec<String> {
+    let mut args = vec!["app-server".to_string()];
+    let mut config = |value: String| {
+        args.push("-c".to_string());
+        args.push(value);
+    };
+    let mcp_args = match profile.mcp {
+        McpTools::None => None,
+        _ if self_binary.is_empty() => None,
+        McpTools::All => Some(format!("'--mcp-server', '--data-dir', '{data_dir}'")),
+        McpTools::Only(tools) => Some(format!(
+            "'--mcp-server', '--data-dir', '{data_dir}', '--tools', '{}'",
+            tools.join(",")
+        )),
+    };
+    if let Some(mcp_args) = mcp_args {
+        // TOML single-quoted (literal) strings: no escaping issues with
+        // backslashes and spaces in Windows paths.
+        config(format!("mcp_servers.alfred-mcp.command='{self_binary}'"));
+        config(format!("mcp_servers.alfred-mcp.args=[{mcp_args}]"));
+        config(ALFRED_MCP_APPROVAL_OVERRIDE.to_string());
+    }
+    for value in profile.config {
+        config(value.to_string());
+    }
+    args
+}
+
+impl AppServerClient {
+    /// Spawn `codex app-server` with `profile` and set up stdio pipes.
+    fn spawn(profile: SpawnProfile) -> Result<Self> {
         let bin = resolve_codex_binary()?;
         let bin_str = bin.to_string_lossy().to_string();
 
@@ -424,23 +493,10 @@ impl AppServerClient {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
 
-        crate::debug_log(&format!("codex app-server: spawning {} app-server", bin_str));
+        crate::debug_log(&format!("codex app-server: spawning {bin_str} app-server ({:?})", profile.mcp));
 
         let mut cmd = Command::new(bin.as_os_str());
-        cmd.arg("app-server");
-        if !self_binary.is_empty() {
-            // Use TOML single-quoted (literal) strings to avoid escaping issues
-            // with backslashes and spaces in Windows paths.
-            let tools_arg = if let Some(filter) = tool_filter {
-                format!("'--mcp-server', '--data-dir', '{data_dir}', '--tools', '{}'",
-                    filter.join(","))
-            } else {
-                format!("'--mcp-server', '--data-dir', '{data_dir}'")
-            };
-            cmd.args(["-c", &format!("mcp_servers.alfred-mcp.command='{self_binary}'")]);
-            cmd.args(["-c", &format!("mcp_servers.alfred-mcp.args=[{tools_arg}]")]);
-            cmd.args(["-c", ALFRED_MCP_APPROVAL_OVERRIDE]);
-        }
+        cmd.args(app_server_args(profile, &self_binary, &data_dir));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -689,7 +745,7 @@ fn map_rpc_error(err: &Value) -> anyhow::Error {
 /// so both go through one spawn/init/model-resolution path (DRY). `label` is
 /// only used for debug logging (e.g. "1" or "narration"). A live client is
 /// left untouched; a dead one is replaced.
-fn ensure_client(guard: &mut Option<AppServerClient>, label: &str) -> Result<()> {
+fn ensure_client(guard: &mut Option<AppServerClient>, label: &str, profile: SpawnProfile) -> Result<()> {
     if let Some(client) = guard.as_mut() {
         if client.is_alive() {
             return Ok(());
@@ -701,7 +757,7 @@ fn ensure_client(guard: &mut Option<AppServerClient>, label: &str) -> Result<()>
     // override the -c flags (which include auto_approve).
     ensure_mcp_config();
 
-    let mut client = AppServerClient::spawn()?;
+    let mut client = AppServerClient::spawn(profile)?;
     client.initialize()?;
 
     crate::debug_log(&format!("codex app-server[{label}]: ready"));
@@ -715,7 +771,7 @@ fn ensure_slot(slot_idx: usize) -> Result<()> {
     let mut guard = pool.slots[slot_idx]
         .lock()
         .map_err(|e| anyhow!("codex_app_server_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, &slot_idx.to_string())
+    ensure_client(&mut guard, &slot_idx.to_string(), ANALYSIS_PROFILE)
 }
 
 /// Initialize the first slot (used for session_status, login, etc.)
@@ -805,7 +861,7 @@ where
         .narration_slot
         .lock()
         .map_err(|e| anyhow!("codex_narration_slot_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, "narration")?;
+    ensure_client(&mut guard, "narration", NARRATION_PROFILE)?;
     let client = guard
         .as_mut()
         .ok_or_else(|| anyhow!("codex_narration_app_server_not_running"))?;
@@ -905,11 +961,15 @@ fn resolve_model_candidates(client: &mut AppServerClient) -> Result<Vec<String>>
     Ok(candidates)
 }
 
-/// Model for the next turn on `client`: the first candidate the provider has
-/// not refused. Resolves (and caches pool-wide) the candidates on first use.
-/// `Ok(None)` = catalog unknown → omit `model` so codex applies the user's
-/// own configured default. `Err` = every candidate refused (run-fatal).
-fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> {
+/// Model for the next turn on `client`: the first candidate (after
+/// `reorder`) the provider has not refused. Resolves (and caches pool-wide)
+/// the candidates on first use. `Ok(None)` = catalog unknown → omit `model`
+/// so codex applies the user's own configured default. `Err` = every
+/// candidate refused (run-fatal).
+fn codex_model_for_turn_with(
+    client: &mut AppServerClient,
+    reorder: fn(&[String]) -> Vec<String>,
+) -> Result<Option<String>> {
     let pool = app_server_pool();
     let mut cached = pool.model_candidates.lock().unwrap_or_else(|e| e.into_inner());
     if cached.is_none() {
@@ -922,17 +982,100 @@ fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> 
             }
         }
     }
-    crate::llm_models::unusable_models().select(cached.as_deref().unwrap_or_default())
+    crate::llm_models::unusable_models().select(&reorder(cached.as_deref().unwrap_or_default()))
 }
 
-/// `thread/start` with the chosen model (omitted → codex config default).
-/// Returns the new thread id and records it as the client's active thread.
-fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<String> {
+fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> {
+    codex_model_for_turn_with(client, <[String]>::to_vec)
+}
+
+/// Run narration: the light model family first (see `llm_models::light_first`).
+fn codex_narration_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> {
+    codex_model_for_turn_with(client, crate::llm_models::light_first)
+}
+
+/// Per-thread options of `thread/start` (codex 0.179 `ThreadStartParams`).
+#[derive(Debug, Clone, Copy, Default)]
+struct ThreadOptions {
+    /// Replaces codex's built-in system instructions for this thread.
+    base_instructions: Option<&'static str>,
+    /// Do not persist the thread rollout.
+    ephemeral: bool,
+}
+
+/// Narration threads: a minimal instruction instead of codex's agent system
+/// prompt (the user prompt carries the narration task), nothing persisted.
+const NARRATION_THREAD: ThreadOptions = ThreadOptions {
+    base_instructions: Some(
+        "Tu es Alfred. Tu rédiges uniquement le court texte demandé, en français, sans utiliser d'outil.",
+    ),
+    ephemeral: true,
+};
+
+fn thread_start_params(model: Option<&str>, options: ThreadOptions) -> Value {
     let mut params = json!({ "approvalPolicy": "never" });
     if let Some(m) = model {
         params["model"] = json!(m);
     }
-    let id = client.send_request("thread/start", params)?;
+    if let Some(instructions) = options.base_instructions {
+        params["baseInstructions"] = json!(instructions);
+    }
+    if options.ephemeral {
+        params["ephemeral"] = json!(true);
+    }
+    params
+}
+
+/// Engine facts of one codex thread, stamped on its token telemetry so a
+/// run records which credential and model actually served it.
+struct ThreadEngine {
+    id: String,
+    model: String,
+    auth_kind: &'static str,
+}
+
+/// The codex CLI credential in use: `codex-oauth` (ChatGPT login) or
+/// `codex-apikey` (`codex login --with-api-key`).
+pub fn codex_auth_kind() -> &'static str {
+    match auth_mode() {
+        Ok("chatgpt") => "codex-oauth",
+        Ok("apikey") => "codex-apikey",
+        _ => "codex-unknown",
+    }
+}
+
+/// `tokens:` label for a `thread/tokenUsage/updated` notification (cumulative
+/// for the thread). `None` when the update carries no tokens.
+fn codex_token_label(thread: &ThreadEngine, params: &Value) -> Option<String> {
+    let count = |field: &str| {
+        params
+            .pointer(&format!("/tokenUsage/total/{field}"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+    let total = count("totalTokens");
+    if total == 0 {
+        return None;
+    }
+    Some(
+        crate::llm_backend::TokenTelemetry {
+            total,
+            input: count("inputTokens"),
+            output: count("outputTokens"),
+            stream: thread.id.clone(),
+            auth_kind: thread.auth_kind.to_string(),
+            model: thread.model.clone(),
+        }
+        .label(),
+    )
+}
+
+/// `thread/start` with the chosen model (omitted → codex config default).
+/// Records the new thread as the client's active thread and returns its
+/// engine facts (the model codex reports for the thread, else the requested
+/// one).
+fn start_thread(client: &mut AppServerClient, model: Option<&str>, options: ThreadOptions) -> Result<ThreadEngine> {
+    let id = client.send_request("thread/start", thread_start_params(model, options))?;
     let resp = client.recv_response(id, |_, _| {})?;
     let tid = resp
         .get("thread")
@@ -941,7 +1084,14 @@ fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<Str
         .ok_or_else(|| anyhow!("codex_app_server_no_thread_id"))?
         .to_string();
     client.active_thread_id = Some(tid.clone());
-    Ok(tid)
+    let reported_model = resp
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .or(model)
+        .unwrap_or("codex-default")
+        .to_string();
+    Ok(ThreadEngine { id: tid, model: reported_model, auth_kind: codex_auth_kind() })
 }
 
 /// Run one turn (`turn` = thread/start + turn/start + stream) with the
@@ -1000,10 +1150,11 @@ pub fn run_codex_prompt_with_progress(
 
 /// Run a prompt via the dedicated narration app-server slot.
 ///
-/// Identical turn semantics to `run_codex_prompt_with_progress` (same
-/// `run_turn_on_client` body), but routes through `with_narration_app_server`
-/// so it uses the reserved narration slot and never blocks behind in-flight
-/// line analysis. This is the codex/native-oauth path for `run_narrator`.
+/// Routes through `with_narration_app_server` (reserved slot spawned with
+/// `NARRATION_PROFILE`: no MCP server, no tools, low effort) so it never
+/// blocks behind in-flight line analysis, picks the light model family first
+/// (same refusal fallback as analysis) and starts an ephemeral thread with a
+/// minimal base instruction. This is the codex path for `run_narrator`.
 pub fn run_codex_prompt_narration(
     prompt: &str,
     _timeout_ms: u64,
@@ -1018,7 +1169,14 @@ pub fn run_codex_prompt_narration(
             }
         }
     }
-    with_narration_app_server(|client| run_turn_on_client(client, prompt, &on_progress))
+    with_narration_app_server(|client| {
+        crate::llm_models::run_with_model_fallback(
+            client,
+            crate::llm_models::unusable_models(),
+            codex_narration_model_for_turn,
+            |client, model| run_turn_with_model(client, model, prompt, &on_progress, NARRATION_THREAD),
+        )
+    })
 }
 
 /// Drive one full Codex turn on an already-acquired client: start a thread,
@@ -1030,7 +1188,7 @@ fn run_turn_on_client(
     on_progress: &Option<CodexProgressFn>,
 ) -> Result<Value> {
     run_with_codex_model(client, |client, model| {
-        run_turn_with_model(client, model, prompt, on_progress)
+        run_turn_with_model(client, model, prompt, on_progress, ThreadOptions::default())
     })
 }
 
@@ -1040,10 +1198,12 @@ fn run_turn_with_model(
     model: Option<&str>,
     prompt: &str,
     on_progress: &Option<CodexProgressFn>,
+    options: ThreadOptions,
 ) -> Result<Value> {
     {
         // 1. Start a new thread
-        let thread_id = start_thread(client, model)?;
+        let thread = start_thread(client, model, options)?;
+        let thread_id = thread.id.clone();
 
         // 2. Start a turn with the prompt
         let turn_req_id = client.send_request(
@@ -1211,25 +1371,8 @@ fn run_turn_with_model(
                             }
                         }
                         "thread/tokenUsage/updated" => {
-                            if let Some(ref cb) = on_progress {
-                                let total = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("totalTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let input = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("inputTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let output = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("outputTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                if total > 0 {
-                                    cb(bytes_received, 0, &format!("tokens:{total}:{input}:{output}"));
-                                }
+                            if let (Some(cb), Some(label)) = (on_progress, codex_token_label(&thread, params)) {
+                                cb(bytes_received, 0, &label);
                             }
                         }
                         "account/rateLimits/updated" => {
@@ -1282,7 +1425,7 @@ pub fn run_synthesis_prompt(
     const SYNTHESIS_TOOLS: &[&str] = &[
         "get_run_context", "check_coverage", "validate_synthesis", "finalize_report",
     ];
-    let mut client = AppServerClient::spawn_with_tools(Some(SYNTHESIS_TOOLS))?;
+    let mut client = AppServerClient::spawn(SpawnProfile { mcp: McpTools::Only(SYNTHESIS_TOOLS), config: &[] })?;
     client.initialize()?;
     run_with_codex_model(&mut client, |client, model| {
         run_synthesis_turn_with_model(client, model, prompt, &on_progress)
@@ -1296,7 +1439,8 @@ fn run_synthesis_turn_with_model(
     prompt: &str,
     on_progress: &Option<CodexProgressFn>,
 ) -> Result<Value> {
-    let thread_id = start_thread(client, model)?;
+    let thread = start_thread(client, model, ThreadOptions::default())?;
+    let thread_id = thread.id.clone();
 
     let turn_req_id = client.send_request("turn/start", json!({
         "threadId": thread_id,
@@ -1355,11 +1499,8 @@ fn run_synthesis_turn_with_model(
                         break;
                     }
                     "thread/tokenUsage/updated" => {
-                        if let Some(ref cb) = on_progress {
-                            let total = params.pointer("/tokenUsage/total/totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let input = params.pointer("/tokenUsage/total/inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output = params.pointer("/tokenUsage/total/outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            cb(bytes_received, 0, &format!("tokens:{total}:{input}:{output}"));
+                        if let (Some(cb), Some(label)) = (on_progress, codex_token_label(&thread, params)) {
+                            cb(bytes_received, 0, &label);
                         }
                     }
                     _ => {}
@@ -2572,6 +2713,49 @@ mod tests {
     /// teardown invariant on the slot: after `stop_app_server` the narration
     /// slot is `None` and the call does not panic (it touches the slot
     /// unconditionally — a regression that skipped it would leak the process).
+    #[test]
+    fn narration_app_server_has_no_mcp_server_and_no_tools() {
+        let args = app_server_args(NARRATION_PROFILE, "C:/Alfred/alfred.exe", "C:/data");
+        assert_eq!(args[0], "app-server");
+        assert!(!args.iter().any(|a| a.contains("mcp_servers")), "no MCP server: {args:?}");
+        for expected in [
+            "web_search=\"disabled\"",
+            "model_reasoning_effort=\"low\"",
+            "features.shell_tool=false",
+            "features.unified_exec=false",
+        ] {
+            assert!(args.iter().any(|a| a == expected), "missing {expected}: {args:?}");
+        }
+        // Every override is a `-c` pair.
+        assert!(args[1..].chunks(2).all(|pair| pair[0] == "-c"));
+    }
+
+    #[test]
+    fn analysis_and_synthesis_app_servers_keep_their_mcp_tools() {
+        let analysis = app_server_args(ANALYSIS_PROFILE, "C:/Alfred/alfred.exe", "C:/data").join(" ");
+        assert!(analysis.contains("mcp_servers.alfred-mcp.command='C:/Alfred/alfred.exe'"));
+        assert!(analysis.contains("'--mcp-server', '--data-dir', 'C:/data'"));
+        assert!(analysis.contains(ALFRED_MCP_APPROVAL_OVERRIDE));
+        assert!(!analysis.contains("web_search"));
+        let synthesis = app_server_args(
+            SpawnProfile { mcp: McpTools::Only(&["check_coverage", "finalize_report"]), config: &[] },
+            "alfred",
+            "d",
+        )
+        .join(" ");
+        assert!(synthesis.contains("'--tools', 'check_coverage,finalize_report'"));
+    }
+
+    #[test]
+    fn narration_thread_replaces_instructions_and_is_ephemeral() {
+        let params = thread_start_params(Some("gpt-6-luna"), NARRATION_THREAD);
+        assert_eq!(params["model"], json!("gpt-6-luna"));
+        assert_eq!(params["ephemeral"], json!(true));
+        assert!(params["baseInstructions"].as_str().unwrap().contains("sans utiliser d'outil"));
+        let analysis = thread_start_params(None, ThreadOptions::default());
+        assert_eq!(analysis, json!({ "approvalPolicy": "never" }));
+    }
+
     #[test]
     fn stop_app_server_clears_narration_slot() {
         let _topology = POOL_TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());

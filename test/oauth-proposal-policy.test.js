@@ -108,22 +108,6 @@ test("codex+chatgpt -> none (already optimal)", () => {
   assert.deepEqual(out, { kind: "none" });
 });
 
-// ── native-oauth: already on OAuth path ───────────────────────────────
-
-test("native-oauth + probe ok -> none (already on OAuth)", () => {
-  const out = decideOauthProposal({
-    llmBackend: "native-oauth",
-    codexCurrentAuth: "chatgpt",
-    hasOauthBackup: false,
-    oauthProbeOk: true,
-    dismissedUntilMs: 0,
-    permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
-    nowMs: NOW,
-  });
-  assert.deepEqual(out, { kind: "none" });
-});
-
 // ── dismiss states ────────────────────────────────────────────────────
 
 test("dismissedUntilMs > now -> none (snoozed)", () => {

@@ -1035,7 +1035,7 @@ pub fn remote_fetch_macro_briefing() -> Result<Value> {
 /// Append `&canonical=<symbol>` to a query path when a non-empty resolved
 /// Yahoo symbol is present. Centralised so the trim/empty-rejection rule is
 /// applied identically across every endpoint that accepts canonical routing
-/// — keeps the v0.3 parity contract honest: all 3 LLM modes see the same
+/// — keeps the v0.3 parity contract honest: both LLM modes see the same
 /// canonical enrichment data (`product_llm_mode_parity_2026_04`).
 fn append_canonical(path: String, canonical: Option<&str>) -> String {
     match canonical.map(str::trim).filter(|s| !s.is_empty()) {

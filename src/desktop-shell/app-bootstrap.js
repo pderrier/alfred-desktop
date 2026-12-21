@@ -15,6 +15,16 @@ import {
   describeChatgptAuth,
 } from "/desktop-shell/chatgpt-auth-view.js";
 import {
+  LLM_CONNECTION,
+  LLM_CONNECTION_COPY,
+  applyLlmConnectionPlan,
+  connectionBackend,
+  connectionUsesApiKey,
+  deriveLlmConnection,
+  fillLlmConnectionCopy,
+  planLlmConnection,
+} from "/desktop-shell/llm-connection.js";
+import {
   shouldHaltForMandatoryUpdate,
   buildMandatoryUpdateStrings,
 } from "/desktop-shell/update-gate-policy.js";
@@ -95,51 +105,6 @@ export function initBootstrap(deps) {
       btn.textContent = "Continue anyway";
       btn.addEventListener("click", () => dismissSplash());
       setupNode.appendChild(btn);
-    }
-  }
-
-  /**
-   * Reveal the inline API-key fields on the splash connect card so the user
-   * can type their OpenAI key without leaving the splash.
-   *
-   * Two callers, two semantics:
-   *  - native-oauth -> native fallback: `{ selectBackend: "native" }`
-   *    selects the native radio (the backend is being switched to native).
-   *  - codex internal-auth fallback: `{ selectBackend: "codex" }` leaves
-   *    the codex radio selected — the backend stays on codex; only the
-   *    codex CLI's internal auth will be swapped to apikey on submit.
-   *
-   * The validation/submit flow is wired on the existing splash
-   * "Connect/Validate" button (handler below in this file); this helper
-   * only un-hides the fields and brings focus to the key input.
-   */
-  function revealSplashApiKeyInput(opts = {}) {
-    const selectBackend = opts.selectBackend || "native";
-    const connectNode = document.getElementById("splash-connect");
-    const loaderNode = document.getElementById("splash-loader");
-    const backendSelector = document.getElementById("splash-backend-selector");
-    const nativeFields = document.getElementById("splash-native-fields");
-    const apiKey = document.getElementById("splash-api-key");
-    const targetRadio = document.querySelector(
-      `input[name="splash-backend"][value="${selectBackend}"]`
-    );
-    const openaiBtn = document.getElementById("splash-openai-btn");
-    const openaiStatus = document.getElementById("splash-openai-status");
-
-    if (loaderNode) loaderNode.classList.add("hidden");
-    if (connectNode) connectNode.classList.remove("hidden");
-    if (backendSelector) backendSelector.classList.remove("hidden");
-    if (targetRadio) targetRadio.checked = true;
-    // Native-key fields are always shown when the user needs to paste a
-    // key, regardless of which backend the radio is currently on.
-    if (nativeFields) nativeFields.classList.remove("hidden");
-    if (openaiBtn) {
-      openaiBtn.textContent = "Validate";
-      openaiBtn.classList.remove("hidden");
-    }
-    if (openaiStatus) openaiStatus.textContent = "API key required";
-    if (apiKey) {
-      try { apiKey.focus(); } catch { /* focus not critical */ }
     }
   }
 
@@ -378,7 +343,7 @@ export function initBootstrap(deps) {
     let openaiOk = false;
     let finaryOk = false;
 
-    // Detect LLM backend + auto-fallback state.
+    // Detect LLM backend + codex auth-fallback state.
     //
     // `runtime_settings_local` is wrapped in a Tauri envelope
     // `{ok, action, result: {ok, settings: {values, overrides, ...}}}`.
@@ -390,11 +355,10 @@ export function initBootstrap(deps) {
     try {
       const settings = await bridge.getRuntimeSettings();
       settingsValues = settings?.values || {};
-      llmBackend = settingsValues.llm_backend || "codex";
+      llmBackend = settingsValues.llm_backend === "native" ? "native" : "codex";
     } catch { /* default to codex */ }
 
-    // Auto-fallback flag is stored as 0/1 integer; coerce to boolean.
-    const autoFallbackActive = Number(settingsValues.llm_backend_auto_fallback) === 1;
+    // Flag is stored as 0/1 integer; coerce to boolean.
     const codexAuthAutoFallbackActive =
       Number(settingsValues.codex_auth_auto_fallback) === 1;
 
@@ -410,6 +374,9 @@ export function initBootstrap(deps) {
     // API-key / codex probes below must not run for it.
     let chatgptSelected = false;
     let chatgptView = describeChatgptAuth(null);
+    // Connect-card choice forced by the codex rate-limit fallback (no saved
+    // key): "Moteur Codex · Clé API OpenAI", swapped automatically.
+    let forcedConnection = null;
 
     if (llmBackend === "native") {
       try {
@@ -430,16 +397,8 @@ export function initBootstrap(deps) {
           nativeKeyOk = result?.ok === true;
         }
       } catch { nativeKeyOk = false; }
-
-      // Only probe OAuth when we actually need it (auto-restore path).
-      if (nativeKeyOk && autoFallbackActive) {
-        try {
-          const probe = await bridge.getCodexSessionStatus();
-          probeResult = probe?.result || probe;
-        } catch { probeResult = null; }
-      }
-    } else if (llmBackend === "codex") {
-      // Codex (legacy) mode \u2014 probe the real CLI quota via `codex exec`. The
+    } else {
+      // Codex mode \u2014 probe the real CLI quota via `codex exec`. The
       // codex pipeline keeps running on either auth (chatgpt OAuth tokens or
       // an API key), so we also read the codex CLI's current internal auth
       // mode so the policy can decide between swap / restore / noop.
@@ -468,28 +427,10 @@ export function initBootstrap(deps) {
           codexCurrentAuth = (authEnvelope?.result || authEnvelope)?.mode || "none";
         }
       } catch { probeResult = null; }
-    } else {
-      // native-oauth \u2014 same probe as before (model/list via app-server).
-      setSplashStatus("Checking OpenAI\u2026");
-      try {
-        const status = await bridge.getCodexSessionStatus();
-        const r = status?.result || status;
-        if (r?.status === "no_binary") {
-          setSplashStatus("Installing Codex CLI...");
-          try {
-            if (tauriInvoke) await tauriInvoke("ensure_codex_local");
-            const status2 = await bridge.getCodexSessionStatus();
-            probeResult = status2?.result || status2;
-          } catch { probeResult = null; }
-        } else {
-          probeResult = r;
-        }
-      } catch { probeResult = null; }
     }
 
     const decision = decideFallback({
       llmBackend,
-      autoFallbackActive,
       probeResult,
       savedApiKey: settingsValues.openai_api_key || "",
       nativeKeyOk,
@@ -498,54 +439,7 @@ export function initBootstrap(deps) {
     });
     openaiOk = decision.openaiOk;
 
-    if (decision.action === "auto-restore-oauth" && tauriInvoke) {
-      try {
-        await tauriInvoke("runtime_settings_update_local", {
-          settings: { llm_backend: "native-oauth", llm_backend_auto_fallback: 0 }
-        });
-        llmBackend = "native-oauth";
-        showToast("OpenAI OAuth quota restored \u2014 switched back to your ChatGPT subscription.");
-      } catch { /* not critical -- stay on native */ }
-    } else if (decision.action === "clear-fallback-flag" && tauriInvoke) {
-      try {
-        await tauriInvoke("runtime_settings_update_local", {
-          settings: { llm_backend_auto_fallback: 0 }
-        });
-      } catch { /* not critical */ }
-    } else if (decision.action === "switch-to-native" && tauriInvoke) {
-      try {
-        await tauriInvoke("runtime_settings_update_local", {
-          settings: { llm_backend: "native", llm_backend_auto_fallback: 1 }
-        });
-        llmBackend = "native";
-        showToast("OpenAI OAuth quota exhausted \u2014 falling back to your saved API key.");
-        const result = await tauriInvoke("check_openai_api_key_local");
-        openaiOk = result?.ok === true;
-      } catch {
-        openaiOk = false;
-      }
-    } else if (decision.action === "reveal-key-input") {
-      // Persist the mode switch BEFORE the connect-card render runs (further
-      // below) -- otherwise that render would re-select the "native-oauth"
-      // radio from the stale local state and clobber `revealSplashApiKeyInput`.
-      // Mirrors the "switch-to-native" path; the only difference is that we
-      // need the user to type a key before the validation step.
-      if (tauriInvoke) {
-        try {
-          await tauriInvoke("runtime_settings_update_local", {
-            settings: { llm_backend: "native", llm_backend_auto_fallback: 1 }
-          });
-        } catch { /* not critical */ }
-      }
-      llmBackend = "native";
-      showToast(
-        "OpenAI OAuth quota exhausted \u2014 enter your OpenAI API key to continue.",
-        "error"
-      );
-      revealSplashApiKeyInput();
-      // Leave openaiOk=false so the splash renders the connect card and the
-      // existing API-key validation handler takes over.
-    } else if (decision.action === "codex-swap-to-apikey" && tauriInvoke) {
+    if (decision.action === "codex-swap-to-apikey" && tauriInvoke) {
       // Codex mode is self-healing: keep the codex pipeline, swap the codex
       // CLI's stored auth from chatgpt OAuth to apikey using the saved key.
       setSplashStatus("OAuth quota exhausted \u2014 switching codex to API key\u2026");
@@ -568,14 +462,13 @@ export function initBootstrap(deps) {
       }
     } else if (decision.action === "codex-reveal-key-input") {
       // No saved API key \u2014 keep llm_backend=codex (the pipeline doesn't
-      // change). The validate handler below detects "codex + no auth"
-      // and runs swap_codex_to_apikey_local on submit instead of switching
-      // backends.
+      // change). The connect card opens on "Moteur Codex · Clé API OpenAI";
+      // its validate handler swaps the codex credential on submit.
       showToast(
         "OAuth quota exhausted \u2014 paste your OpenAI API key to keep using Codex.",
         "error"
       );
-      revealSplashApiKeyInput({ selectBackend: "codex" });
+      forcedConnection = LLM_CONNECTION.CODEX_APIKEY;
       // Leave openaiOk=false so the connect card stays up.
     } else if (decision.action === "codex-restore-oauth" && tauriInvoke) {
       // Throttle restore attempts: if a previous restore failed recently the
@@ -749,39 +642,25 @@ export function initBootstrap(deps) {
     setSplashStatus("Connect your accounts to get started");
     if (connectNode) connectNode.classList.remove("hidden");
 
-    // Show backend selector when OpenAI is not connected
+    // "Connexion à OpenAI" selector (llm-connection.js) — shown when OpenAI
+    // is not connected.
     const backendSelector = document.getElementById("splash-backend-selector");
-    const splashNativeFields = document.getElementById("splash-native-fields");
+    const betaNode = document.getElementById("splash-llm-beta");
+    const chatgptFields = document.getElementById("splash-chatgpt-fields");
+    const apikeyFields = document.getElementById("splash-apikey-fields");
     const splashApiKey = document.getElementById("splash-api-key");
     const splashApiBase = document.getElementById("splash-api-base");
     const splashApikeyHint = document.getElementById("splash-apikey-hint");
-    const backendRadios = document.querySelectorAll('input[name="splash-backend"]');
-
-    if (!openaiOk && backendSelector) {
-      backendSelector.classList.remove("hidden");
-      // Pre-select current backend
-      const currentRadio = document.querySelector(`input[name="splash-backend"][value="${llmBackend}"]`);
-      if (currentRadio) currentRadio.checked = true;
-      if (llmBackend === "native") splashNativeFields?.classList.remove("hidden");
-
-      // Toggle native fields on radio change
-      for (const radio of backendRadios) {
-        radio.addEventListener("change", () => {
-          const selected = document.querySelector('input[name="splash-backend"]:checked')?.value;
-          const isNative = selected === "native";
-          splashNativeFields?.classList.toggle("hidden", !isNative);
-          // Update OpenAI row label
-          if (openaiBtn) openaiBtn.textContent = isNative ? "Validate" : "Connect";
-          if (openaiStatusNode) openaiStatusNode.textContent = isNative ? "API key required" : "not connected";
-          if (splashApikeyHint) splashApikeyHint.textContent = "";
-        });
-      }
-    }
+    const splashChatgptBtn = document.getElementById("splash-chatgpt-btn");
+    const splashChatgptHint = document.getElementById("splash-chatgpt-hint");
+    const connectionRadios = Array.from(document.querySelectorAll('input[name="splash-llm-connection"]'));
+    const selectedConnection = () =>
+      connectionRadios.find((r) => r.checked)?.value || LLM_CONNECTION.CODEX_CHATGPT;
 
     function setRowStatus(iconNode, statusNode, btn, ok, label) {
       if (ok) {
         if (iconNode) { iconNode.textContent = "\u2713"; iconNode.style.color = "#2f8f5d"; }
-        if (statusNode) statusNode.textContent = "connected";
+        if (statusNode) statusNode.textContent = LLM_CONNECTION_COPY.connected;
         if (btn) btn.classList.add("hidden");
       } else {
         if (iconNode) { iconNode.textContent = "\u25CB"; iconNode.style.color = "#c9873a"; }
@@ -790,12 +669,49 @@ export function initBootstrap(deps) {
       }
     }
 
-    const nativeLabel = llmBackend !== "native"
-      ? "not connected"
-      : chatgptSelected ? chatgptView.label : "API key required";
-    setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, nativeLabel);
-    if (llmBackend === "native" && openaiBtn) openaiBtn.textContent = "Validate";
+    /** Fields + OpenAI row button for the selected choice. */
+    function renderConnectionChoice() {
+      const selected = selectedConnection();
+      const isSiwc = selected === LLM_CONNECTION.NATIVE_CHATGPT;
+      const note = LLM_CONNECTION_COPY.options[selected]?.note || "";
+      chatgptFields?.classList.toggle("hidden", !isSiwc);
+      apikeyFields?.classList.toggle("hidden", !connectionUsesApiKey(selected));
+      splashApiBase?.classList.toggle("hidden", selected !== LLM_CONNECTION.NATIVE_APIKEY);
+      if (splashApikeyHint) { splashApikeyHint.textContent = note; splashApikeyHint.style.color = ""; }
+      if (splashChatgptHint) splashChatgptHint.textContent = isSiwc && chatgptSelected ? chatgptView.label : note;
+      if (splashChatgptBtn) splashChatgptBtn.textContent = chatgptSelected ? chatgptView.loginLabel : CHATGPT_COPY.login;
+      if (betaNode && connectionBackend(selected) === "native") betaNode.open = true;
+      if (openaiOk) return;
+      // SIWC signs in with its own button; the row button covers the others.
+      openaiBtn?.classList.toggle("hidden", isSiwc);
+      if (openaiBtn) {
+        openaiBtn.textContent = connectionUsesApiKey(selected)
+          ? LLM_CONNECTION_COPY.validateKey
+          : LLM_CONNECTION_COPY.codexLogin;
+      }
+      if (openaiStatusNode) openaiStatusNode.textContent = LLM_CONNECTION_COPY.notConnected;
+    }
+
+    if (!openaiOk && backendSelector) {
+      fillLlmConnectionCopy(backendSelector);
+      backendSelector.classList.remove("hidden");
+      const initial = forcedConnection || deriveLlmConnection({
+        llmBackend,
+        codexAuthMode: codexCurrentAuth,
+        chatgptStatus: { selected: chatgptSelected },
+      });
+      for (const radio of connectionRadios) {
+        radio.checked = radio.value === initial;
+        radio.addEventListener("change", renderConnectionChoice);
+      }
+      if (forcedConnection && splashApiKey) {
+        try { splashApiKey.focus(); } catch { /* focus not critical */ }
+      }
+    }
+
+    setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, LLM_CONNECTION_COPY.notConnected);
     setRowStatus(finaryIconNode, finaryStatusNode, finaryBtn, finaryOk, "session expired");
+    renderConnectionChoice();
 
     // Enable "Continue" only when OpenAI is connected (required)
     const continueBtn = document.getElementById("splash-continue");
@@ -804,197 +720,97 @@ export function initBootstrap(deps) {
     }
     updateContinueBtn();
 
-    // OpenAI connect handler — adapts to selected backend
+    function markOpenaiConnected() {
+      clearErrorToasts();
+      setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, true, "");
+      backendSelector?.classList.add("hidden");
+      updateContinueBtn();
+      if (finaryOk) dismissSplash();
+    }
+
+    /** Whether the just-applied choice can serve an analysis (local checks). */
+    async function verifyConnection(target) {
+      if (target === LLM_CONNECTION.CODEX_APIKEY) return true; // `codex login --with-api-key` accepted it
+      if (target === LLM_CONNECTION.NATIVE_APIKEY) {
+        const result = tauriInvoke ? await tauriInvoke("check_openai_api_key_local") : null;
+        return result?.ok === true;
+      }
+      const status = await bridge.getCodexSessionStatus();
+      return (status?.result || status)?.logged_in === true;
+    }
+
+    // OpenAI row button: apply the selected codex / API-key choice.
     openaiBtn?.addEventListener("click", async function handler() {
-      const selectedBackend = document.querySelector('input[name="splash-backend"]:checked')?.value || llmBackend;
-
-      // Codex internal-auth-fallback path: the splash revealed the API-key
-      // input under the codex radio (decision="codex-reveal-key-input").
-      // Detect this state by: backend=codex AND the native-fields card is
-      // visible. On submit, swap the codex CLI's internal auth chatgpt ->
-      // apikey instead of switching backends.
-      const codexNeedsApiKey =
-        selectedBackend === "codex"
-        && splashNativeFields
-        && !splashNativeFields.classList.contains("hidden");
-
-      if (codexNeedsApiKey) {
-        const key = splashApiKey?.value?.trim();
-        if (!key) {
-          if (splashApikeyHint) splashApikeyHint.textContent = "Enter your OpenAI API key above.";
-          return;
-        }
-        this.disabled = true;
-        this.textContent = "Switching codex…";
-        if (splashApikeyHint) splashApikeyHint.textContent = "";
-        try {
-          if (tauriInvoke) {
-            // Persist the key + mark the auth-fallback active BEFORE the
-            // swap so a crash mid-swap can be picked up next launch.
-            // llm_backend stays codex; llm_backend_auto_fallback is a
-            // separate (inter-mode) flag and must not be touched here.
-            await tauriInvoke("runtime_settings_update_local", {
-              settings: {
-                openai_api_key: key,
-                codex_auth_auto_fallback: 1,
-              }
-            });
-            await tauriInvoke("swap_codex_to_apikey_local", { apiKey: key });
-          }
-          openaiOk = true;
-          clearErrorToasts();
-          showToast("Codex now using your OpenAI API key.");
-          setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, true, "connected");
-          backendSelector?.classList.add("hidden");
-          if (splashApikeyHint) {
-            splashApikeyHint.textContent = "Codex internal auth swapped to API key.";
-            splashApikeyHint.style.color = "#2f8f5d";
-          }
-          updateContinueBtn();
-          if (openaiOk && finaryOk) dismissSplash();
-        } catch (error) {
-          this.textContent = "Retry";
-          this.disabled = false;
-          if (splashApikeyHint) splashApikeyHint.textContent = typeof error === "string" ? error : (error?.message || "Codex auth swap failed");
-        }
+      const target = selectedConnection();
+      const apiBase = splashApiBase?.value?.trim() || "";
+      const plan = planLlmConnection({
+        target,
+        apiKey: splashApiKey?.value || "",
+        codexAuthMode: codexCurrentAuth,
+        codexLoggedIn: false,
+        codexHasOauthBackup: false,
+        chatgptStatus: { selected: chatgptSelected },
+        autoFallback: target === forcedConnection,
+      });
+      const hint = connectionUsesApiKey(target) ? splashApikeyHint : hintNode;
+      if (plan.error) {
+        if (hint) hint.textContent = plan.error;
         return;
       }
-
-      if (selectedBackend === "native") {
-        // Native backend — validate API key from splash input
-        const key = splashApiKey?.value?.trim();
-        if (!key) {
-          if (splashApikeyHint) splashApikeyHint.textContent = "Enter your OpenAI API key above.";
-          return;
-        }
-        this.disabled = true;
-        this.textContent = "Validating\u2026";
-        if (splashApikeyHint) splashApikeyHint.textContent = "";
-
-        try {
-          // Validating an API key is an explicit switch to the API key: while
-          // a ChatGPT sign-in is selected it stays authoritative for the
-          // native backend, so sign out of it first (revokes the session).
-          if (chatgptSelected) {
-            await bridge.chatgptLogout();
-            chatgptSelected = false;
-            showToast(CHATGPT_COPY.logoutDone);
-          }
-          // Save backend + key to settings, then validate.
-          // Manual user action — clear BOTH auto-fallback flags so we don't
-          // try to auto-restore on the next launch.
-          const apiBase = splashApiBase?.value?.trim() || "";
-          if (tauriInvoke) {
-            await tauriInvoke("runtime_settings_update_local", {
-              settings: {
-                llm_backend: "native",
-                openai_api_key: key,
-                llm_backend_auto_fallback: 0,
-                codex_auth_auto_fallback: 0,
-                ...(apiBase ? { openai_api_base: apiBase } : {}),
-              }
-            });
-          }
-          const result = tauriInvoke ? await tauriInvoke("check_openai_api_key_local") : null;
-          openaiOk = result?.ok === true;
-          setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, "API key invalid");
-          if (openaiOk) {
-            // Clear the persistent "OAuth quota exhausted" toast (if any) — the
-            // user has now resolved the condition by providing a working key.
-            clearErrorToasts();
-            if (splashApikeyHint) splashApikeyHint.textContent = `Connected (${result.models_available} models)`;
-            splashApikeyHint.style.color = "#2f8f5d";
-            backendSelector?.classList.add("hidden");
-          } else {
-            if (splashApikeyHint) splashApikeyHint.textContent = "API key validation failed. Check your key.";
-            this.textContent = "Validate";
-            this.disabled = false;
-          }
-          updateContinueBtn();
-          if (openaiOk && finaryOk) dismissSplash();
-        } catch (error) {
-          this.textContent = "Retry";
-          this.disabled = false;
-          if (splashApikeyHint) splashApikeyHint.textContent = typeof error === "string" ? error : (error?.message || "Validation failed");
-        }
-        return;
-      }
-
-      // Codex or native-oauth backend — save backend choice, then do OAuth login.
-      // Manual user action — clear BOTH auto-fallback flags.
-      if (tauriInvoke) {
-        try {
-          await tauriInvoke("runtime_settings_update_local", {
-            settings: {
-              llm_backend: selectedBackend,
-              llm_backend_auto_fallback: 0,
-              codex_auth_auto_fallback: 0,
-            }
-          });
-        } catch {}
-      }
+      if (target === LLM_CONNECTION.NATIVE_APIKEY && apiBase) plan.settings.openai_api_base = apiBase;
       this.disabled = true;
-      this.textContent = "Signing in...";
-      if (hintNode) hintNode.textContent = "A browser window will open for sign-in.";
+      this.textContent = LLM_CONNECTION_COPY.codexLoginPending;
+      if (hint) hint.textContent = plan.steps.includes("codex-login") ? CHATGPT_COPY.loginHint : "";
       try {
-        await bridge.codexSessionLogin();
-        const status = await bridge.getCodexSessionStatus();
-        const r = status?.result || status;
-        openaiOk = r?.logged_in === true;
-        setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, "not connected");
-        if (hintNode) hintNode.textContent = openaiOk ? "" : "Sign-in did not complete.";
-        if (openaiOk) {
-          // Clear the persistent "OAuth quota exhausted" toast (if any) — the
-          // user has now resolved the condition by signing back in.
-          clearErrorToasts();
-          backendSelector?.classList.add("hidden");
+        await applyLlmConnectionPlan(plan, { invoke: tauriInvoke, bridge });
+        if (plan.steps.includes("chatgpt-logout")) {
+          chatgptSelected = false;
+          showToast(CHATGPT_COPY.logoutDone);
         }
-        if (!openaiOk) { this.textContent = "Connect"; this.disabled = false; }
-        updateContinueBtn();
-        if (openaiOk && finaryOk) dismissSplash();
-      } catch (error) {
-        this.textContent = "Retry";
+        llmBackend = connectionBackend(target);
+        if (target === LLM_CONNECTION.CODEX_APIKEY) codexCurrentAuth = "apikey";
+        openaiOk = await verifyConnection(target);
         this.disabled = false;
-        if (hintNode) hintNode.textContent = formatBridgeError(error);
+        if (openaiOk) {
+          if (hint) hint.textContent = "";
+          markOpenaiConnected();
+        } else {
+          renderConnectionChoice();
+          if (hint) hint.textContent = connectionUsesApiKey(target)
+            ? "La clé n'a pas été acceptée. Vérifie-la."
+            : "La connexion n'a pas abouti.";
+        }
+      } catch (error) {
+        this.disabled = false;
+        renderConnectionChoice();
+        if (hint) hint.textContent = formatBridgeError(error);
       }
     });
 
-    // Sign in with ChatGPT (native backend) — Alfred's own OAuth client.
-    const splashChatgptBtn = document.getElementById("splash-chatgpt-btn");
-    const splashChatgptHint = document.getElementById("splash-chatgpt-hint");
-    if (chatgptSelected && splashChatgptBtn) splashChatgptBtn.textContent = chatgptView.loginLabel;
+    // Sign in with ChatGPT (native backend, beta) — Alfred's own OAuth client.
     splashChatgptBtn?.addEventListener("click", async function handler() {
       this.disabled = true;
       this.textContent = CHATGPT_COPY.loginPending;
       if (splashChatgptHint) splashChatgptHint.textContent = CHATGPT_COPY.loginHint;
       try {
-        const view = describeChatgptAuth(await bridge.chatgptLogin());
-        // Signing in is an explicit choice of the native backend; clear
-        // both auto-fallback flags like every other manual backend choice.
-        if (tauriInvoke) {
-          await tauriInvoke("runtime_settings_update_local", {
-            settings: { llm_backend: "native", llm_backend_auto_fallback: 0, codex_auth_auto_fallback: 0 }
-          });
-        }
+        const status = await bridge.chatgptLogin();
+        chatgptView = describeChatgptAuth(status);
+        chatgptSelected = chatgptView.selected;
+        // Signing in is an explicit choice of the native backend.
+        const plan = planLlmConnection({ target: LLM_CONNECTION.NATIVE_CHATGPT, chatgptStatus: status });
+        if (!plan.error) await applyLlmConnectionPlan(plan, { invoke: tauriInvoke, bridge });
         llmBackend = "native";
-        const nativeRadio = document.querySelector('input[name="splash-backend"][value="native"]');
-        if (nativeRadio) nativeRadio.checked = true;
-        openaiOk = view.connected;
-        setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, view.label);
-        if (splashChatgptHint) splashChatgptHint.textContent = view.label;
-        if (openaiOk) {
-          clearErrorToasts();
-          showToast(CHATGPT_COPY.loginSuccess);
-          backendSelector?.classList.add("hidden");
-        } else {
-          this.textContent = view.loginLabel;
-          this.disabled = false;
-        }
-        updateContinueBtn();
-        if (openaiOk && finaryOk) dismissSplash();
-      } catch (error) {
-        this.textContent = CHATGPT_COPY.login;
+        openaiOk = chatgptView.connected;
         this.disabled = false;
+        if (openaiOk) {
+          showToast(CHATGPT_COPY.loginSuccess);
+          markOpenaiConnected();
+        } else {
+          renderConnectionChoice();
+        }
+      } catch (error) {
+        this.disabled = false;
+        this.textContent = CHATGPT_COPY.login;
         if (splashChatgptHint) splashChatgptHint.textContent = chatgptLoginErrorMessage(error);
       }
     });

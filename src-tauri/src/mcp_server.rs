@@ -566,7 +566,7 @@ fn tool_get_run_context(data_dir: &Path, params: &Value) -> Result<Value> {
     all_lines.extend(watchlist_line_ids);
 
     // Phase 1: forward cross_account_context so the synthesis turn (codex MCP)
-    // sees the same cross-account block as the native/native-oauth paths.
+    // sees the same cross-account block as the native paths.
     // Themes are freshly aggregated from line_memory so the LLM sees the
     // most recent state, not the one frozen at collection time.
     let mut cross_account_context = run_state
@@ -1273,8 +1273,8 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
     // validator sees the LLM's actual conviction value, but BEFORE persist
     // so the downgrade is visible in every downstream consumer (sidecar
     // JSONL → run_state → line_memory → synthesis cross-check → UI). The
-    // guard runs at this single funnel point shared by all 3 LLM modes
-    // (codex / native / native-oauth) per the parity contract — see
+    // guard runs at this single funnel point shared by both LLM modes
+    // (codex / native) per the parity contract — see
     // `docs/llm-mode-parity-contract.md`.
     if crate::llm_post_processing::enforce_data_quality_guards(&mut rec) {
         let ticker_for_log = as_text(rec.get("ticker"));
@@ -1301,7 +1301,7 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
     // inside `load_run_state`) — the cumulative source of truth — NOT from a raw
     // line count of the `_mcp_results.jsonl` sidecar. The sidecar is renamed away
     // by `merge_mcp_results` after every batch, so counting its lines reset the
-    // count to ~1 each batch in native/native-oauth mode (the narrator then
+    // count to ~1 each batch in native mode (the narrator then
     // reported "1/35" and concluded Alfred was stuck/looping). `pending_recommandations`
     // accumulates across batches and is the same set the coverage gate counts.
     let run_state = load_run_state(data_dir, &run_id)?;
@@ -1385,7 +1385,7 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
 
     // P2-7 — backfill `limit_price` and `estimated_amount_eur` from the
     // rationale string when the LLM left them null. Runs at this single
-    // funnel point shared by all 3 LLM modes (codex / native / native-oauth)
+    // funnel point shared by both LLM modes (codex / native)
     // per the parity contract. Pure post-processing: never overwrites a
     // populated value; never invents data when the rationale has no EUR
     // price token.
@@ -1586,7 +1586,7 @@ fn tool_finalize_report(data_dir: &Path, params: &Value) -> Result<Value> {
     // flush (or a later evict) would overwrite the disk file with the now-stale
     // cache snapshot — clobbering composed_payload, validation_corrections, and
     // the completed orchestration status (the "Partial latest-run artifact" bug
-    // in native / native-oauth mode). Evicting first makes disk the single
+    // in native mode). Evicting first makes disk the single
     // source of truth for the whole compose step: the read sees the freshly
     // flushed state (positions + watchlist.items + recommendations + done
     // line_status, all written through the cache), and nothing flushes over the
@@ -2356,7 +2356,7 @@ mod tests {
             &line_context, &run_state, None, None,
         );
 
-        // build_native_line_prompt (native / native-oauth).
+        // build_native_line_prompt (native).
         let native_line_data = json!({
             "position": {},
             "market_data": {},

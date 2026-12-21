@@ -2,7 +2,7 @@
 //!
 //! Single home for everything that decides *which* model a call uses and
 //! *how* an LLM failure is classified, shared by the codex app-server path
-//! (`codex.rs` — codex + native-oauth modes) and the direct API path
+//! (`codex.rs` — codex mode) and the direct API path
 //! (`openai_client.rs` — native mode):
 //!
 //! - [`model_score`] / [`rank_models`]: generic `gpt-<major>.<minor>[-suffix]`
@@ -227,6 +227,31 @@ pub fn order_candidates(prefs: &ModelPreferences, catalog: &[CatalogEntry]) -> V
     ordered
 }
 
+// ── Light model (run narration) ───────────────────────────────────
+
+/// Model-family marker of the light models used for run narration (short
+/// cosmetic toasts): any catalog id containing it qualifies (`gpt-6-luna`,
+/// `gpt-5.6-luna`, …) — never a hardcoded full id.
+pub const LIGHT_MODEL_MARKER: &str = "luna";
+
+/// Candidates for a light call: every `luna` id, best-ranked first, then the
+/// normal candidate order (used as-is when the catalog has no light model,
+/// and as the fallback when the provider refuses the light ones).
+pub fn light_first(candidates: &[String]) -> Vec<String> {
+    let light: Vec<String> = candidates
+        .iter()
+        .filter(|m| m.to_ascii_lowercase().contains(LIGHT_MODEL_MARKER))
+        .cloned()
+        .collect();
+    let mut ordered = rank_models(&light);
+    for m in candidates {
+        if !ordered.contains(m) {
+            ordered.push(m.clone());
+        }
+    }
+    ordered
+}
+
 // ── Unusable-model set ────────────────────────────────────────────
 
 /// Models the provider refused (`model_not_found`) — never selected again.
@@ -401,6 +426,36 @@ pub fn classify_llm_error(msg: &str) -> LlmErrorClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn light_first_prefers_the_best_ranked_luna_then_keeps_normal_order() {
+        // codex 0.179 catalog shape (2026-12-21).
+        let candidates = ids(&["gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.6-luna", "gpt-6-luna", "gpt-5.5"]);
+        assert_eq!(
+            light_first(&candidates),
+            ids(&["gpt-6-luna", "gpt-5.6-luna", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.5"])
+        );
+    }
+
+    #[test]
+    fn light_first_without_a_light_model_is_the_normal_order() {
+        let candidates = ids(&["gpt-6.3-astra", "gpt-5.5"]);
+        assert_eq!(light_first(&candidates), candidates);
+        assert!(light_first(&[]).is_empty());
+    }
+
+    #[test]
+    fn refused_light_model_falls_back_to_the_next_candidate() {
+        let unusable = UnusableModels::default();
+        let order = light_first(&ids(&["gpt-6.3-astra", "gpt-6-luna"]));
+        assert_eq!(unusable.select(&order).unwrap().as_deref(), Some("gpt-6-luna"));
+        unusable.mark("gpt-6-luna");
+        assert_eq!(unusable.select(&order).unwrap().as_deref(), Some("gpt-6.3-astra"));
+    }
     use serde_json::json;
 
     fn s(v: &[&str]) -> Vec<String> {

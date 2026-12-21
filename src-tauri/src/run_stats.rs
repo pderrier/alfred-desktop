@@ -34,19 +34,7 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
     let mut signals: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut first_event_ts = String::new();
     let mut last_event_ts = String::new();
-    // Native mode emits ONE token_usage event per LLM call (at
-    // response.completed in openai_client.rs), so totals across parallel
-    // line workers must be SUMMED. Codex mode emits cumulative
-    // per-thread updates within a single stream — keep MAX semantics so
-    // a single call isn't multi-counted. Events tagged `mode: "native"`
-    // route to the sum bucket; everything else (codex + legacy untagged
-    // pre-mode-tag JSONL files) keeps the max behaviour.
-    let mut native_sum_total = 0u64;
-    let mut native_sum_input = 0u64;
-    let mut native_sum_output = 0u64;
-    let mut other_max_total = 0u64;
-    let mut other_max_input = 0u64;
-    let mut other_max_output = 0u64;
+    let mut tokens = TokenTally::default();
     let mut token_updates = 0u32;
     let mut last_rate_limit_pct = 0u64;
 
@@ -98,21 +86,7 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
                 }
             }
             "token_usage" => {
-                let total = event.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-                let input = event.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
-                let output = event.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
-                let mode = event.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-                if mode == "native" {
-                    // Native: one event = one whole LLM call. Sum.
-                    native_sum_total += total;
-                    native_sum_input += input;
-                    native_sum_output += output;
-                } else {
-                    // Codex / legacy untagged: cumulative per stream. Max.
-                    if total > other_max_total { other_max_total = total; }
-                    if input > other_max_input { other_max_input = input; }
-                    if output > other_max_output { other_max_output = output; }
-                }
+                tokens.add(&event);
                 token_updates += 1;
             }
             "rate_limit" => {
@@ -145,11 +119,9 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
             "reasoning_steps": reasoning_steps,
             "total_progress_events": total_progress_events,
         },
-        "token_usage": build_token_usage_summary(
-            native_sum_total, native_sum_input, native_sum_output,
-            other_max_total, other_max_input, other_max_output,
-            token_updates, last_rate_limit_pct,
-        ),
+        "token_usage": tokens.summary(token_updates, last_rate_limit_pct),
+        "llm_engine": tokens.engine(),
+        "narration_tokens": tokens.narration.summary(),
         "signals": signals,
         "timing": {
             "first_event": first_event_ts,
@@ -158,7 +130,216 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
     })
 }
 
-// ── Cost / model exposure for the report footer ──
+// ── Telemetry events (writer) ──
+
+/// `mode` of run-narration token events (see `NarrationTally`).
+pub const NARRATION_MODE: &str = "narration";
+
+/// JSONL progress event for a telemetry label (`tokens:` / `rate_limit:`),
+/// read back by `aggregate_from_progress_file`. `mode` tells the aggregator
+/// how to total: `native` = one event per call (summed), `codex` =
+/// cumulative per app-server thread (`stream`; max per stream, summed across
+/// streams), `narration` = run-narration toasts (separate bucket).
+/// `auth_kind` / `model` record the engine that served it.
+pub fn telemetry_progress_event(label: &str, mode: &str) -> Value {
+    match crate::llm_backend::TokenTelemetry::parse(label) {
+        Some(t) => json!({
+            "type": "token_usage",
+            "mode": mode,
+            "total": t.total,
+            "input": t.input,
+            "output": t.output,
+            "stream": t.stream,
+            "auth_kind": t.auth_kind,
+            "model": t.model,
+        }),
+        None => json!({
+            "type": "rate_limit",
+            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
+        }),
+    }
+}
+
+/// Append a telemetry label of `run_id` to its progress JSONL
+/// (`<data_dir>/runtime-state/<run_id>_mcp_progress.jsonl`). Best-effort:
+/// statistics never fail a run.
+pub fn append_telemetry_event(data_dir: &std::path::Path, run_id: &str, label: &str, mode: &str) {
+    use std::io::Write;
+    let path = data_dir.join("runtime-state").join(format!("{run_id}_mcp_progress.jsonl"));
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let event = telemetry_progress_event(label, mode);
+        let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+    }
+}
+
+// ── Token accounting ──
+//
+// Both engines report "tokens consumed by the run":
+// - native (`mode: "native"`): one event per completed LLM call → summed.
+// - codex (`mode: "codex"`, and legacy untagged events): each app-server
+//   thread reports its CUMULATIVE usage → max per thread (`stream`), then
+//   summed across threads. Batches run on parallel threads, so a single
+//   max over the whole run under-counted codex runs. Legacy events carry no
+//   stream and share one bucket (the former max behaviour).
+
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    total: u64,
+    input: u64,
+    output: u64,
+}
+
+impl Counts {
+    fn of(event: &Value) -> Self {
+        let n = |k: &str| event.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        Self { total: n("total"), input: n("input"), output: n("output") }
+    }
+    fn add(&mut self, o: Counts) {
+        self.total += o.total;
+        self.input += o.input;
+        self.output += o.output;
+    }
+    fn max(&mut self, o: Counts) {
+        self.total = self.total.max(o.total);
+        self.input = self.input.max(o.input);
+        self.output = self.output.max(o.output);
+    }
+}
+
+/// Run-narration tokens (cosmetic toasts), kept OUT of the run's analysis
+/// totals and engine: one event per direct call (no stream → summed) or a
+/// codex thread's cumulative usage (stream → max per thread, summed).
+#[derive(Default)]
+struct NarrationTally {
+    direct: Counts,
+    direct_calls: u32,
+    by_stream: std::collections::BTreeMap<String, Counts>,
+    models: std::collections::BTreeSet<String>,
+}
+
+impl NarrationTally {
+    fn add(&mut self, counts: Counts, stream: String, model: String) {
+        if stream.is_empty() {
+            self.direct.add(counts);
+            self.direct_calls += 1;
+        } else {
+            self.by_stream.entry(stream).or_default().max(counts);
+        }
+        if !model.is_empty() {
+            self.models.insert(model);
+        }
+    }
+
+    fn summary(&self) -> Value {
+        let mut all = self.direct;
+        for c in self.by_stream.values() {
+            all.add(*c);
+        }
+        json!({
+            "total_tokens": all.total,
+            "input_tokens": all.input,
+            "output_tokens": all.output,
+            "calls": self.direct_calls as usize + self.by_stream.len(),
+            "models": self.models.iter().collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct TokenTally {
+    native: Counts,
+    codex_by_stream: std::collections::BTreeMap<String, Counts>,
+    auth_kinds: std::collections::BTreeSet<String>,
+    models: std::collections::BTreeSet<String>,
+    narration: NarrationTally,
+}
+
+impl TokenTally {
+    fn add(&mut self, event: &Value) {
+        let counts = Counts::of(event);
+        let text = |k: &str| event.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if text("mode") == NARRATION_MODE {
+            self.narration.add(counts, text("stream"), text("model"));
+            return;
+        }
+        if text("mode") == "native" {
+            self.native.add(counts);
+        } else {
+            self.codex_by_stream.entry(text("stream")).or_default().max(counts);
+        }
+        for (set, value) in [(&mut self.auth_kinds, text("auth_kind")), (&mut self.models, text("model"))] {
+            if !value.is_empty() {
+                set.insert(value);
+            }
+        }
+    }
+
+    fn codex(&self) -> Counts {
+        let mut sum = Counts::default();
+        for c in self.codex_by_stream.values() {
+            sum.add(*c);
+        }
+        sum
+    }
+
+    fn summary(&self, token_updates: u32, last_rate_limit_pct: u64) -> Value {
+        let codex = self.codex();
+        let mut all = self.native;
+        all.add(codex);
+        json!({
+            "total_tokens": all.total,
+            "input_tokens": all.input,
+            "output_tokens": all.output,
+            "token_updates": token_updates,
+            "rate_limit_pct": last_rate_limit_pct,
+            "model": self.model_label(),
+            "cost_eur": compute_cost_eur(all.input, all.output),
+            // Per-engine sub-totals (same "consumed by the run" meaning).
+            "native_total_tokens": self.native.total,
+            "codex_total_tokens": codex.total,
+            "codex_threads": self.codex_by_stream.keys().filter(|k| !k.is_empty()).count(),
+        })
+    }
+
+    /// Models the provider reported, joined (`null` when no event named one:
+    /// runs recorded before engine fields existed).
+    fn model_label(&self) -> Value {
+        if self.models.is_empty() {
+            Value::Null
+        } else {
+            json!(self.models.iter().cloned().collect::<Vec<_>>().join(", "))
+        }
+    }
+
+    /// Engine that actually served the run, from the token events:
+    /// `backend` codex | native | mixed, `auth_kind` codex-oauth |
+    /// codex-apikey | siwc | apikey | mixed, `model`. `null` when no event
+    /// carried engine fields.
+    fn engine(&self) -> Value {
+        if self.auth_kinds.is_empty() && self.models.is_empty() {
+            return Value::Null;
+        }
+        let backends: std::collections::BTreeSet<&str> = self
+            .auth_kinds
+            .iter()
+            .map(|k| if k.starts_with("codex-") { "codex" } else { "native" })
+            .collect();
+        let single = |set: Vec<String>| match set.len() {
+            0 => Value::Null,
+            1 => json!(set[0]),
+            _ => json!("mixed"),
+        };
+        json!({
+            "backend": single(backends.iter().map(|b| b.to_string()).collect()),
+            "auth_kind": single(self.auth_kinds.iter().cloned().collect()),
+            "model": self.model_label(),
+            "auth_kinds": self.auth_kinds.iter().collect::<Vec<_>>(),
+            "models": self.models.iter().collect::<Vec<_>>(),
+        })
+    }
+}
+
+// ── Cost exposure for the report footer ──
 //
 // GPT-5 published pricing (2025): $1.25 per 1M input tokens, $10 per 1M
 // output tokens. Conversion rate USD→EUR defaults to 0.92 (broad mid-2025
@@ -168,16 +349,9 @@ const GPT5_USD_PER_INPUT_M: f64 = 1.25;
 const GPT5_USD_PER_OUTPUT_M: f64 = 10.0;
 const DEFAULT_USD_TO_EUR: f64 = 0.92;
 
-/// Resolve the model name reported alongside cost. Native runs read
-/// `ALFRED_MODEL` (set by the openai client config); falls back to
-/// `gpt-5`.
-fn resolve_reported_model() -> String {
-    std::env::var("ALFRED_MODEL").unwrap_or_else(|_| "gpt-5".to_string())
-}
-
 /// Compute the EUR cost for a given pair of token counts using GPT-5
 /// pricing and the resolved USD→EUR rate. Returns `0.0` when no tokens
-/// were used (typical for codex OAuth runs, which have no per-call cost).
+/// were used.
 pub fn compute_cost_eur(input_tokens: u64, output_tokens: u64) -> f64 {
     if input_tokens == 0 && output_tokens == 0 {
         return 0.0;
@@ -192,41 +366,16 @@ pub fn compute_cost_eur(input_tokens: u64, output_tokens: u64) -> f64 {
     (input_usd + output_usd) * usd_to_eur
 }
 
-/// Combine the two aggregation buckets into the `token_usage` summary
-/// emitted on `run_statistics`. Native counts are summed across parallel
-/// LLM calls; codex/legacy counts use max-of-cumulative. The two are
-/// summed at the end so a hybrid run (rare, but possible if user swaps
-/// backend mid-flight) still reports a meaningful upper bound.
-fn build_token_usage_summary(
-    native_total: u64, native_input: u64, native_output: u64,
-    other_total: u64, other_input: u64, other_output: u64,
-    token_updates: u32, last_rate_limit_pct: u64,
-) -> Value {
-    let total_tokens = native_total + other_total;
-    let input_tokens = native_input + other_input;
-    let output_tokens = native_output + other_output;
-    let cost_eur = compute_cost_eur(input_tokens, output_tokens);
-    json!({
-        "total_tokens": total_tokens,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "token_updates": token_updates,
-        "rate_limit_pct": last_rate_limit_pct,
-        "model": resolve_reported_model(),
-        "cost_eur": cost_eur,
-        // Sub-totals so the UI can show "Native: 12.5k tokens / Codex: 0"
-        // if it ever wants to disambiguate (the current footer just
-        // displays the aggregate).
-        "native_total_tokens": native_total,
-        "codex_total_tokens": other_total,
-    })
-}
-
 /// Persist stats to run_state. Called at run end (success or failure).
 pub fn persist_to_run_state(run_id: &str, stats: &Value) {
     let _ = crate::patch_run_state_direct_with(run_id, |rs| {
         if let Some(obj) = rs.as_object_mut() {
             obj.insert("run_statistics".to_string(), stats.clone());
+            // Top-level copy: the engine that served the run (backend, auth
+            // kind, model) — read by the run index to compare engines.
+            if let Some(engine) = stats.get("llm_engine").filter(|e| !e.is_null()) {
+                obj.insert("llm_engine".to_string(), engine.clone());
+            }
         }
     });
 }

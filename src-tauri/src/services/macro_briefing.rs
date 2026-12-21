@@ -232,10 +232,10 @@ mod tests {
     // ── Prompt-builder integration ──────────────────────────────────
     //
     // Pins that `build_synthesis_prompt_from_state` (native MCP path) and
-    // `llm_prompts::build_report_prompt` (native / native-oauth path) BOTH
+    // `llm_prompts::build_report_prompt` (native path) BOTH
     // inject the macro section when the run_state carries one, and BOTH
     // emit no macro line when it doesn't. Per
-    // `product_llm_mode_parity_2026_04`, the 3 LLM modes must see identical
+    // `product_llm_mode_parity_2026_04`, both LLM modes must see identical
     // context — this test is the parity guard.
 
     fn run_state_with_macro() -> Value {
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn report_prompt_includes_macro_section_when_data_present() {
-        // build_report_prompt is the native / native-oauth equivalent of
+        // build_report_prompt is the native equivalent of
         // build_synthesis_prompt. Parity guard: same macro substring must
         // appear in this prompt too when the run_state has the briefing.
         let state = run_state_with_macro();

@@ -72,6 +72,14 @@ impl AuthKind {
             Self::ChatGpt => "chatgpt",
         }
     }
+
+    /// Run-statistics auth kind: `apikey` or `siwc` (Sign in with ChatGPT).
+    fn telemetry_kind(self) -> &'static str {
+        match self {
+            Self::ApiKey => "apikey",
+            Self::ChatGpt => "siwc",
+        }
+    }
 }
 
 /// A bearer credential for `/v1` requests.
@@ -556,6 +564,64 @@ pub fn run_prompt(
     )
 }
 
+// ── Run narration over Sign in with ChatGPT ───────────────────────
+
+/// Whether run narration can go direct over the user's ChatGPT sign-in
+/// (Alfred's own SIWC registration active and connected — local status, no
+/// network). Independent of the analysis backend.
+pub fn siwc_narration_available() -> bool {
+    let status = crate::siwc::session().status();
+    status.get("selected").and_then(|v| v.as_bool()) == Some(true)
+        && status.get("connected").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// `/v1/responses` body of one narration call: the usual body for `kind`
+/// (under ChatGPT: `store:false`, `stream:true`, none of the rejected
+/// fields) with no tool and low reasoning effort on reasoning-capable models.
+pub(crate) fn build_narration_body(kind: AuthKind, model: &str, prompt: &str) -> Value {
+    let input = vec![json!({ "role": "user", "content": prompt })];
+    let mut body = build_request_body(kind, model, &input, &[], None);
+    if let Some(obj) = body.as_object_mut() {
+        // One-shot call: no reasoning item is ever resent.
+        obj.remove("include");
+    }
+    if emits_reasoning_items(model) {
+        body["reasoning"] = json!({ "effort": "low" });
+    }
+    body
+}
+
+/// Run-narration prompt sent DIRECT to the Responses API (never through
+/// codex): with the SIWC bearer to `api.openai.com` when the ChatGPT sign-in
+/// is available, else with the native backend's API key. Light model family
+/// first, same refusal fallback as analysis. Returns `{ "text": … }`.
+pub fn run_narration_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>) -> Result<Value> {
+    let auth = if siwc_narration_available() {
+        NativeAuth { source: Box::new(ChatGptAuth), base: DEFAULT_API_BASE.to_string() }
+    } else {
+        api_key_auth()?
+    };
+    let kind = auth.kind();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    crate::llm_models::run_with_model_fallback(
+        &mut (),
+        crate::llm_models::unusable_models(),
+        |_| crate::llm_models::unusable_models().select(&crate::llm_models::light_first(&model_candidates(&auth)?)),
+        |_, model| {
+            let model = model.ok_or_else(|| anyhow!("chatgpt_no_model:the ChatGPT plan catalog is empty"))?;
+            let body = build_narration_body(kind, model, prompt);
+            crate::debug_log(&format!("openai_client: narration, auth={} model={model} timeout={timeout_ms}ms", kind.label()));
+            let streamed = call_responses_streamed(&auth.base, auth.source.as_ref(), &body, &on_progress, deadline, None)
+                .map_err(|e| match e {
+                    RoundError::Failed(err) => err,
+                    RoundError::WebSearchRejected(msg) => anyhow!(msg),
+                })?;
+            let (_, text) = collect_output(&streamed.output_items, 1, &None);
+            Ok(json!({ "text": text.trim() }))
+        },
+    )
+}
+
 /// Final answer of a completed tool loop.
 fn final_value(final_text: &str, artifacts: Option<&crate::agentos_artifacts::ArtifactContext>) -> Value {
     // Same behavior as Codex: try JSON extraction, fall back to success marker
@@ -964,7 +1030,15 @@ pub(crate) fn parse_response_stream(
                             let (total, input, output_t) = (field("total_tokens"), field("input_tokens"), field("output_tokens"));
                             if total > 0 {
                                 if let Some(ref cb) = on_progress {
-                                    cb(0, 0, &format!("tokens:{total}:{input}:{output_t}"));
+                                    let telemetry = crate::llm_backend::TokenTelemetry {
+                                        total,
+                                        input,
+                                        output: output_t,
+                                        stream: String::new(),
+                                        auth_kind: kind.telemetry_kind().to_string(),
+                                        model: str_at(resp_obj, "/model"),
+                                    };
+                                    cb(0, 0, &telemetry.label());
                                 }
                                 out.usage = json!({
                                     "total_tokens": total,
@@ -1091,46 +1165,6 @@ pub(crate) fn parse_response_stream(
     Ok(out)
 }
 
-// ── Native-OAuth mode ────────────────────────────────────────────
-//
-// Delegates to `codex::run_codex_prompt_with_progress()` — the same
-// structured MCP tool-dispatch path used by the regular codex backend.
-// The app-server handles OAuth auth transparently; tool calls are
-// dispatched natively via `mcpToolCall`/`functionCall` item types.
-// No text parsing needed.
-
-/// Execute a prompt via the Codex app-server (OAuth) with structured
-/// MCP tool dispatch. Uses the same path as the codex backend —
-/// `spawn_with_tools()` configures the app-server with MCP tools and
-/// the notification loop handles `mcpToolCall`/`functionCall` items.
-pub fn run_prompt_oauth(
-    prompt: &str,
-    timeout_ms: u64,
-    on_progress: Option<ProgressFn>,
-    artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
-) -> Result<Value> {
-    crate::debug_log(&format!(
-        "openai_client: native-oauth mode (structured MCP dispatch), timeout={timeout_ms}ms"
-    ));
-
-    // Ensure legacy global MCP config is cleaned so -c flags take precedence
-    crate::codex::ensure_mcp_config();
-    if let Some(ctx) = artifacts {
-        crate::agentos_artifacts::merge_runtime_data(
-            ctx,
-            json!({"model": "oauth-managed", "backend_path": "native-oauth"}),
-        );
-    }
-
-    // Delegate to the codex app-server path which already handles:
-    // - OAuth authentication (app-server session)
-    // - MCP tool configuration via spawn_with_tools()
-    // - Structured tool dispatch (mcpToolCall/functionCall notifications)
-    // - Streaming progress, token usage, rate limits
-    // - JSON extraction from agent output
-    crate::codex::run_codex_prompt_with_progress(prompt, timeout_ms, on_progress)
-}
-
 // ── JSON extraction ───────────────────────────────────────────────
 
 /// Extract JSON from the model's final text output.
@@ -1191,6 +1225,22 @@ mod tests {
 
     fn tools() -> Vec<Value> {
         vec![json!({"type": "function", "name": "get_line_data", "parameters": {"type": "object"}}), json!({"type": "web_search_preview"})]
+    }
+
+    #[test]
+    fn narration_body_is_siwc_compliant_without_tools_and_low_effort() {
+        let body = build_narration_body(AuthKind::ChatGpt, "gpt-6-luna", "Résume la progression.");
+        assert_siwc_compliant(&body);
+        assert_eq!(body["model"], json!("gpt-6-luna"));
+        assert_eq!(body["tools"], json!([]), "narration never offers a tool");
+        assert_eq!(body["reasoning"], json!({ "effort": "low" }));
+        assert!(body.get("include").is_none());
+        assert!(body.get("instructions").is_none());
+        assert_eq!(body["input"], json!([{ "role": "user", "content": "Résume la progression." }]));
+        // A non-reasoning model gets no reasoning field.
+        assert!(build_narration_body(AuthKind::ChatGpt, "gpt-4.1", "x").get("reasoning").is_none());
+        // API-key narration: same tool-less body.
+        assert_eq!(build_narration_body(AuthKind::ApiKey, "gpt-6-luna", "x")["tools"], json!([]));
     }
 
     #[test]

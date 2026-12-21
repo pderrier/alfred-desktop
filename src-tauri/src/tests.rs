@@ -3647,7 +3647,7 @@ use crate::storage::read_json_file;
                 &["checkings"],
             ),
             fixture_holdings_account(
-                "Revolut JPY", "revolut-jpy", "Revolut",
+                "Revolut JPY", "devises", "Revolut",
                 50000.0, &[], &[("JPY", 50000.0)],
                 &["checkings"],
             ),
@@ -9333,7 +9333,7 @@ use crate::storage::read_json_file;
 
     #[test]
     fn parse_positions_text_flags_malformed_isin_on_real_boursorama_row() {
-        // Subset of the actual Pierre CSV (POSITIONS_REDACTED_…) with
+        // Subset of a real broker CSV export (POSITIONS_<contract>_…) with
         // PARTS SOCIALES — malformed ISIN must surface in
         // `csv_parsing_issues` AND the position must remain in
         // `positions` (additive contract).
@@ -9519,7 +9519,7 @@ use crate::storage::read_json_file;
     }
 
     #[test]
-    fn csv_pierre_repro_boursorama_solde_especes_reaches_portfolio() {
+    fn csv_user_repro_boursorama_solde_especes_reaches_portfolio() {
         // THE decisive P0-81 repro. iter 1 tested parse_positions_text on a CSV
         // whose totals line was still present, so it never exercised the bug:
         // the REAL upload path runs prepare_csv_text first, which STRIPS the
@@ -9534,7 +9534,7 @@ use crate::storage::read_json_file;
         let _guard = env_lock();
         let csv = "Valorisation détaillée d'un contrat\n\
                    Edition du 26/05/2026\n\
-                   Contrat numéro : REDACTED;;;REDACTED (COMPTE PEA)\n\
+                   Contrat numéro : 00000000000;;;DUPONT JEAN (COMPTE PEA)\n\
                    Valo total = 29 211,49 €;;;+/- value latente = 1 787,10 €;;;Valo titres = 24 106,49 €;;;Solde espèces = 5 105,00 €\n\
                    Nom;Code ISIN;Quantité;PRU;Valeur actuelle;ignored;Cours actuel;ignored;Plus/Moins value EUR;ignored;Plus/Moins value %\n\
                    AXA;FR0000120628;18, ;38,00 €;722,16 €;--;40,12 €;--;38,16 €;--;5,58 %\n\

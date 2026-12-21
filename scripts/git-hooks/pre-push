@@ -19,7 +19,21 @@ manifest_version() {
   sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$PKG" | head -1
 }
 
+ZERO="0000000000000000000000000000000000000000"
 while read -r local_ref local_sha remote_ref remote_sha; do
+  # Private-data guard (public repo): scan every commit about to be published.
+  if [ "$local_sha" != "$ZERO" ]; then
+    if [ "$remote_sha" = "$ZERO" ]; then revs=("$local_sha" --not --remotes); else revs=("$remote_sha..$local_sha"); fi
+    if command -v node >/dev/null 2>&1; then
+      node "$REPO_ROOT/scripts/check-private-data.mjs" --range "${revs[@]}" || {
+        echo "✗ pre-push BLOCKED by scripts/check-private-data.mjs (private data in $local_ref)." >&2
+        exit 1
+      }
+    else
+      echo "✗ pre-push BLOCKED: node is required for the private-data guard." >&2
+      exit 1
+    fi
+  fi
   case "$local_ref" in
     refs/tags/v[0-9]*)
       tag="${local_ref#refs/tags/}"

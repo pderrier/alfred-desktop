@@ -2209,7 +2209,7 @@ fn build_cash_mapping_with_links(
     // Strategy 1) or its several "espèce" name matches (Strategy 1.5), and
     // the wizard lists exactly those. An account whose Finary connection
     // holds no unpaired cash account at all (assurance-vie, manual account,
-    // prod 2026-12 'REDACTED REDACTED') has no cash to link: 0 €, known,
+    // e.g. an assurance-vie contract) has no cash to link: 0 €, known,
     // never a wizard row listing every unrelated savings account.
     {
         let in_connection_group: std::collections::HashSet<String> = ambiguous_groups
@@ -4516,30 +4516,30 @@ mod tests {
     #[test]
     fn build_cash_mapping_saved_slug_link_to_zero_balance_cash_still_matches() {
         use std::collections::HashMap;
-        // Prod 2026-12 (conn REDACTED): the PEA-PME's saved link points at
-        // 'Compte espèce PEA' whose balance is now 0.00 €. The link must still
-        // resolve — 0.00 is a known balance — and the PEA-PME must not be
+        // Prod-shaped case: the account B's saved link points at
+        // 'Compte espèce titres' whose balance is now 0.00 €. The link must still
+        // resolve — 0.00 is a known balance — and the account B must not be
         // handed back to the wizard.
         let accounts = vec![
-            finary_account("Plan Epargne en Action", "pea-main", REDACTED, 28, 0.0),
-            finary_account("Plan d'Epargne en Actions PME", "pea-pme", REDACTED, 4, 0.0),
-            finary_account("Compte espèce PEA", "compte-espece-pea-main", REDACTED, 0, 412.5),
-            finary_account("Compte espèce PEA", "compte-espece-pea-REDACTED", REDACTED, 0, 0.0),
-            finary_account("Livret A", "livret-a", REDACTED, 0, 1200.0),
-            finary_account("Compte chèque", "compte-cheque", REDACTED, 0, 830.0),
+            finary_account("Compte titres A", "titres-a", 1000001, 28, 0.0),
+            finary_account("Compte titres B", "titres-b", 1000001, 4, 0.0),
+            finary_account("Compte espèce titres", "espece-a", 1000001, 0, 412.5),
+            finary_account("Compte espèce titres", "espece-b", 1000001, 0, 0.0),
+            finary_account("Épargne A", "epargne-a", 1000001, 0, 1200.0),
+            finary_account("Compte courant", "courant-a", 1000001, 0, 830.0),
         ];
         let mut saved_links = HashMap::new();
-        saved_links.insert("Plan Epargne en Action".to_string(), "compte-espece-pea-main".to_string());
+        saved_links.insert("Compte titres A".to_string(), "espece-a".to_string());
         saved_links.insert(
-            "Plan d'Epargne en Actions PME".to_string(),
-            "compte-espece-pea-REDACTED".to_string(),
+            "Compte titres B".to_string(),
+            "espece-b".to_string(),
         );
         let result = build_cash_mapping_with_links(&accounts, &saved_links);
-        assert_eq!(result.mapping.get("Plan d'Epargne en Actions PME").copied(), Some(0.0));
-        assert_eq!(result.mapping.get("Plan Epargne en Action").copied(), Some(412.5));
+        assert_eq!(result.mapping.get("Compte titres B").copied(), Some(0.0));
+        assert_eq!(result.mapping.get("Compte titres A").copied(), Some(412.5));
         let flagged = serde_json::to_string(&result.ambiguous_groups).unwrap();
         assert!(
-            !flagged.contains("Plan d'Epargne en Actions PME") && !flagged.contains("Plan Epargne en Action"),
+            !flagged.contains("Compte titres B") && !flagged.contains("Compte titres A"),
             "linked investment accounts must not be flagged for the wizard: {flagged}"
         );
     }
@@ -4550,41 +4550,41 @@ mod tests {
         // The linked cash account no longer exists in the snapshot: the link
         // is dropped (logged) and the 1:1 connection heuristic applies.
         let accounts = vec![
-            finary_account("PEA", "pea", 7, 10, 0.0),
-            finary_account("Compte espèce PEA", "espece-new", 7, 0, 50.0),
+            finary_account("Compte titres Z", "pea", 7, 10, 0.0),
+            finary_account("Compte espèce titres", "espece-new", 7, 0, 50.0),
         ];
         let mut saved_links = HashMap::new();
-        saved_links.insert("PEA".to_string(), "espece-deleted".to_string());
+        saved_links.insert("Compte titres Z".to_string(), "espece-deleted".to_string());
         let result = build_cash_mapping_with_links(&accounts, &saved_links);
-        assert_eq!(result.mapping.get("PEA").copied(), Some(50.0));
+        assert_eq!(result.mapping.get("Compte titres Z").copied(), Some(50.0));
         assert!(result.ambiguous_groups.is_empty());
     }
 
     /// Prod 2026-12-21 shape (`finary-raw-latest.json`): the wizard opened at
-    /// every startup with [CTO | 4 savings] + [REDACTED, CTO | all 7
+    /// every startup with [account C | 4 savings] + [Contrat D, account C | all 7
     /// unpaired cash accounts of every bank].
     fn prod_2026_12_accounts() -> Vec<Value> {
         vec![
-            finary_account("COMPTE CHEQUE MONSIEUR REDACTED", "cheque-1", REDACTED, 0, REDACTED),
-            finary_account("REDACTED ( CEL )", "cel", REDACTED, 0, 366.92),
-            finary_account("REDACTED", "les", REDACTED, 0, 116.34),
-            finary_account("Livret A", "livret-a", REDACTED, 0, REDACTED.0),
-            finary_account("REDACTED REDACTED", "REDACTED", REDACTED, 10, 0.0),
-            finary_account("Plan d'Epargne en Actions PME", "pea-pme", REDACTED, 16, 0.0),
-            finary_account("COMPTE CHEQUE MONSIEUR REDACTED", "cheque-2", REDACTED, 0, 208.68),
-            finary_account("Compte espèce PEA", "espece-pea-main", REDACTED, 0, 4107.0),
-            finary_account("LDD Solidaire", "ldd", REDACTED, 0, 439.83),
-            finary_account("Revolut Current JPY", "revolut-jpy", REDACTED, 0, 820.0),
-            finary_account("Plan Epargne en Action", "pea-main", REDACTED, 43, 0.0),
-            finary_account("Compte espèce PEA", "espece-pea-pme", REDACTED, 0, 0.0),
-            finary_account("Compte Titre Ordinaire", "cto", REDACTED, 1, 0.0),
+            finary_account("Compte courant", "courant-a", 1000002, 0, 1500.0),
+            finary_account("Épargne C", "epargne-c", 1000001, 0, 300.0),
+            finary_account("Épargne D", "epargne-d", 1000001, 0, 100.0),
+            finary_account("Épargne A", "epargne-a", 1000001, 0, 10000.0),
+            finary_account("Contrat D", "contrat-d", 1000003, 10, 0.0),
+            finary_account("Compte titres B", "titres-b", 1000001, 6, 0.0),
+            finary_account("Compte courant", "courant-b", 1000002, 0, 200.0),
+            finary_account("Compte espèce titres", "espece-a", 1000001, 0, 2500.0),
+            finary_account("Épargne B", "epargne-b", 1000001, 0, 400.0),
+            finary_account("Compte courant 2", "courant-2", 1000004, 0, 800.0),
+            finary_account("Compte titres A", "titres-a", 1000001, 12, 0.0),
+            finary_account("Compte espèce titres", "espece-b", 1000001, 0, 0.0),
+            finary_account("Compte titres C", "titres-c", 1000001, 1, 0.0),
         ]
     }
 
     fn prod_2026_12_links() -> std::collections::HashMap<String, String> {
         [
-            ("Plan Epargne en Action", "espece-pea-main"),
-            ("Plan d'Epargne en Actions PME", "espece-pea-pme"),
+            ("Compte titres A", "espece-a"),
+            ("Compte titres B", "espece-b"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -4594,35 +4594,35 @@ mod tests {
     #[test]
     fn build_cash_mapping_investment_without_cash_on_its_connection_is_zero_not_asked() {
         let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &prod_2026_12_links());
-        assert_eq!(result.mapping.get("REDACTED REDACTED").copied(), Some(0.0),
+        assert_eq!(result.mapping.get("Contrat D").copied(), Some(0.0),
             "no cash account on its connection → 0 €, known");
         let flagged = serde_json::to_string(&result.ambiguous_groups).unwrap();
-        assert!(!flagged.contains("REDACTED"), "must not be asked: {flagged}");
+        assert!(!flagged.contains("Contrat D"), "must not be asked: {flagged}");
     }
 
     #[test]
-    fn build_cash_mapping_cto_question_lists_only_its_connection_cash_once() {
+    fn build_cash_mapping_ambiguous_question_lists_only_its_connection_cash_once() {
         let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &prod_2026_12_links());
         assert_eq!(result.ambiguous_groups.len(), 1, "one question: {:?}", result.ambiguous_groups);
         let group = &result.ambiguous_groups[0];
         let invs: Vec<&str> = group["investment_accounts"].as_array().unwrap().iter()
             .map(|a| a["name"].as_str().unwrap()).collect();
-        assert_eq!(invs, vec!["Compte Titre Ordinaire"]);
+        assert_eq!(invs, vec!["Compte titres C"]);
         let mut cash: Vec<&str> = group["cash_accounts"].as_array().unwrap().iter()
             .map(|a| a["slug"].as_str().unwrap()).collect();
         cash.sort_unstable();
-        assert_eq!(cash, vec!["cel", "ldd", "les", "livret-a"],
-            "only the CTO connection's unpaired cash accounts (no cheque/Revolut of other banks)");
-        assert!(!result.mapping.contains_key("Compte Titre Ordinaire"), "still a question");
+        assert_eq!(cash, vec!["epargne-a", "epargne-b", "epargne-c", "epargne-d"],
+            "only account C connection's unpaired cash accounts (no cheque/Revolut of other banks)");
+        assert!(!result.mapping.contains_key("Compte titres C"), "still a question");
     }
 
     #[test]
-    fn build_cash_mapping_answered_cto_and_REDACTED_leave_no_question() {
+    fn build_cash_mapping_answered_accounts_leave_no_question() {
         let mut links = prod_2026_12_links();
-        links.insert("Compte Titre Ordinaire".to_string(), "__none__".to_string());
+        links.insert("Compte titres C".to_string(), "__none__".to_string());
         let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &links);
         assert!(result.ambiguous_groups.is_empty(), "{:?}", result.ambiguous_groups);
-        assert_eq!(result.mapping.get("Compte Titre Ordinaire").copied(), Some(0.0));
+        assert_eq!(result.mapping.get("Compte titres C").copied(), Some(0.0));
     }
 
     #[test]
@@ -5080,7 +5080,7 @@ mod tests {
     // P0-77 bug) or dropped the PARTS row (would let it through to a
     // failed market lookup).
     #[test]
-    fn positions_needing_review_pierre_repro_27_valid_isins_plus_parts_yields_exactly_one() {
+    fn positions_needing_review_user_repro_27_valid_isins_plus_parts_yields_exactly_one() {
         let dir = tempfile::tempdir().expect("tempdir");
 
         // Representative subset of Pierre's portfolio: FR/NL ISINs with
@@ -5187,7 +5187,7 @@ mod account_visibility_tests {
     fn prod_shaped_raw() -> Value {
         // Manual real-estate asset: Default institution, no connection, no
         // archive slug → must stay.
-        let mut manual = archived("12 Bd Exemple, 06600 Antibes", "12-bd-exemple-dddd", 0, vec![], 300000.0);
+        let mut manual = archived("1 rue Exemple, 75000 Paris", "1-rue-exemple-dddd", 0, vec![], 300000.0);
         manual["correlation_id"] = Value::Null;
         json!({
             "accountsPayload": { "result": [
@@ -5245,7 +5245,7 @@ mod account_visibility_tests {
 
         let holdings = names(&snap["holdings_accounts"], "name");
         assert!(holdings.iter().all(|n| !n.starts_with("Compte historique")), "{holdings:?}");
-        assert!(holdings.contains(&"12 Bd Exemple, 06600 Antibes".to_string()), "manual asset kept");
+        assert!(holdings.contains(&"1 rue Exemple, 75000 Paris".to_string()), "manual asset kept");
         assert_eq!(snap["portfolio_summary"]["account_count"], 5);
 
         let ambiguous = all_ambiguous_names(&snap);

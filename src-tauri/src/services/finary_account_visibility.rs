@@ -274,7 +274,7 @@ mod tests {
     fn live_and_manual_default_accounts_are_not_archived() {
         assert!(!is_archived_history_account(&live("Plan Epargne en Action", "plan-epargne-en-action-1")));
         // Manual real-estate asset: Default institution + no connection, no slug marker.
-        assert!(!is_archived_history_account(&manual_default("12 Bd Exemple, 06600 Antibes", "12-bd-exemple")));
+        assert!(!is_archived_history_account(&manual_default("1 rue Exemple, 75000 Paris", "1-rue-exemple")));
     }
 
     #[test]

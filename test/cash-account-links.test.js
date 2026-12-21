@@ -13,45 +13,45 @@ import {
   describeCashLink,
 } from "../src/desktop-shell/cash-account-links.js";
 
-// Prod 2026-12-21 shape BEFORE the backend fix: the CTO appears in two
+// Prod 2026-12-21 shape BEFORE the backend fix: account C appears in two
 // groups, the second listing every unpaired cash account of every bank.
 const cash = (slug, name, fiats_sum) => ({ slug, name, fiats_sum });
 const PROD_GROUPS = [
   {
-    investment_accounts: [{ name: "Compte Titre Ordinaire" }],
-    cash_accounts: [cash("cel", "REDACTED ( CEL )", 366.92), cash("livret-a", "Livret A", REDACTED)],
+    investment_accounts: [{ name: "Compte titres C" }],
+    cash_accounts: [cash("epargne-c", "Épargne C", 300.0), cash("epargne-a", "Épargne A", 10000)],
   },
   {
-    investment_accounts: [{ name: "REDACTED REDACTED" }, { name: "Compte Titre Ordinaire" }],
-    cash_accounts: [cash("cheque", "COMPTE CHEQUE", REDACTED), cash("cel", "REDACTED ( CEL )", 366.92)],
+    investment_accounts: [{ name: "Contrat D" }, { name: "Compte titres C" }],
+    cash_accounts: [cash("courant-a", "Compte courant", 1500.0), cash("epargne-c", "Épargne C", 300.0)],
   },
 ];
 
 test("rows: one per investment account, candidates deduplicated across groups", () => {
   const rows = buildCashWizardRows(PROD_GROUPS, {});
-  assert.deepEqual(rows.map((r) => r.investment.name), ["Compte Titre Ordinaire", "REDACTED REDACTED"]);
-  assert.deepEqual(rows[0].cashAccounts.map((c) => c.slug), ["cel", "livret-a", "cheque"]);
+  assert.deepEqual(rows.map((r) => r.investment.name), ["Compte titres C", "Contrat D"]);
+  assert.deepEqual(rows[0].cashAccounts.map((c) => c.slug), ["epargne-c", "epargne-a", "courant-a"]);
 });
 
 test("rows: an answered account is never asked again, including « Aucun compte espèces »", () => {
-  const rows = buildCashWizardRows(PROD_GROUPS, { "Compte Titre Ordinaire": CASH_NONE, "REDACTED REDACTED": "cheque" });
+  const rows = buildCashWizardRows(PROD_GROUPS, { "Compte titres C": CASH_NONE, "Contrat D": "courant-a" });
   assert.deepEqual(rows, []);
-  const partial = buildCashWizardRows(PROD_GROUPS, { "Compte Titre Ordinaire": CASH_NONE });
-  assert.deepEqual(partial.map((r) => r.investment.name), ["REDACTED REDACTED"]);
+  const partial = buildCashWizardRows(PROD_GROUPS, { "Compte titres C": CASH_NONE });
+  assert.deepEqual(partial.map((r) => r.investment.name), ["Contrat D"]);
 });
 
 test("patch: keyed by the exact investment name, only own candidates or none", () => {
   const rows = buildCashWizardRows(PROD_GROUPS, {});
   const patch = cashLinksPatchFromAnswers(
-    { "Compte Titre Ordinaire": "livret-a", "REDACTED REDACTED": CASH_NONE, "Unknown": "cel" },
+    { "Compte titres C": "epargne-a", "Contrat D": CASH_NONE, "Unknown": "epargne-c" },
     rows,
   );
-  assert.deepEqual(patch, { "Compte Titre Ordinaire": "livret-a", "REDACTED REDACTED": CASH_NONE });
-  assert.deepEqual(cashLinksPatchFromAnswers({ "Compte Titre Ordinaire": "not-a-candidate" }, rows), {});
+  assert.deepEqual(patch, { "Compte titres C": "epargne-a", "Contrat D": CASH_NONE });
+  assert.deepEqual(cashLinksPatchFromAnswers({ "Compte titres C": "not-a-candidate" }, rows), {});
 });
 
 test("describe: slug resolved to the account name, none in French", () => {
-  assert.equal(describeCashLink("cel", [{ slug: "cel", name: "REDACTED ( CEL )" }]), "REDACTED ( CEL )");
+  assert.equal(describeCashLink("epargne-c", [{ slug: "epargne-c", name: "Épargne C" }]), "Épargne C");
   assert.equal(describeCashLink(CASH_NONE, []), "Aucun compte espèces");
   assert.equal(describeCashLink("Legacy name", []), "Legacy name");
 });
@@ -84,17 +84,17 @@ function fakePrefs(initial = {}) {
 }
 
 test("every opener saves through one patch; the overlay path persists too", async () => {
-  const store = fakePrefs({ tier: "paid", cash_account_links: { PEA: "espece-pea" } });
+  const store = fakePrefs({ tier: "paid", cash_account_links: { titresA: "espece-a" } });
   const opened = [];
   let afterSaveCalls = 0;
   const prompter = createCashLinkPrompter({
     invoke: store.invoke,
-    openWizard: async (rows) => { opened.push(rows); return { "Compte Titre Ordinaire": CASH_NONE, "REDACTED REDACTED": "cheque" }; },
+    openWizard: async (rows) => { opened.push(rows); return { "Compte titres C": CASH_NONE, "Contrat D": "courant-a" }; },
     afterSave: async () => { afterSaveCalls += 1; },
   });
   assert.equal(await prompter.promptNow(PROD_GROUPS), "saved");
-  assert.deepEqual(store.saves, [{ cash_account_links: { "Compte Titre Ordinaire": CASH_NONE, "REDACTED REDACTED": "cheque" } }]);
-  assert.deepEqual(store.prefs.cash_account_links, { PEA: "espece-pea", "Compte Titre Ordinaire": CASH_NONE, "REDACTED REDACTED": "cheque" });
+  assert.deepEqual(store.saves, [{ cash_account_links: { "Compte titres C": CASH_NONE, "Contrat D": "courant-a" } }]);
+  assert.deepEqual(store.prefs.cash_account_links, { titresA: "espece-a", "Compte titres C": CASH_NONE, "Contrat D": "courant-a" });
   assert.equal(store.prefs.tier, "paid", "other preferences untouched");
   assert.equal(afterSaveCalls, 1);
   // Answered: the next opener has nothing to ask and opens nothing.
@@ -108,7 +108,7 @@ test("a save racing another writer keeps both (patch, not a stale whole-object c
   const gate = new Promise((r) => { release = r; });
   const prompter = createCashLinkPrompter({
     invoke: store.invoke,
-    openWizard: async () => { await gate; return { "Compte Titre Ordinaire": "cel" }; },
+    openWizard: async () => { await gate; return { "Compte titres C": "epargne-c" }; },
   });
   const pending = prompter.promptNow(PROD_GROUPS.slice(0, 1));
   // While the wizard is open, another feature writes its own preference.
@@ -116,7 +116,7 @@ test("a save racing another writer keeps both (patch, not a stale whole-object c
   release();
   assert.equal(await pending, "saved");
   assert.equal(store.prefs.first_run_completed, true);
-  assert.deepEqual(store.prefs.cash_account_links, { "Compte Titre Ordinaire": "cel" });
+  assert.deepEqual(store.prefs.cash_account_links, { "Compte titres C": "epargne-c" });
 });
 
 test("automatic offer: never during the splash, at most once per session", async () => {

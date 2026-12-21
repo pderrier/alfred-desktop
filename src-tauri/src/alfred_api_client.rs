@@ -160,6 +160,11 @@ fn apply_auth(req: ureq::Request, path: &str) -> ureq::Request {
 ///     `require_run_session`-gated `analysis_routes` to sit behind
 ///     `require_auth` only — see `build_router` in `alfred-api/src/lib.rs`.
 ///     EXACT match: `/api/market`, `/api/news`, etc. stay gated.)
+///   - `/run/renew` (2026-12 — quota-neutral session extension, mounted at
+///     root beside `/run/start`, NOT under `require_run_session`: the
+///     handler validates the session it extends itself. `renew_run_session`
+///     sets `X-Run-Session` to the session being renewed explicitly; the
+///     exemption keeps `apply_auth` from appending a second copy.)
 ///
 /// Anything else returns false — there is no fuzzy / partial /
 /// case-insensitive match because the server-side routes are
@@ -181,6 +186,7 @@ fn is_session_exempt_path(path: &str) -> bool {
         || path.starts_with("/device/")
         || path == "/redeem"
         || path == "/api/macro"
+        || path == "/run/renew"
 }
 
 // ── Run-session context (v0.4.0 P0-11; disk bridge 2026-06-04) ───────
@@ -398,29 +404,43 @@ pub fn clear_active_run_session() {
 
 // ── Run-session renewal (2026-12) ───────────────────────────────────
 //
-// `/run/start` sessions live `RUN_SESSION_TTL_SECS` (600 s) server-side and
-// there is no extend endpoint. A run longer than that used to lose every
-// collective-memory write after minute 10 (401 `run_session_invalid`) while
-// the run statistics still counted them as persisted. The main process now
-// keeps the session alive: shortly before `expires_at` it re-issues one via
-// `/run/start` and swaps it in (memory slot + bridge file, so the codex MCP
-// subprocess picks it up on its next write).
+// `/run/start` sessions live `RUN_SESSION_TTL_SECS` (600 s) server-side. A
+// run longer than that used to lose every collective-memory write after
+// minute 10 (401 `run_session_invalid`). The main process keeps the session
+// alive: shortly before `expires_at` it extends it via the quota-neutral
+// `POST /run/renew` (every tier) and records the new expiry (memory slot +
+// bridge file, so the codex MCP subprocess keeps reading a live session).
 //
-// A re-issue goes through the same quota as a run start, so it is only
-// done when it is free: on the paid tier (no cap). On the free tier a
-// re-issue would consume one of the user's weekly runs — the session is
-// left to expire and later writes fail (logged, counted as failed in the
-// run statistics). Lifting that needs a quota-neutral extend endpoint
-// server-side.
+// The server bounds a session's total lifetime (`RUN_SESSION_MAX_LIFETIME_SECS`,
+// default 2 h from `/run/start`). When the session cannot be extended — an
+// API predating `/run/renew` (404), the lifetime cap reached, or the session
+// no longer valid server-side — the keeper falls back to re-issuing one via
+// `/run/start`, but only where that is free (paid tier: no run cap). On the
+// free tier a re-issue would consume one of the user's weekly runs, so the
+// session is left to expire and later writes fail (logged, counted as
+// failed in the run statistics).
 
 /// Renew this long before the server-side expiry.
 const SESSION_RENEW_MARGIN_SECS: u64 = 90;
-/// Wait between renewal attempts after a failed `/run/start`.
+/// Wait between renewal attempts after a transient failure.
 const SESSION_RENEW_RETRY: Duration = Duration::from_secs(30);
 
 /// Bumped by every session acquisition and clear: a keeper whose generation
 /// is no longer current stops.
 static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Server answer to `POST /run/renew`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RenewOutcome {
+    /// The session was extended; `expires_at` is its new server expiry.
+    Renewed { expires_at: u64 },
+    /// The API predates `/run/renew` (404).
+    Unsupported,
+    /// The server will not extend this session; carries its `error` code
+    /// (`run_session_invalid`: unknown / expired / not the caller's;
+    /// `run_session_lifetime_exceeded`: the lifetime cap is reached).
+    Refused(String),
+}
 
 /// What the renewal keeper needs from the outside world (injected so the
 /// policy is testable without a server or a clock).
@@ -429,20 +449,71 @@ pub(crate) trait SessionRenewalHost {
     fn sleep(&self, d: Duration);
     /// The run that owns the session is still in progress.
     fn still_current(&self) -> bool;
+    /// `POST /run/renew` for `run_session_id`.
+    fn renew(&self, run_session_id: &str) -> Result<RenewOutcome>;
+    /// `POST /run/start` (re-issue; consumes a run on capped tiers).
     fn issue(&self) -> Result<RunStartOutcome>;
-    fn adopt(&self, session: &RunStartSuccess);
+    /// Make `run_session_id`, valid until `expires_at`, the active session.
+    fn adopt(&self, run_session_id: &str, expires_at: u64);
 }
 
-/// Whether re-issuing a session costs the user nothing (no run cap).
-fn renewal_is_free(tier: &str) -> bool {
+/// Whether re-issuing a session via `/run/start` costs the user nothing
+/// (no run cap).
+fn reissue_is_free(tier: &str) -> bool {
     tier == "paid"
 }
 
-/// Keep the session expiring at `expires_at` alive until the run ends:
-/// re-issue it `SESSION_RENEW_MARGIN_SECS` before expiry; on failure retry
-/// every `SESSION_RENEW_RETRY` until the session is gone. Returns how many
-/// sessions were adopted.
-pub(crate) fn keep_session_alive(mut expires_at: u64, host: &dyn SessionRenewalHost) -> u32 {
+/// Result of one renewal attempt.
+enum RenewalStep {
+    /// A session (the same one extended, or a re-issued one) to adopt.
+    Adopt { run_session_id: String, expires_at: u64 },
+    /// Transient failure: try again after `SESSION_RENEW_RETRY`.
+    Retry,
+    /// Nothing more can be done for this run.
+    Stop,
+}
+
+/// Re-issue the session via `/run/start` when that is free; otherwise stop.
+fn reissue_step(reissue_free: bool, expires_at: u64, host: &dyn SessionRenewalHost) -> RenewalStep {
+    if !reissue_free {
+        crate::debug_log(&format!(
+            "alfred-api: run session not re-issued on this tier (a re-issue would consume a weekly run) — it expires at {expires_at}"
+        ));
+        return RenewalStep::Stop;
+    }
+    match host.issue() {
+        Ok(RunStartOutcome::Ok(session)) => RenewalStep::Adopt {
+            run_session_id: session.run_session_id,
+            expires_at: session.expires_at,
+        },
+        Ok(RunStartOutcome::QuotaExhausted(info)) => {
+            crate::debug_log(&format!(
+                "alfred-api: run session re-issue refused (quota exhausted, limit={}) — session expires at {expires_at}",
+                info.limit
+            ));
+            RenewalStep::Stop
+        }
+        Err(e) => {
+            crate::debug_log(&format!("alfred-api: run session re-issue failed: {e} — retrying"));
+            RenewalStep::Retry
+        }
+    }
+}
+
+/// Keep `session` alive until the run ends: extend it via `/run/renew`
+/// `SESSION_RENEW_MARGIN_SECS` before expiry; when it cannot be extended,
+/// re-issue it where that is free (see the section comment). Transient
+/// failures are retried every `SESSION_RENEW_RETRY` until the session is
+/// gone. Returns how many renewals (extensions or re-issues) were adopted.
+pub(crate) fn keep_session_alive(session: &RunStartSuccess, host: &dyn SessionRenewalHost) -> u32 {
+    let reissue_free = reissue_is_free(&session.tier);
+    let mut run_session_id = session.run_session_id.clone();
+    let mut expires_at = session.expires_at;
+    // The API serves `/run/renew` (cleared for good on a 404).
+    let mut renew_supported = true;
+    // The current session can still be extended (cleared on a refusal,
+    // restored when a re-issued session is adopted).
+    let mut session_extendable = true;
     let mut renewed = 0;
     let mut renew_at = expires_at.saturating_sub(SESSION_RENEW_MARGIN_SECS);
     loop {
@@ -458,28 +529,44 @@ pub(crate) fn keep_session_alive(mut expires_at: u64, host: &dyn SessionRenewalH
             );
             return renewed;
         }
-        match host.issue() {
-            Ok(RunStartOutcome::Ok(session)) => {
-                host.adopt(&session);
+        let step = if renew_supported && session_extendable {
+            match host.renew(&run_session_id) {
+                Ok(RenewOutcome::Renewed { expires_at }) => RenewalStep::Adopt {
+                    run_session_id: run_session_id.clone(),
+                    expires_at,
+                },
+                Ok(RenewOutcome::Unsupported) => {
+                    crate::debug_log("alfred-api: /run/renew not served by this API (404) — falling back to re-issue");
+                    renew_supported = false;
+                    reissue_step(reissue_free, expires_at, host)
+                }
+                Ok(RenewOutcome::Refused(code)) => {
+                    crate::debug_log(&format!("alfred-api: run session renewal refused ({code})"));
+                    session_extendable = false;
+                    reissue_step(reissue_free, expires_at, host)
+                }
+                Err(e) => {
+                    crate::debug_log(&format!("alfred-api: run session renewal failed: {e} — retrying"));
+                    RenewalStep::Retry
+                }
+            }
+        } else {
+            reissue_step(reissue_free, expires_at, host)
+        };
+        match step {
+            RenewalStep::Adopt { run_session_id: id, expires_at: new_expiry } => {
+                if id != run_session_id {
+                    session_extendable = true;
+                }
+                host.adopt(&id, new_expiry);
                 renewed += 1;
-                crate::debug_log(&format!(
-                    "alfred-api: run session renewed (#{renewed}) — expires_at={}",
-                    session.expires_at
-                ));
-                expires_at = session.expires_at;
+                crate::debug_log(&format!("alfred-api: run session renewed (#{renewed}) — expires_at={new_expiry}"));
+                run_session_id = id;
+                expires_at = new_expiry;
                 renew_at = expires_at.saturating_sub(SESSION_RENEW_MARGIN_SECS);
             }
-            Ok(RunStartOutcome::QuotaExhausted(info)) => {
-                crate::debug_log(&format!(
-                    "alfred-api: run session renewal refused (quota exhausted, limit={}) — session expires at {expires_at}",
-                    info.limit
-                ));
-                return renewed;
-            }
-            Err(e) => {
-                crate::debug_log(&format!("alfred-api: run session renewal failed: {e} — retrying"));
-                renew_at = host.now_secs() + SESSION_RENEW_RETRY.as_secs();
-            }
+            RenewalStep::Retry => renew_at = host.now_secs() + SESSION_RENEW_RETRY.as_secs(),
+            RenewalStep::Stop => return renewed,
         }
     }
 }
@@ -498,36 +585,32 @@ impl SessionRenewalHost for LiveRenewalHost {
     fn still_current(&self) -> bool {
         SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == self.generation
     }
+    fn renew(&self, run_session_id: &str) -> Result<RenewOutcome> {
+        renew_run_session(run_session_id)
+    }
     fn issue(&self) -> Result<RunStartOutcome> {
         start_run_session()
     }
-    fn adopt(&self, session: &RunStartSuccess) {
-        // A run that ended while `/run/start` was in flight must not get its
+    fn adopt(&self, run_session_id: &str, expires_at: u64) {
+        // A run that ended while the request was in flight must not get its
         // cleared slot refilled.
         if self.still_current() {
-            set_active_run_session(session.run_session_id.clone(), session.expires_at);
+            set_active_run_session(run_session_id, expires_at);
         }
     }
 }
 
 /// Make `session` the active run session and keep it alive for the run
-/// (paid tier; see the section comment). Called once per run by
-/// `analysis_ops` after `/run/start` succeeded.
+/// (see the section comment). Called once per run by `analysis_ops` after
+/// `/run/start` succeeded.
 pub fn activate_run_session(session: &RunStartSuccess) {
     let generation = SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     set_active_run_session(session.run_session_id.clone(), session.expires_at);
-    if !renewal_is_free(&session.tier) {
-        crate::debug_log(&format!(
-            "alfred-api: run session valid until {} — not renewed on the {} tier (a re-issue would consume a run)",
-            session.expires_at, session.tier
-        ));
-        return;
-    }
-    let expires_at = session.expires_at;
+    let session = session.clone();
     let spawned = std::thread::Builder::new()
         .name("run-session-keeper".into())
         .spawn(move || {
-            keep_session_alive(expires_at, &LiveRenewalHost { generation });
+            keep_session_alive(&session, &LiveRenewalHost { generation });
         });
     if let Err(e) = spawned {
         crate::debug_log(&format!("alfred-api: could not start the run-session keeper: {e}"));
@@ -1947,6 +2030,63 @@ fn classify_run_start_429(body: Value) -> Result<RunStartOutcome> {
     }))
 }
 
+// ── /run/renew client (2026-12) ──────────────────────────────────────
+
+/// Extend `run_session_id` via `POST /run/renew` (quota-neutral). The
+/// session goes in `X-Run-Session` explicitly — `/run/renew` is
+/// session-exempt in `apply_auth` so the header is never doubled (ureq
+/// appends `X-*` headers instead of replacing them).
+pub(crate) fn renew_run_session(run_session_id: &str) -> Result<RenewOutcome> {
+    let base = api_url().ok_or_else(|| anyhow!("alfred_api_not_configured"))?;
+    let path = "/run/renew";
+    let url = format!("{base}{path}");
+    let req = apply_auth(ureq::post(&url), path)
+        .set("X-Run-Session", run_session_id)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(RUN_START_TIMEOUT_SECS));
+    parse_run_renew_response(req.send_string("{}"))
+}
+
+/// Classify the `/run/renew` response. 404 = an API predating the endpoint;
+/// 401 / 409 = the server refuses to extend this session (its `error` code
+/// is kept); anything else non-2xx is a transient failure (`Err`, retried).
+fn parse_run_renew_response(
+    result: std::result::Result<ureq::Response, ureq::Error>,
+) -> Result<RenewOutcome> {
+    match result {
+        Ok(resp) => {
+            let body: Value = resp
+                .into_json()
+                .map_err(|e| anyhow!("alfred_api_parse_failed:{e}"))?;
+            classify_run_renew_ok(&body)
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(RenewOutcome::Unsupported),
+        Err(ureq::Error::Status(code @ (401 | 409), resp)) => {
+            let body: Value = resp.into_json().unwrap_or(Value::Null);
+            Ok(classify_run_renew_refusal(code, &body))
+        }
+        Err(e) => Err(map_api_error(e)),
+    }
+}
+
+fn classify_run_renew_ok(body: &Value) -> Result<RenewOutcome> {
+    let expires_at = body
+        .get("expires_at")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("alfred_api_parse_failed:missing expires_at"))?;
+    Ok(RenewOutcome::Renewed { expires_at })
+}
+
+fn classify_run_renew_refusal(status: u16, body: &Value) -> RenewOutcome {
+    let code = body
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("http_{status}"));
+    RenewOutcome::Refused(code)
+}
+
 fn urlenc(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -2608,6 +2748,15 @@ mod tests {
     }
 
     #[test]
+    fn is_session_exempt_path_matches_run_renew_exactly() {
+        // `/run/renew` carries the session it extends explicitly
+        // (`renew_run_session`); `apply_auth` must not append a second
+        // `X-Run-Session` (ureq appends `X-*` headers rather than replacing).
+        assert!(is_session_exempt_path("/run/renew"));
+        assert!(!is_session_exempt_path("/run/start"));
+    }
+
+    #[test]
     fn is_session_exempt_path_rejects_non_exempt_paths() {
         // Make sure we don't accidentally over-match. Every gated
         // analysis endpoint must continue to receive X-Run-Session.
@@ -2617,6 +2766,7 @@ mod tests {
         assert!(!is_session_exempt_path("/api/license"));      // suffix, not prefix
         assert!(!is_session_exempt_path("/api/quota"));        // suffix, not prefix
         assert!(!is_session_exempt_path("/run/start"));
+        assert!(!is_session_exempt_path("/run/renew/extra"));
         assert!(!is_session_exempt_path("/healthz"));
         assert!(!is_session_exempt_path(""));
         assert!(!is_session_exempt_path("/"));
@@ -3128,26 +3278,42 @@ mod tests {
 
     // ── Run-session renewal keeper ──────────────────────────────────────
 
-    /// Scripted `/run/start` + virtual clock: `sleep` advances the clock,
-    /// `issue` pops the next scripted outcome.
+    /// Scripted `/run/renew` + `/run/start` + virtual clock: `sleep`
+    /// advances the clock, `renew` / `issue` pop the next scripted outcome.
     struct FakeRenewalHost {
         now: std::cell::Cell<u64>,
         stop_at: u64,
-        outcomes: std::cell::RefCell<Vec<Result<RunStartOutcome>>>,
+        renewals: std::cell::RefCell<Vec<Result<RenewOutcome>>>,
+        issues: std::cell::RefCell<Vec<Result<RunStartOutcome>>>,
+        renewed_at: std::cell::RefCell<Vec<(u64, String)>>,
         issued_at: std::cell::RefCell<Vec<u64>>,
         adopted: std::cell::RefCell<Vec<(String, u64)>>,
     }
 
     impl FakeRenewalHost {
-        fn new(stop_at: u64, outcomes: Vec<Result<RunStartOutcome>>) -> Self {
+        fn new(
+            stop_at: u64,
+            renewals: Vec<Result<RenewOutcome>>,
+            issues: Vec<Result<RunStartOutcome>>,
+        ) -> Self {
             Self {
                 now: std::cell::Cell::new(0),
                 stop_at,
-                outcomes: std::cell::RefCell::new(outcomes.into_iter().rev().collect()),
+                renewals: std::cell::RefCell::new(renewals.into_iter().rev().collect()),
+                issues: std::cell::RefCell::new(issues.into_iter().rev().collect()),
+                renewed_at: Default::default(),
                 issued_at: Default::default(),
                 adopted: Default::default(),
             }
         }
+
+        fn renew_times(&self) -> Vec<u64> {
+            self.renewed_at.borrow().iter().map(|(t, _)| *t).collect()
+        }
+    }
+
+    fn script_exhausted<T>() -> Result<T> {
+        Err(anyhow!("alfred_api_request_failed:script exhausted"))
     }
 
     impl SessionRenewalHost for FakeRenewalHost {
@@ -3160,13 +3326,31 @@ mod tests {
         fn still_current(&self) -> bool {
             self.now.get() < self.stop_at
         }
+        fn renew(&self, run_session_id: &str) -> Result<RenewOutcome> {
+            self.renewed_at.borrow_mut().push((self.now.get(), run_session_id.to_string()));
+            self.renewals.borrow_mut().pop().unwrap_or_else(script_exhausted)
+        }
         fn issue(&self) -> Result<RunStartOutcome> {
             self.issued_at.borrow_mut().push(self.now.get());
-            self.outcomes.borrow_mut().pop().unwrap_or_else(|| Err(anyhow!("alfred_api_request_failed:script exhausted")))
+            self.issues.borrow_mut().pop().unwrap_or_else(script_exhausted)
         }
-        fn adopt(&self, session: &RunStartSuccess) {
-            self.adopted.borrow_mut().push((session.run_session_id.clone(), session.expires_at));
+        fn adopt(&self, run_session_id: &str, expires_at: u64) {
+            self.adopted.borrow_mut().push((run_session_id.to_string(), expires_at));
         }
+    }
+
+    fn session(tier: &str) -> RunStartSuccess {
+        RunStartSuccess {
+            run_session_id: "s1".into(),
+            expires_at: 600,
+            runs_this_week: 1,
+            limit: None,
+            tier: tier.into(),
+        }
+    }
+
+    fn renewed(expires_at: u64) -> Result<RenewOutcome> {
+        Ok(RenewOutcome::Renewed { expires_at })
     }
 
     fn issued(id: &str, expires_at: u64) -> Result<RunStartOutcome> {
@@ -3180,56 +3364,137 @@ mod tests {
     }
 
     #[test]
-    fn keeper_renews_before_each_expiry_until_the_run_ends() {
-        // Run lasts 1500 s: renew 90 s before each expiry (600 -> 510, 1110 -> 1020).
-        let host = FakeRenewalHost::new(1500, vec![issued("s2", 1110), issued("s3", 1710)]);
-        assert_eq!(keep_session_alive(600, &host), 2);
-        assert_eq!(*host.issued_at.borrow(), vec![510, 1020]);
-        assert_eq!(*host.adopted.borrow(), vec![("s2".to_string(), 1110), ("s3".to_string(), 1710)]);
+    fn keeper_renews_the_same_session_on_every_tier_without_reissuing() {
+        for tier in ["free", "paid"] {
+            // Run lasts 1500 s: renew 90 s before each expiry (600 -> 510, 1110 -> 1020).
+            let host = FakeRenewalHost::new(1500, vec![renewed(1110), renewed(1620)], Vec::new());
+            assert_eq!(keep_session_alive(&session(tier), &host), 2, "tier {tier}");
+            assert_eq!(host.renew_times(), vec![510, 1020]);
+            assert!(host.renewed_at.borrow().iter().all(|(_, id)| id == "s1"));
+            assert!(host.issued_at.borrow().is_empty(), "renewal never consumes a run");
+            assert_eq!(*host.adopted.borrow(), vec![("s1".to_string(), 1110), ("s1".to_string(), 1620)]);
+        }
     }
 
     #[test]
     fn keeper_does_nothing_for_a_run_that_ends_before_the_renewal_point() {
-        let host = FakeRenewalHost::new(300, vec![issued("never", 1200)]);
-        assert_eq!(keep_session_alive(600, &host), 0);
-        assert!(host.issued_at.borrow().is_empty());
+        let host = FakeRenewalHost::new(300, vec![renewed(1200)], Vec::new());
+        assert_eq!(keep_session_alive(&session("free"), &host), 0);
+        assert!(host.renewed_at.borrow().is_empty());
     }
 
     #[test]
     fn keeper_retries_a_failed_renewal_then_adopts() {
         let host = FakeRenewalHost::new(
             1000,
-            vec![Err(anyhow!("alfred_api_request_failed:timeout")), issued("s2", 1140)],
+            vec![Err(anyhow!("alfred_api_http_error:503")), renewed(1140)],
+            Vec::new(),
         );
-        assert_eq!(keep_session_alive(600, &host), 1);
-        assert_eq!(*host.issued_at.borrow(), vec![510, 540]);
-        assert_eq!(host.adopted.borrow()[0].0, "s2");
+        assert_eq!(keep_session_alive(&session("free"), &host), 1);
+        assert_eq!(host.renew_times(), vec![510, 540]);
+        assert_eq!(*host.adopted.borrow(), vec![("s1".to_string(), 1140)]);
     }
 
     #[test]
-    fn keeper_gives_up_once_the_session_is_gone_or_quota_refuses() {
-        let failing = FakeRenewalHost::new(5000, Vec::new());
-        assert_eq!(keep_session_alive(600, &failing), 0);
-        assert_eq!(*failing.issued_at.borrow(), vec![510, 540, 570], "stops at expiry (600)");
+    fn keeper_stops_retrying_once_the_session_has_expired() {
+        let host = FakeRenewalHost::new(5000, Vec::new(), Vec::new());
+        assert_eq!(keep_session_alive(&session("free"), &host), 0);
+        assert_eq!(host.renew_times(), vec![510, 540, 570], "stops at expiry (600)");
+    }
 
-        let refused = FakeRenewalHost::new(
+    #[test]
+    fn keeper_against_an_older_api_reissues_on_paid_and_stops_on_free() {
+        // 404 once → `/run/renew` is never called again; paid re-issues
+        // via `/run/start` as before the endpoint existed.
+        let paid = FakeRenewalHost::new(
+            1500,
+            vec![Ok(RenewOutcome::Unsupported)],
+            vec![issued("s2", 1110), issued("s3", 1710)],
+        );
+        assert_eq!(keep_session_alive(&session("paid"), &paid), 2);
+        assert_eq!(paid.renew_times(), vec![510]);
+        assert_eq!(*paid.issued_at.borrow(), vec![510, 1020]);
+        assert_eq!(*paid.adopted.borrow(), vec![("s2".to_string(), 1110), ("s3".to_string(), 1710)]);
+
+        // Free: a re-issue would consume a weekly run — no renewal at all.
+        let free = FakeRenewalHost::new(1500, vec![Ok(RenewOutcome::Unsupported)], vec![issued("never", 1110)]);
+        assert_eq!(keep_session_alive(&session("free"), &free), 0);
+        assert!(free.issued_at.borrow().is_empty());
+        assert!(free.adopted.borrow().is_empty());
+    }
+
+    #[test]
+    fn keeper_reissues_a_refused_session_on_paid_and_renews_the_new_one() {
+        // Lifetime cap reached on s1 → paid re-issues s2, which is then
+        // renewed again via `/run/renew`.
+        let host = FakeRenewalHost::new(
+            1500,
+            vec![Ok(RenewOutcome::Refused("run_session_lifetime_exceeded".into())), renewed(1620)],
+            vec![issued("s2", 1110)],
+        );
+        assert_eq!(keep_session_alive(&session("paid"), &host), 2);
+        assert_eq!(
+            *host.renewed_at.borrow(),
+            vec![(510, "s1".to_string()), (1020, "s2".to_string())]
+        );
+        assert_eq!(*host.issued_at.borrow(), vec![510]);
+        assert_eq!(*host.adopted.borrow(), vec![("s2".to_string(), 1110), ("s2".to_string(), 1620)]);
+    }
+
+    #[test]
+    fn keeper_stops_on_free_when_the_session_is_refused() {
+        let host = FakeRenewalHost::new(
             5000,
-            vec![Ok(RunStartOutcome::QuotaExhausted(QuotaExhaustedInfo {
-                retry_after: 60,
-                runs_this_week: 3,
-                limit: 3,
-                period: "rolling_7d".into(),
-            }))],
+            vec![Ok(RenewOutcome::Refused("run_session_invalid".into()))],
+            vec![issued("never", 1110)],
         );
-        assert_eq!(keep_session_alive(600, &refused), 0);
-        assert_eq!(refused.issued_at.borrow().len(), 1);
+        assert_eq!(keep_session_alive(&session("free"), &host), 0);
+        assert_eq!(host.renew_times(), vec![510]);
+        assert!(host.issued_at.borrow().is_empty());
     }
 
     #[test]
-    fn only_the_paid_tier_renews_for_free() {
-        assert!(renewal_is_free("paid"));
-        assert!(!renewal_is_free("free"), "a free-tier re-issue would consume a weekly run");
-        assert!(!renewal_is_free(""));
+    fn keeper_paid_reissue_retries_then_stops_on_quota_refusal() {
+        let host = FakeRenewalHost::new(
+            5000,
+            vec![Ok(RenewOutcome::Unsupported)],
+            vec![
+                Err(anyhow!("alfred_api_request_failed:timeout")),
+                Ok(RunStartOutcome::QuotaExhausted(QuotaExhaustedInfo {
+                    retry_after: 60,
+                    runs_this_week: 3,
+                    limit: 3,
+                    period: "rolling_7d".into(),
+                })),
+            ],
+        );
+        assert_eq!(keep_session_alive(&session("paid"), &host), 0);
+        assert_eq!(*host.issued_at.borrow(), vec![510, 540]);
+        assert_eq!(host.renew_times(), vec![510], "no /run/renew after a 404");
+    }
+
+    #[test]
+    fn only_the_paid_tier_reissues_for_free() {
+        assert!(reissue_is_free("paid"));
+        assert!(!reissue_is_free("free"), "a free-tier re-issue would consume a weekly run");
+        assert!(!reissue_is_free(""));
+    }
+
+    #[test]
+    fn run_renew_response_classification() {
+        assert_eq!(
+            classify_run_renew_ok(&serde_json::json!({"ok": true, "run_session_id": "s1", "expires_at": 1234, "max_expires_at": 7800})).unwrap(),
+            RenewOutcome::Renewed { expires_at: 1234 }
+        );
+        assert!(classify_run_renew_ok(&serde_json::json!({"ok": true})).is_err());
+        assert_eq!(
+            classify_run_renew_refusal(409, &serde_json::json!({"error": "run_session_lifetime_exceeded"})),
+            RenewOutcome::Refused("run_session_lifetime_exceeded".into())
+        );
+        assert_eq!(
+            classify_run_renew_refusal(401, &serde_json::Value::Null),
+            RenewOutcome::Refused("http_401".into())
+        );
     }
 
     #[test]
@@ -3241,13 +3506,7 @@ mod tests {
         assert!(host.still_current());
         clear_active_run_session();
         assert!(!host.still_current());
-        host.adopt(&RunStartSuccess {
-            run_session_id: "late".into(),
-            expires_at: u64::MAX,
-            runs_this_week: 1,
-            limit: None,
-            tier: "paid".into(),
-        });
+        host.adopt("late", u64::MAX);
         assert!(active_run_session().is_none(), "a renewal landing after the run ended is dropped");
     }
 }

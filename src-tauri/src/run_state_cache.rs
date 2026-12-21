@@ -191,24 +191,89 @@ pub fn drop_without_flush(run_id: &str) {
     guard.entries.remove(run_id);
 }
 
-// ── Legacy compatibility (used by line_status updates from non-MCP code) ──
+// ── Line status (single writer for every `line_status` entry) ──────────────
 
-/// Cache a line status update (same as patch but specialized for line_status).
-pub fn cache_line_status(run_id: &str, ticker: &str, value: Value) {
-    // Best-effort: if cache has the run, update in memory
-    let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(entry) = guard.entries.get_mut(run_id) {
-        if let Some(obj) = entry.state.as_object_mut() {
-            let ls = obj
-                .entry("line_status")
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(ls_obj) = ls.as_object_mut() {
-                ls_obj.insert(ticker.to_string(), value);
-            }
-            entry.dirty = true;
+/// Key under which synthesis progress rides in `line_status` (not a line).
+pub const SYNTHESIS_LINE_KEY: &str = "__synthesis__";
+
+/// Status string of a `line_status` value (`"done"` or `{"status": "done", …}`).
+pub fn line_status_of(value: &Value) -> &str {
+    value
+        .as_str()
+        .or_else(|| value.get("status").and_then(|s| s.as_str()))
+        .unwrap_or("")
+}
+
+/// Monotonic rank of a line status within a run: in-flight (0) < failed /
+/// aborted (1) < done (2). A write may never lower the rank — a done line
+/// stays done even when MCP tools the model calls after `submit` (persist
+/// deep news / shared insights) emit `analyzing` progress for it.
+fn line_status_rank(status: &str) -> u8 {
+    match status {
+        "done" | "completed" => 2,
+        "failed" | "aborted" => 1,
+        _ => 0,
+    }
+}
+
+/// `{completed, total}` for the live counter, derived from the line statuses:
+/// a line counts as completed once it is done, failed or aborted. `None` when
+/// no line has a status yet.
+pub fn line_progress_from_status(line_status: &serde_json::Map<String, Value>) -> Option<Value> {
+    let lines = line_status.iter().filter(|(ticker, _)| ticker.as_str() != SYNTHESIS_LINE_KEY);
+    let (mut completed, mut total) = (0u64, 0u64);
+    for (_, value) in lines {
+        total += 1;
+        if line_status_rank(line_status_of(value)) > 0 {
+            completed += 1;
         }
     }
-    // If not cached, the old flush_to_disk path handles it
+    (total > 0).then(|| serde_json::json!({ "completed": completed, "total": total }))
+}
+
+/// Cache a line status update. Returns `false` when the write is rejected:
+/// empty ticker, or a downgrade of a line already done/failed (see
+/// `line_status_rank`). Callers only push the UI event when this returns
+/// `true`. A run that is not cached has no state to protect: `true`.
+pub fn cache_line_status(run_id: &str, ticker: &str, value: Value) -> bool {
+    write_line_status(run_id, ticker, value, false)
+}
+
+/// Explicit re-dispatch of a line (coverage reprise): the one write allowed to
+/// move a terminal line back to in-flight.
+pub fn reopen_line_status(run_id: &str, ticker: &str, value: Value) {
+    write_line_status(run_id, ticker, value, true);
+}
+
+fn write_line_status(run_id: &str, ticker: &str, value: Value, reopen: bool) -> bool {
+    if ticker.trim().is_empty() {
+        crate::debug_log(&format!(
+            "[line_status] run {run_id}: rejected status without ticker: {value}"
+        ));
+        return false;
+    }
+    let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = guard.entries.get_mut(run_id) else {
+        return true;
+    };
+    let Some(obj) = entry.state.as_object_mut() else {
+        return true;
+    };
+    let ls = obj
+        .entry("line_status")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(ls_obj) = ls.as_object_mut() else {
+        return true;
+    };
+    if !reopen {
+        let current = ls_obj.get(ticker).map(line_status_of).unwrap_or("");
+        if line_status_rank(line_status_of(&value)) < line_status_rank(current) {
+            return false;
+        }
+    }
+    ls_obj.insert(ticker.to_string(), value);
+    entry.dirty = true;
+    true
 }
 
 /// Read cached line_status for a run (for polling).
@@ -326,6 +391,84 @@ mod tests {
         assert_eq!(on_disk.get("cached").and_then(|v| v.as_bool()), Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seed a cached run (empty line_status) and return (dir, run_id).
+    fn seed_cached_run() -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(unique_run_id());
+        std::fs::create_dir_all(dir.join("runtime-state")).unwrap();
+        let run_id = unique_run_id();
+        std::fs::write(run_state_path(&dir, &run_id), json!({ "line_status": {} }).to_string()).unwrap();
+        load(&dir, &run_id).unwrap();
+        (dir, run_id)
+    }
+
+    fn cached_status(run_id: &str, ticker: &str) -> Value {
+        read_cached_line_status(run_id).unwrap().get(ticker).cloned().unwrap_or(Value::Null)
+    }
+
+    /// Prod run 01a297f73f6e: MCP tools called AFTER `submit` (persist shared
+    /// insights / deep news) emitted `analyzing` progress that overwrote the
+    /// terminal `done` — the run ended with 0 lines done and the live counter
+    /// stuck at 0/21. A done line must stay done.
+    #[test]
+    fn line_status_done_is_not_downgraded_by_later_progress() {
+        let (dir, run_id) = seed_cached_run();
+        assert!(cache_line_status(&run_id, "EQS", json!({"status": "analyzing", "progress": "loading context…"})));
+        assert!(cache_line_status(&run_id, "EQS", json!({"status": "done"})));
+        assert!(!cache_line_status(&run_id, "EQS", json!({"status": "analyzing", "progress": "caching deep news…"})));
+        assert!(!cache_line_status(&run_id, "EQS", json!({"status": "failed", "error": "late"})));
+        assert_eq!(cached_status(&run_id, "EQS"), json!({"status": "done"}));
+        evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_status_failed_is_kept_against_progress_but_superseded_by_done() {
+        let (dir, run_id) = seed_cached_run();
+        assert!(cache_line_status(&run_id, "VU", json!({"status": "failed", "error": "boom"})));
+        assert!(!cache_line_status(&run_id, "VU", json!({"status": "analyzing", "progress": "thinking…"})));
+        assert!(cache_line_status(&run_id, "VU", json!({"status": "done"})));
+        assert_eq!(cached_status(&run_id, "VU"), json!({"status": "done"}));
+        evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The coverage reprise explicitly re-dispatches a missing (failed) line:
+    /// that — and only that — may move a terminal line back to analyzing.
+    #[test]
+    fn reopen_line_status_is_the_only_way_back_from_terminal() {
+        let (dir, run_id) = seed_cached_run();
+        assert!(cache_line_status(&run_id, "VU", json!({"status": "failed", "error": "boom"})));
+        reopen_line_status(&run_id, "VU", json!({"status": "analyzing", "progress": "re-analyse couverture…"}));
+        assert_eq!(cached_status(&run_id, "VU")["status"], json!("analyzing"));
+        assert!(cache_line_status(&run_id, "VU", json!({"status": "analyzing", "progress": "loading context…"})));
+        evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An event without a ticker (malformed `get_line_data` line_id) must not
+    /// create a phantom `""` line that inflates the live total.
+    #[test]
+    fn line_status_with_empty_ticker_is_rejected() {
+        let (dir, run_id) = seed_cached_run();
+        assert!(!cache_line_status(&run_id, "", json!({"status": "analyzing", "progress": "loading context…"})));
+        assert!(read_cached_line_status(&run_id).unwrap().as_object().unwrap().is_empty());
+        evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_progress_counts_only_real_lines_in_terminal_state() {
+        let ls = json!({
+            "A": {"status": "done"},
+            "B": "failed",
+            "C": "aborted",
+            "D": {"status": "analyzing", "progress": "thinking…"},
+            "__synthesis__": {"status": "generating", "progress": "…"},
+        });
+        assert_eq!(line_progress_from_status(ls.as_object().unwrap()), Some(json!({"completed": 3, "total": 4})));
+        assert_eq!(line_progress_from_status(&serde_json::Map::new()), None);
     }
 }
 

@@ -93,17 +93,8 @@ fn dispatch_event(run_id: &str, event: &Value) {
             let ticker = event.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
             let status = event.get("status").and_then(|v| v.as_str()).unwrap_or("analyzing");
             let progress = event.get("progress").and_then(|v| v.as_str()).unwrap_or("");
-            // Update run_state cache for polling fallback
-            crate::run_state_cache::cache_line_status(
-                run_id,
-                ticker,
-                json!({"status": status, "progress": progress}),
-            );
-            // Push to frontend immediately
-            crate::emit_event(
-                "alfred://line-progress",
-                json!({"ticker": ticker, "line_status": {"status": status, "progress": progress}}),
-            );
+            // Single chokepoint (telemetry filter + monotonic cache + UI push).
+            let _ = crate::run_state::update_line_status_with_progress(run_id, ticker, status, progress);
         }
         "line_done" => {
             let ticker = event.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
@@ -178,6 +169,54 @@ pub fn write_progress_event(data_dir: &std::path::Path, run_id: &str, ticker: &s
             "progress": progress,
         });
         let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Replays the prod run 01a297f73f6e sequence through the relay: after
+    /// `line_done`, the model's persist tools (shared insights / deep news)
+    /// emit `analyzing` progress, and the synthesis callback emits raw
+    /// `tokens:` labels. The final line_status must keep the line done and
+    /// never carry a telemetry label.
+    #[test]
+    fn relay_keeps_done_lines_done_and_drops_telemetry_labels() {
+        let run_id = format!("relay-test-{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        let run_id: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let dir = std::env::temp_dir().join(&run_id);
+        std::fs::create_dir_all(dir.join("runtime-state")).unwrap();
+        std::fs::write(
+            dir.join("runtime-state").join(format!("{run_id}.json")),
+            json!({"line_status": {}}).to_string(),
+        )
+        .unwrap();
+        crate::run_state_cache::load(&dir, &run_id).unwrap();
+
+        let progress = |ticker: &str, label: &str| {
+            json!({"type": "line_progress", "ticker": ticker, "status": "analyzing", "progress": label})
+        };
+        dispatch_event(&run_id, &progress("EQS", "loading context…"));
+        dispatch_event(&run_id, &json!({"type": "line_done", "ticker": "EQS", "completed": 1, "total": 2}));
+        dispatch_event(&run_id, &progress("EQS", "sharing insights…"));
+        dispatch_event(&run_id, &progress("EQS", "caching deep news…"));
+        dispatch_event(&run_id, &progress("VU", "writing recommendation..."));
+        dispatch_event(&run_id, &progress("VU", "tokens:279262:277909:1353"));
+        dispatch_event(&run_id, &progress("__synthesis__", "composing…"));
+        dispatch_event(&run_id, &progress("__synthesis__", "tokens:279262:277909:1353"));
+
+        let ls = crate::run_state_cache::read_cached_line_status(&run_id).unwrap();
+        assert_eq!(ls["EQS"], json!({"status": "done"}));
+        assert_eq!(ls["VU"]["progress"], json!("writing recommendation..."));
+        assert_eq!(ls["__synthesis__"]["progress"], json!("composing…"));
+        assert_eq!(
+            crate::run_state_cache::line_progress_from_status(ls.as_object().unwrap()),
+            Some(json!({"completed": 1, "total": 2}))
+        );
+
+        crate::run_state_cache::evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

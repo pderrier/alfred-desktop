@@ -16,6 +16,7 @@
  */
 
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
+import { debugLog as jsLog } from "/desktop-shell/debug-log.js";
 
 /**
  * @param {Object} config
@@ -34,8 +35,6 @@ export function openChatWizard(config) {
     const history = [];
     let sending = false;
     let resolved = false;
-
-    const jsLog = (msg) => window?.__TAURI__?.core?.invoke?.("js_log_local", { message: msg }).catch(() => {});
 
     function finish(value) {
       const vtype = Array.isArray(value) ? `array(${value.length})` : value === null ? "null" : typeof value;

@@ -24,7 +24,7 @@
 //! place, and never overwrite a field the LLM already populated correctly.
 //! They are wired into `mcp_server::tool_validate_recommendation` (line
 //! recommendations) and `mcp_server::tool_validate_synthesis` (synthesis
-//! actions). The 3 LLM modes (codex / native / native-oauth) all funnel
+//! actions). The 2 LLM modes (codex / native) all funnel
 //! through these two MCP tools, so a single call site enforces parity (see
 //! `docs/llm-mode-parity-contract.md`).
 

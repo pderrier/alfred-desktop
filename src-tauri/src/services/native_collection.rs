@@ -74,63 +74,54 @@ fn compute_header_fingerprint(headers: &[String]) -> String {
 
 /// Look up a cached CsvParsingSpec by header fingerprint.
 fn lookup_cached_spec(fingerprint: &str) -> Option<CsvParsingSpec> {
-    let prefs = crate::runtime_settings::get_user_preferences();
-    let entry = prefs.get("csv_parsing_specs")?.get(fingerprint)?;
-    let spec_value = entry.get("spec")?;
-    serde_json::from_value(spec_value.clone()).ok()
+    let spec_value = cached_spec_entry(fingerprint)?.get("spec")?.clone();
+    serde_json::from_value(spec_value).ok()
 }
 
 /// Cache a CsvParsingSpec keyed by header fingerprint.
 fn cache_spec(fingerprint: &str, spec: &CsvParsingSpec, headers: &[String]) {
-    let mut prefs = crate::runtime_settings::get_user_preferences();
-    // Read existing hit_count before mutating
-    let hit_count = prefs
-        .get("csv_parsing_specs")
-        .and_then(|s| s.get(fingerprint))
-        .and_then(|e| e.get("hit_count"))
-        .and_then(|v| v.as_u64())
+    let hit_count = cached_spec_entry(fingerprint)
+        .and_then(|e| e.get("hit_count").and_then(|v| v.as_u64()))
         .unwrap_or(0);
-    if let Some(obj) = prefs.as_object_mut() {
-        let specs = obj.entry("csv_parsing_specs")
-            .or_insert_with(|| json!({}));
-        if let Some(specs_obj) = specs.as_object_mut() {
-            specs_obj.insert(fingerprint.to_string(), json!({
-                "spec": serde_json::to_value(spec).unwrap_or_default(),
-                "cached_at": crate::now_iso_string(),
-                "hit_count": hit_count + 1,
-                "original_headers": headers,
-            }));
-        }
-    }
-    if let Err(e) = crate::runtime_settings::save_user_preferences(&prefs) {
-        crate::debug_log(&format!("[csv-cache] failed to save spec: {e}"));
+    save_cached_spec_entry(fingerprint, json!({
+        "spec": serde_json::to_value(spec).unwrap_or_default(),
+        "cached_at": crate::now_iso_string(),
+        "hit_count": hit_count + 1,
+        "original_headers": headers,
+    }), "save");
+}
+
+fn cached_spec_entry(fingerprint: &str) -> Option<Value> {
+    crate::runtime_settings::get_user_preferences()
+        .get("csv_parsing_specs")?
+        .get(fingerprint)
+        .cloned()
+}
+
+/// Persist one `csv_parsing_specs` entry (`Value::Null` deletes it). Sends a
+/// per-fingerprint patch — `save_user_preferences` merges it by key — never a
+/// copy of the whole preferences file.
+fn save_cached_spec_entry(fingerprint: &str, entry: Value, what: &str) {
+    let patch = json!({ "csv_parsing_specs": { fingerprint: entry } });
+    if let Err(e) = crate::runtime_settings::save_user_preferences(&patch) {
+        crate::debug_log(&format!("[csv-cache] failed to {what} spec: {e}"));
     }
 }
 
 /// Increment hit count for a cached spec.
 fn touch_cached_spec(fingerprint: &str) {
-    let mut prefs = crate::runtime_settings::get_user_preferences();
-    if let Some(entry) = prefs.get_mut("csv_parsing_specs")
-        .and_then(|v| v.get_mut(fingerprint))
-    {
-        let count = entry.get("hit_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("hit_count".to_string(), json!(count + 1));
-        }
-        if let Err(e) = crate::runtime_settings::save_user_preferences(&prefs) {
-            crate::debug_log(&format!("[csv-cache] failed to touch spec: {e}"));
-        }
+    let Some(mut entry) = cached_spec_entry(fingerprint) else { return };
+    let count = entry.get("hit_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("hit_count".to_string(), json!(count + 1));
     }
+    save_cached_spec_entry(fingerprint, entry, "touch");
 }
 
 /// Remove a cached spec (e.g. when it produced 0 positions).
 fn invalidate_cached_spec(fingerprint: &str) {
-    let mut prefs = crate::runtime_settings::get_user_preferences();
-    if let Some(specs) = prefs.get_mut("csv_parsing_specs").and_then(|v| v.as_object_mut()) {
-        specs.remove(fingerprint);
-        if let Err(e) = crate::runtime_settings::save_user_preferences(&prefs) {
-            crate::debug_log(&format!("[csv-cache] failed to invalidate spec: {e}"));
-        }
+    if cached_spec_entry(fingerprint).is_some() {
+        save_cached_spec_entry(fingerprint, Value::Null, "invalidate");
     }
 }
 
@@ -2163,6 +2154,8 @@ fn build_cash_mapping_with_links(
     // Match cash accounts whose names suggest a link to an investment account
     // (e.g., "Compte especes PEA" ↔ "PEA" or "Compte especes PEA-PME" ↔ "PEA-PME").
     // Skip generic names like "Compte cheque", "Livret A" — only match "espece"/"especes" names.
+    // Investment name -> its several "espèce" candidates (asked in the wizard).
+    let mut semantic_ambiguities: Vec<(&HoldingsEntry, Vec<&HoldingsEntry>)> = Vec::new();
     {
         let unmatched_invs: Vec<&HoldingsEntry> = investment_entries.iter()
             .filter(|inv| !result.contains_key(&inv.name))
@@ -2205,42 +2198,60 @@ fn build_cash_mapping_with_links(
                     "finary_cash_mapping: '{}' has {} semantic candidates — flagging ambiguous",
                     inv.name, candidates.len()
                 ));
+                semantic_ambiguities.push((inv, candidates.iter().map(|(_, ce)| *ce).collect()));
             }
         }
     }
 
-    // Strategy 2: For still-unmatched accounts, flag as ambiguous for wizard.
+    // Strategy 2: every still-unmatched investment account is settled here.
+    // A question is legitimate only when there are real candidates for THAT
+    // account: its connection's unpaired cash accounts (already grouped by
+    // Strategy 1) or its several "espèce" name matches (Strategy 1.5), and
+    // the wizard lists exactly those. An account whose Finary connection
+    // holds no unpaired cash account at all (assurance-vie, manual account,
+    // prod 2026-12 'REDACTED REDACTED') has no cash to link: 0 €, known,
+    // never a wizard row listing every unrelated savings account.
     {
-        let unmatched_invs: Vec<&HoldingsEntry> = investment_entries.iter()
-            .filter(|inv| !result.contains_key(&inv.name))
-            .copied()
+        let in_connection_group: std::collections::HashSet<String> = ambiguous_groups
+            .iter()
+            .flat_map(|g| g["investment_accounts"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a["name"].as_str().map(str::to_string))
             .collect();
-        let unmatched_cash: Vec<(usize, &HoldingsEntry)> = cash_entries.iter()
-            .filter(|e| !matched_cash_indices.contains(&e.idx))
-            .map(|e| (e.idx, *e))
-            .collect();
-        if !unmatched_invs.is_empty() && !unmatched_cash.is_empty() {
-            let inv_json: Vec<Value> = unmatched_invs.iter().map(|e| json!({
-                "name": e.name,
-                "institution": e.institution_name,
-                "securities_count": e.securities_count,
-            })).collect();
-            let cash_json: Vec<Value> = unmatched_cash.iter().map(|(_, e)| json!({
-                "name": e.name,
-                "slug": e.slug,
-                "institution": e.institution_name,
-                "fiats_sum": e.fiats_sum,
-            })).collect();
+        for inv in &investment_entries {
+            if result.contains_key(&inv.name) || in_connection_group.contains(&inv.name) {
+                continue;
+            }
+            if let Some((_, candidates)) = semantic_ambiguities.iter().find(|(i, _)| i.idx == inv.idx) {
+                let unpaired: Vec<&&HoldingsEntry> = candidates
+                    .iter()
+                    .filter(|c| !matched_cash_indices.contains(&c.idx))
+                    .collect();
+                if unpaired.len() > 1 {
+                    ambiguous_groups.push(json!({
+                        "connection_id": inv.connection_id,
+                        "investment_accounts": [{
+                            "name": inv.name,
+                            "connection_id": inv.connection_id,
+                            "institution": inv.institution_name,
+                            "securities_count": inv.securities_count,
+                        }],
+                        "cash_accounts": unpaired.iter().map(|e| json!({
+                            "name": e.name,
+                            "slug": e.slug,
+                            "connection_id": e.connection_id,
+                            "institution": e.institution_name,
+                            "fiats_sum": e.fiats_sum,
+                        })).collect::<Vec<_>>(),
+                        "needs_confirmation": true,
+                    }));
+                    continue;
+                }
+            }
+            result.insert(inv.name.clone(), 0.0);
             crate::debug_log(&format!(
-                "finary_cash_mapping: {} unmatched investment + {} unmatched cash accounts — flagging for wizard",
-                unmatched_invs.len(), unmatched_cash.len()
+                "finary_cash_mapping: '{}' (conn={:?}) → 0.00 (no unpaired cash account on its Finary connection — not asked)",
+                inv.name, inv.connection_id
             ));
-            ambiguous_groups.push(json!({
-                "connection_id": null,
-                "investment_accounts": inv_json,
-                "cash_accounts": cash_json,
-                "needs_confirmation": true,
-            }));
         }
     }
 
@@ -3578,7 +3589,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
     // per-account scoping below mutates totals). Themes start empty here; the
     // synthesis path populates them from line-memory at prompt-build time.
     // Persisted into run_state so `tool_get_run_context` can forward it
-    // identically to the codex MCP and native/native-oauth paths.
+    // identically to the codex MCP and native paths.
     let cross_account_context = crate::native_collection_helpers::build_cross_account_context(
         &snapshot,
         &target_account,
@@ -4549,6 +4560,86 @@ mod tests {
         assert!(result.ambiguous_groups.is_empty());
     }
 
+    /// Prod 2026-12-21 shape (`finary-raw-latest.json`): the wizard opened at
+    /// every startup with [CTO | 4 savings] + [REDACTED, CTO | all 7
+    /// unpaired cash accounts of every bank].
+    fn prod_2026_12_accounts() -> Vec<Value> {
+        vec![
+            finary_account("COMPTE CHEQUE MONSIEUR REDACTED", "cheque-1", REDACTED, 0, REDACTED),
+            finary_account("REDACTED ( CEL )", "cel", REDACTED, 0, 366.92),
+            finary_account("REDACTED", "les", REDACTED, 0, 116.34),
+            finary_account("Livret A", "livret-a", REDACTED, 0, REDACTED.0),
+            finary_account("REDACTED REDACTED", "REDACTED", REDACTED, 10, 0.0),
+            finary_account("Plan d'Epargne en Actions PME", "pea-pme", REDACTED, 16, 0.0),
+            finary_account("COMPTE CHEQUE MONSIEUR REDACTED", "cheque-2", REDACTED, 0, 208.68),
+            finary_account("Compte espèce PEA", "espece-pea-main", REDACTED, 0, 4107.0),
+            finary_account("LDD Solidaire", "ldd", REDACTED, 0, 439.83),
+            finary_account("Revolut Current JPY", "revolut-jpy", REDACTED, 0, 820.0),
+            finary_account("Plan Epargne en Action", "pea-main", REDACTED, 43, 0.0),
+            finary_account("Compte espèce PEA", "espece-pea-pme", REDACTED, 0, 0.0),
+            finary_account("Compte Titre Ordinaire", "cto", REDACTED, 1, 0.0),
+        ]
+    }
+
+    fn prod_2026_12_links() -> std::collections::HashMap<String, String> {
+        [
+            ("Plan Epargne en Action", "espece-pea-main"),
+            ("Plan d'Epargne en Actions PME", "espece-pea-pme"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn build_cash_mapping_investment_without_cash_on_its_connection_is_zero_not_asked() {
+        let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &prod_2026_12_links());
+        assert_eq!(result.mapping.get("REDACTED REDACTED").copied(), Some(0.0),
+            "no cash account on its connection → 0 €, known");
+        let flagged = serde_json::to_string(&result.ambiguous_groups).unwrap();
+        assert!(!flagged.contains("REDACTED"), "must not be asked: {flagged}");
+    }
+
+    #[test]
+    fn build_cash_mapping_cto_question_lists_only_its_connection_cash_once() {
+        let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &prod_2026_12_links());
+        assert_eq!(result.ambiguous_groups.len(), 1, "one question: {:?}", result.ambiguous_groups);
+        let group = &result.ambiguous_groups[0];
+        let invs: Vec<&str> = group["investment_accounts"].as_array().unwrap().iter()
+            .map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(invs, vec!["Compte Titre Ordinaire"]);
+        let mut cash: Vec<&str> = group["cash_accounts"].as_array().unwrap().iter()
+            .map(|a| a["slug"].as_str().unwrap()).collect();
+        cash.sort_unstable();
+        assert_eq!(cash, vec!["cel", "ldd", "les", "livret-a"],
+            "only the CTO connection's unpaired cash accounts (no cheque/Revolut of other banks)");
+        assert!(!result.mapping.contains_key("Compte Titre Ordinaire"), "still a question");
+    }
+
+    #[test]
+    fn build_cash_mapping_answered_cto_and_REDACTED_leave_no_question() {
+        let mut links = prod_2026_12_links();
+        links.insert("Compte Titre Ordinaire".to_string(), "__none__".to_string());
+        let result = build_cash_mapping_with_links(&prod_2026_12_accounts(), &links);
+        assert!(result.ambiguous_groups.is_empty(), "{:?}", result.ambiguous_groups);
+        assert_eq!(result.mapping.get("Compte Titre Ordinaire").copied(), Some(0.0));
+    }
+
+    #[test]
+    fn build_cash_mapping_several_espece_candidates_without_connection_ask_only_those() {
+        let accounts = vec![
+            make_account("PEA Bourse", None, 3, 0.0, "Bourso"),
+            make_account("Compte espèces PEA", None, 0, 100.0, "Bourso"),
+            make_account("Compte espèces PEA", None, 0, 200.0, "Bourso"),
+            make_account("Livret A", None, 0, 5000.0, "Bourso"),
+        ];
+        let result = build_cash_mapping(&accounts, &json!({}));
+        assert_eq!(result.ambiguous_groups.len(), 1);
+        let cash = result.ambiguous_groups[0]["cash_accounts"].as_array().unwrap();
+        assert_eq!(cash.len(), 2, "Livret A is not a candidate: {cash:?}");
+        assert!(cash.iter().all(|c| c["name"] == "Compte espèces PEA"));
+    }
+
     // ── P0-77 hotfix v0.4.3 — compute_generic_tickers_at_risk ─────────
     //
     // Pins the rule "a position with a valid ISO-6166 + Luhn ISIN is NOT
@@ -5168,18 +5259,14 @@ mod account_visibility_tests {
     }
 
     #[test]
-    fn archived_accounts_flagged_ambiguous_before_the_fix_shape() {
+    fn archived_accounts_reach_cash_mapping_without_exclusion() {
         // Guard on the fixture itself: without exclusion the archived accounts
-        // (securities, no cash link) land in the wizard's ambiguous group, as
-        // observed in prod. Proves the default test above exercises the fix.
+        // (securities, no connection) reach the cash mapping as investment
+        // accounts. Proves the default test above exercises the exclusion.
         let raw = prod_shaped_raw();
         let all = extract_result_list(&raw["accountsPayload"]);
-        let groups = build_cash_mapping(&all, &json!({})).ambiguous_groups;
-        let names: Vec<String> = groups.iter()
-            .flat_map(|g| g["investment_accounts"].as_array().cloned().unwrap_or_default())
-            .filter_map(|a| a["name"].as_str().map(str::to_string))
-            .collect();
-        assert!(names.iter().any(|n| n.starts_with("Compte historique")), "{names:?}");
+        let mapping = build_cash_mapping(&all, &json!({})).mapping;
+        assert!(mapping.keys().any(|n| n.starts_with("Compte historique")), "{mapping:?}");
     }
 
     #[test]

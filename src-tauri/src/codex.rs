@@ -1003,7 +1003,7 @@ pub fn run_codex_prompt_with_progress(
 /// Identical turn semantics to `run_codex_prompt_with_progress` (same
 /// `run_turn_on_client` body), but routes through `with_narration_app_server`
 /// so it uses the reserved narration slot and never blocks behind in-flight
-/// line analysis. This is the codex/native-oauth path for `run_narrator`.
+/// line analysis. This is the codex path for `run_narrator`.
 pub fn run_codex_prompt_narration(
     prompt: &str,
     _timeout_ms: u64,

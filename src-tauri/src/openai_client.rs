@@ -1091,46 +1091,6 @@ pub(crate) fn parse_response_stream(
     Ok(out)
 }
 
-// ── Native-OAuth mode ────────────────────────────────────────────
-//
-// Delegates to `codex::run_codex_prompt_with_progress()` — the same
-// structured MCP tool-dispatch path used by the regular codex backend.
-// The app-server handles OAuth auth transparently; tool calls are
-// dispatched natively via `mcpToolCall`/`functionCall` item types.
-// No text parsing needed.
-
-/// Execute a prompt via the Codex app-server (OAuth) with structured
-/// MCP tool dispatch. Uses the same path as the codex backend —
-/// `spawn_with_tools()` configures the app-server with MCP tools and
-/// the notification loop handles `mcpToolCall`/`functionCall` items.
-pub fn run_prompt_oauth(
-    prompt: &str,
-    timeout_ms: u64,
-    on_progress: Option<ProgressFn>,
-    artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
-) -> Result<Value> {
-    crate::debug_log(&format!(
-        "openai_client: native-oauth mode (structured MCP dispatch), timeout={timeout_ms}ms"
-    ));
-
-    // Ensure legacy global MCP config is cleaned so -c flags take precedence
-    crate::codex::ensure_mcp_config();
-    if let Some(ctx) = artifacts {
-        crate::agentos_artifacts::merge_runtime_data(
-            ctx,
-            json!({"model": "oauth-managed", "backend_path": "native-oauth"}),
-        );
-    }
-
-    // Delegate to the codex app-server path which already handles:
-    // - OAuth authentication (app-server session)
-    // - MCP tool configuration via spawn_with_tools()
-    // - Structured tool dispatch (mcpToolCall/functionCall notifications)
-    // - Streaming progress, token usage, rate limits
-    // - JSON extraction from agent output
-    crate::codex::run_codex_prompt_with_progress(prompt, timeout_ms, on_progress)
-}
-
 // ── JSON extraction ───────────────────────────────────────────────
 
 /// Extract JSON from the model's final text output.

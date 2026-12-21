@@ -323,7 +323,7 @@ pub(crate) fn build_native_line_prompt(_run_id: &str, ticker: &str, nom: &str, l
     let news = serde_json::to_string_pretty(&line_data["news"]).unwrap_or_default();
     let insights = serde_json::to_string_pretty(&line_data["shared_insights"]).unwrap_or_default();
     // Reuse the shared MEMOIRE LIGNE renderer (codex/MCP path uses the same
-    // helper). Two reasons: (1) parity contract — the 3 LLM modes must see
+    // helper). Two reasons: (1) parity contract — both LLM modes must see
     // the same memory rendering, see `docs/llm-mode-parity-contract.md`;
     // (2) token budget — the bounded human renderer is materially shorter
     // than `serde_json::to_string_pretty(line_memory)` on V2 memory (10
@@ -335,7 +335,7 @@ pub(crate) fn build_native_line_prompt(_run_id: &str, ticker: &str, nom: &str, l
     );
     let quality = serde_json::to_string_pretty(&line_data["quality"]).unwrap_or_default();
     // Reuse the shared TECHNIQUE renderer to guarantee parity across the 3
-    // LLM modes (codex / native / native-oauth) — see llm_prompts.rs.
+    // LLM modes (codex / native) — see llm_prompts.rs.
     let section_technical = crate::llm_prompts::build_technical_section(
         line_data.get("technical_snapshot"),
     );
@@ -1894,7 +1894,7 @@ pub(crate) fn reset_entry_signal_state(entry: &mut Value) {
 /// (the common path) the entry is returned unchanged — zero allocation churn
 /// on the hot path. This is the SINGLE funnel both line-memory readers use
 /// (`build_memory_for_prompt` for native/oauth, `get_line_data` for codex),
-/// so the skip is uniform across all 3 LLM modes (parity contract).
+/// so the skip is uniform across both LLM modes (parity contract).
 pub(crate) fn sanitize_entry_for_banned_runs(
     entry: &Value,
     banned: &std::collections::HashSet<String>,
@@ -2077,7 +2077,7 @@ fn persist_line_extras(data_dir: &std::path::Path, run_id: &str, ticker: &str, l
     // schema in `llm_prompts::build_line_analysis_prompt` (lines 350-376).
     // The prior gate `rec.get("shared_insights")` looked for a nested
     // wrapper that the LLM never produces, so the dispatch was silently
-    // skipped on every native / native-oauth run and `insights:<ISIN>`
+    // skipped on every native run and `insights:<ISIN>`
     // stopped accumulating in the API cache once codex stopped being the
     // default backend (around 2026-05-16). Codex mode is unaffected: it
     // bypasses this code path entirely because the LLM emits
@@ -2197,7 +2197,7 @@ const SHARED_INSIGHT_FIELDS: &[&str] = &[
 /// 2026-03-24 → 2026-05-28 bug, root-caused in commit
 /// `bc76bd3` and surfaced when the default backend switched away from
 /// codex around 2026-05-16. This helper restores the contribution flow
-/// for native / native-oauth modes by reading the same field list the
+/// for native mode by reading the same field list the
 /// legacy `llm_parsing` path always read.
 ///
 /// Returns `None` when the recommendation carries no populated generic
@@ -2515,7 +2515,7 @@ pub(crate) fn build_synthesis_prompt_from_state(
     let account = run_state.get("account").and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
     let previous_syntheses = crate::llm_prompts::build_previous_syntheses_section_public(&account);
 
-    // Phase 1 cross-account section — same renderer as the native/native-oauth
+    // Phase 1 cross-account section — same renderer as the native
     // path so 3-mode LLM parity holds. Cross-account themes are computed at
     // prompt build time (not collection time) so they reflect the current
     // line_memory state.

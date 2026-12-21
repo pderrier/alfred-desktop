@@ -34,28 +34,15 @@ pub fn definitions_json() -> serde_json::Value {
         },
         "llm_backend": {
             "type": "enum",
-            "values": ["codex", "native-oauth", "native"],
+            "values": ["codex", "native"],
             "defaultValue": "codex",
             "section": "product",
             "restartRequired": false,
             "envName": "ALFRED_LLM_BACKEND",
             "label": "LLM backend",
-            "description": "Codex uses OpenAI OAuth with AI orchestration. Native+OAuth uses OAuth with optimized Rust orchestration (free, recommended). Native uses your own API key (pay-per-use).",
-            "whyItMatters": "Native+OAuth combines free OAuth auth with optimized local tool calls. Codex lets the AI orchestrate. Native requires a paid API key.",
-            "resetLabel": "Use Codex (free tier)"
-        },
-        "llm_backend_auto_fallback": {
-            "type": "integer",
-            "min": 0,
-            "max": 1,
-            "defaultValue": 0,
-            "section": "product",
-            "restartRequired": false,
-            "envName": serde_json::Value::Null,
-            "label": "LLM backend auto-fallback flag",
-            "description": "Internal marker — set to 1 when native-oauth auto-falls back to native (API key) due to OAuth rate-limit. When set, the splash will retry OAuth on next launch and auto-restore native-oauth if the quota has returned.",
-            "whyItMatters": "Tracks transient fallback state so the user is automatically restored to their preferred OAuth mode once quota recovers.",
-            "resetLabel": "Clear auto-fallback flag"
+            "description": "native: Alfred's own pipeline calling OpenAI directly, authenticated with the user's ChatGPT plan (Sign in with ChatGPT) or an OpenAI API key. codex (legacy): the Codex CLI signs in and drives the analysis.",
+            "whyItMatters": "Decides who talks to OpenAI and how the analysis is billed (ChatGPT plan, pay-per-use API key, or the Codex login).",
+            "resetLabel": "Use Codex"
         },
         "codex_auth_auto_fallback": {
             "type": "integer",
@@ -321,10 +308,52 @@ fn read_overrides() -> serde_json::Map<String, serde_json::Value> {
     if !path.exists() {
         return serde_json::Map::new();
     }
-    match read_json_file(&path) {
+    let mut map = match read_json_file(&path) {
         Ok(serde_json::Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
+        _ => return serde_json::Map::new(),
+    };
+    if migrate_removed_settings(&mut map) {
+        match write_json_file(&path, &serde_json::Value::Object(map.clone())) {
+            Ok(()) => crate::debug_log(
+                "runtime_settings: migrated removed settings (llm_backend native-oauth -> codex, llm_backend_auto_fallback dropped)",
+            ),
+            Err(e) => crate::debug_log(&format!("runtime_settings: settings migration not persisted: {e}")),
+        }
     }
+    map
+}
+
+/// The `native-oauth` backend (Alfred's pipeline over the Codex login) was
+/// removed: a persisted choice becomes `codex`, which uses the same Codex
+/// login with no user action. Its `llm_backend_auto_fallback` marker (the
+/// native-oauth <-> native splash swap) goes with it. Returns whether the
+/// overrides changed (pure — the caller persists).
+fn migrate_removed_settings(overrides: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let mut changed = overrides.remove("llm_backend_auto_fallback").is_some();
+    let removed_backend = overrides
+        .get("llm_backend")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("native-oauth"));
+    if removed_backend {
+        overrides.insert("llm_backend".to_string(), json!("codex"));
+        log_removed_backend_once("runtime-settings.json");
+        changed = true;
+    }
+    changed
+}
+
+/// One debug line per process for each place a removed `native-oauth`
+/// backend value was found and mapped to `codex`.
+pub fn log_removed_backend_once(source: &str) {
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+    if logged.iter().any(|s| s == source) {
+        return;
+    }
+    logged.push(source.to_string());
+    crate::debug_log(&format!(
+        "llm_backend: removed mode native-oauth found in {source} -> using codex (same Codex login)"
+    ));
 }
 
 fn normalize_value(key: &str, value: &serde_json::Value) -> Result<serde_json::Value> {
@@ -347,7 +376,7 @@ fn normalize_value(key: &str, value: &serde_json::Value) -> Result<serde_json::V
         }
         "llm_backend" => {
             let normalized = value.as_str().unwrap_or_default().trim();
-            if ["codex", "native", "native-oauth"].contains(&normalized) {
+            if ["codex", "native"].contains(&normalized) {
                 Ok(json!(normalized))
             } else {
                 Err(anyhow!("runtime_setting_invalid:{key}"))
@@ -372,7 +401,6 @@ fn normalize_value(key: &str, value: &serde_json::Value) -> Result<serde_json::V
         "line_analysis_concurrency" => normalize_integer(key, value, 1, 12),
         "agentos_artifacts_enabled" => normalize_integer(key, value, 0, 1),
         "run_narration_enabled" => normalize_integer(key, value, 0, 1),
-        "llm_backend_auto_fallback" => normalize_integer(key, value, 0, 1),
         "codex_auth_auto_fallback" => normalize_integer(key, value, 0, 1),
         "codex_auth_oauth_retry_after_ms" => normalize_integer(key, value, 0, 9007199254740991_i64),
         "oauth_proposal_dismissed_until_ms" => {
@@ -574,69 +602,88 @@ pub fn get_user_preferences() -> serde_json::Value {
     }
 }
 
-/// Preference keys whose value is an `{ account -> value }` map and must
-/// deep-merge by account on save, so persisting one account's entry never
-/// clobbers the others. Setting an inner account value to `null` deletes only
-/// that account's entry (see `save_user_preferences`).
-const PER_ACCOUNT_MERGE_KEYS: &[&str] = &[
+/// Preference keys whose value is a keyed map (`{ key -> value }`) and must
+/// deep-merge by key on save, so persisting one entry never clobbers the
+/// others. Setting an inner value to `null` deletes only that entry; setting
+/// the whole key to `null` deletes the map. Writers send only the entries they
+/// change — never a copy of the whole map, which would resurrect entries
+/// removed in the meantime.
+const KEYED_MERGE_KEYS: &[&str] = &[
     "guidelines_by_account",
     // Watchlist Curation v2 (D3 / D4):
     "watchlist_by_account",
     "watchlist_feedback_by_account",
     // Finary account hide/show choices, keyed by Finary account slug.
     "account_visibility",
+    // Investment account name -> linked cash account slug, or "__none__".
+    "cash_account_links",
+    // CSV header fingerprint -> cached parsing spec.
+    "csv_parsing_specs",
 ];
 
+/// Serialises every read-merge-write of `user-preferences.json`. Tauri runs
+/// each `save_user_preferences_local` on its own blocking thread: without the
+/// lock two concurrent saves read the same file and the later write drops the
+/// earlier one's keys (lost update).
+static PREFERENCES_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Merge a partial preferences patch into `existing` (pure). Top-level keys
+/// replace, `null` deletes, `KEYED_MERGE_KEYS` merge entry by entry.
+fn merge_user_preferences(existing: &mut serde_json::Value, patch: &serde_json::Value) {
+    if !existing.is_object() {
+        *existing = json!({});
+    }
+    let (Some(existing_obj), Some(patch_obj)) = (existing.as_object_mut(), patch.as_object()) else {
+        return;
+    };
+    for (key, new_val) in patch_obj {
+        if new_val.is_null() {
+            existing_obj.remove(key);
+            continue;
+        }
+        if let (true, Some(new_map)) = (KEYED_MERGE_KEYS.contains(&key.as_str()), new_val.as_object()) {
+            let slot = existing_obj.entry(key.clone()).or_insert_with(|| json!({}));
+            if !slot.is_object() {
+                *slot = json!({});
+            }
+            if let Some(map) = slot.as_object_mut() {
+                for (entry, val) in new_map {
+                    if val.is_null() {
+                        map.remove(entry);
+                    } else {
+                        map.insert(entry.clone(), val.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        existing_obj.insert(key.clone(), new_val.clone());
+    }
+}
+
+/// Apply a partial patch to `user-preferences.json` (see
+/// `merge_user_preferences`). Callers send only what they change.
 pub fn save_user_preferences(prefs: &serde_json::Value) -> Result<()> {
+    let _guard = PREFERENCES_WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = resolve_preferences_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Merge with existing preferences to prevent accidental data loss.
-    // Deep-merge guidelines_by_account so saving one account doesn't wipe others.
     let mut existing = if path.exists() {
         read_json_file(&path).unwrap_or_else(|_| json!({}))
     } else {
         json!({})
     };
-    if let (Some(existing_obj), Some(new_obj)) = (existing.as_object_mut(), prefs.as_object()) {
-        // Explicit key deletion: if a key is set to JSON null, remove it from disk.
-        // This allows callers to explicitly delete keys (e.g. reset cash_account_links)
-        // without the merge-only logic silently preserving them.
-        // Callers that just want to add/update keys send non-null values as usual.
-        for (key, val) in new_obj {
-            if val.is_null() {
-                existing_obj.remove(key);
-            }
-        }
-        for (key, new_val) in new_obj {
-            if new_val.is_null() {
-                continue; // Already handled above
-            }
-            // Per-account maps must deep-merge by account so saving one
-            // account never wipes the others. `guidelines_by_account` and the
-            // Watchlist Curation v2 maps (`watchlist_by_account`,
-            // `watchlist_feedback_by_account`) all share this contract.
-            if PER_ACCOUNT_MERGE_KEYS.contains(&key.as_str()) {
-                let existing_map =
-                    existing_obj.entry(key.clone()).or_insert_with(|| json!({}));
-                if let (Some(em), Some(nm)) =
-                    (existing_map.as_object_mut(), new_val.as_object())
-                {
-                    for (acct, val) in nm {
-                        // A per-account value set to null deletes that one
-                        // account's entry without touching the siblings.
-                        if val.is_null() {
-                            em.remove(acct);
-                        } else {
-                            em.insert(acct.clone(), val.clone());
-                        }
-                    }
-                }
-            } else {
-                existing_obj.insert(key.clone(), new_val.clone());
-            }
-        }
+    merge_user_preferences(&mut existing, prefs);
+    if let Some(links) = prefs.get("cash_account_links") {
+        let saved = existing
+            .get("cash_account_links")
+            .and_then(|v| v.as_object())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        crate::debug_log(&format!(
+            "user_preferences: cash_account_links patch {links} -> {saved} saved links"
+        ));
     }
     crate::storage::write_json_file(&path, &existing)
 }
@@ -695,4 +742,64 @@ pub fn reset() -> Result<serde_json::Value> {
     let path = resolve_runtime_settings_path();
     write_json_file(&path, &json!({}))?;
     get_payload()
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn map(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn native_oauth_backend_is_migrated_to_codex_and_fallback_flag_dropped() {
+        let mut overrides = map(json!({
+            "llm_backend": "native-oauth",
+            "llm_backend_auto_fallback": 1,
+            "openai_api_key": "sk-kept",
+        }));
+        assert!(migrate_removed_settings(&mut overrides));
+        assert_eq!(serde_json::Value::Object(overrides.clone()), json!({
+            "llm_backend": "codex",
+            "openai_api_key": "sk-kept",
+        }));
+        // Idempotent: a migrated file is left alone.
+        assert!(!migrate_removed_settings(&mut overrides));
+    }
+
+    #[test]
+    fn current_backends_are_not_migrated() {
+        for backend in ["codex", "native"] {
+            let mut overrides = map(json!({ "llm_backend": backend }));
+            assert!(!migrate_removed_settings(&mut overrides));
+            assert_eq!(overrides["llm_backend"], json!(backend));
+        }
+    }
+
+    #[test]
+    fn llm_backend_accepts_only_codex_and_native() {
+        assert_eq!(normalize_value("llm_backend", &json!("native")).unwrap(), json!("native"));
+        assert_eq!(normalize_value("llm_backend", &json!("codex")).unwrap(), json!("codex"));
+        assert!(normalize_value("llm_backend", &json!("native-oauth")).is_err());
+        assert!(normalize_value("llm_backend_auto_fallback", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn merge_replaces_top_level_and_merges_keyed_maps() {
+        let mut existing = json!({
+            "tier": "free",
+            "cash_account_links": { "A": "cash-a", "B": "__none__" },
+        });
+        merge_user_preferences(&mut existing, &json!({
+            "tier": "paid",
+            "cash_account_links": { "B": null, "C": "cash-c" },
+        }));
+        assert_eq!(existing, json!({
+            "tier": "paid",
+            "cash_account_links": { "A": "cash-a", "C": "cash-c" },
+        }));
+        merge_user_preferences(&mut existing, &json!({ "cash_account_links": null }));
+        assert_eq!(existing, json!({ "tier": "paid" }));
+    }
 }

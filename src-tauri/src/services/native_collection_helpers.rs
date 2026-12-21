@@ -1161,7 +1161,7 @@ fn top_positions_for(account_name: &str, all_positions: &[Value]) -> Value {
 
 /// Render the cross-account section that gets injected into both
 /// `build_synthesis_prompt` (codex MCP path) and `build_report_prompt`
-/// (native / native-oauth path). Same text in both ensures 3-mode parity
+/// (native path). Same text in both ensures 3-mode parity
 /// per `product_llm_mode_parity_2026_04.md`.
 ///
 /// Returns empty string when:

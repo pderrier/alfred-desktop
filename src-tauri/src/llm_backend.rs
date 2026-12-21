@@ -1,8 +1,8 @@
 //! LLM backend abstraction — dispatches between Codex app-server and native
 //! OpenAI API client. Both backends share the same prompts, tools, and parsing.
 //!
-//! Backend selection: runtime setting `llm_backend` ("codex" | "native" | "native-oauth").
-//! Default: "codex" (preserves existing behavior + free tier).
+//! Backend selection: runtime setting `llm_backend` ("codex" | "native").
+//! Default: "codex" (preserves existing behavior for installs that never chose).
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -22,33 +22,33 @@ pub fn is_telemetry_label(label: &str) -> bool {
 
 /// Resolve which backend to use. Priority:
 /// 1. `ALFRED_LLM_BACKEND` env var
-/// 2. `llm_backend` runtime setting
+/// 2. `llm_backend` runtime setting (a persisted removed value is migrated by
+///    `runtime_settings` when the settings file is read)
 /// 3. Default: "codex"
 fn resolve_backend() -> String {
     if let Ok(v) = env::var("ALFRED_LLM_BACKEND") {
-        let t = v.trim().to_lowercase();
-        if !t.is_empty() {
-            return t;
+        if let Some(backend) = backend_from_env(&v) {
+            return backend.to_string();
         }
     }
-    let setting = crate::runtime_setting_integer_direct("llm_backend_id", 0);
-    if setting == 1 {
-        return "native".to_string();
+    match crate::runtime_settings::string_direct("llm_backend") {
+        Ok(raw) if raw.trim() == "native" => "native".to_string(),
+        _ => "codex".to_string(),
     }
-    if setting == 2 {
-        return "native-oauth".to_string();
-    }
-    // Check string setting
-    if let Ok(raw) = crate::runtime_settings::string_direct("llm_backend") {
-        let t = raw.trim().to_lowercase();
-        if t == "native" || t == "openai" {
-            return "native".to_string();
+}
+
+/// Map an `ALFRED_LLM_BACKEND` value to a backend. The removed `native-oauth`
+/// mode (codex login + transport) maps to `codex`, which uses the same login.
+fn backend_from_env(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "" => None,
+        "native" | "openai" => Some("native"),
+        "native-oauth" => {
+            crate::runtime_settings::log_removed_backend_once("ALFRED_LLM_BACKEND env");
+            Some("codex")
         }
-        if t == "native-oauth" {
-            return "native-oauth".to_string();
-        }
+        _ => Some("codex"),
     }
-    "codex".to_string()
 }
 
 /// Execute a prompt through the active backend.
@@ -56,8 +56,8 @@ fn resolve_backend() -> String {
 ///
 /// This is the single sanctioned entry point for analysis-class LLM calls.
 /// Run-narration must use `run_prompt_narration` instead so it routes to the
-/// dedicated narration app-server slot (codex/native-oauth) and never blocks
-/// behind in-flight line analysis.
+/// dedicated narration app-server slot (codex) and never blocks behind
+/// in-flight line analysis.
 pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>) -> Result<Value> {
     run_prompt_inner(prompt, timeout_ms, on_progress, false)
 }
@@ -65,8 +65,8 @@ pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>
 /// Execute a run-narration prompt through the active backend.
 ///
 /// Behaves exactly like `run_prompt` (same backend resolution, artifacts,
-/// timeout handling) except that for the two app-server-backed modes
-/// (`codex`, `native-oauth`) it routes to the reserved narration slot via
+/// timeout handling) except that for the app-server-backed `codex` mode it
+/// routes to the reserved narration slot via
 /// `codex::run_codex_prompt_narration` instead of the shared analysis pool.
 /// `native` mode (direct OpenAI HTTP) does not use the pool, so it is
 /// unaffected either way and shares the same code path.
@@ -106,22 +106,11 @@ fn run_prompt_inner(
     );
 
     let result = match backend.as_str() {
-        "native" | "openai" => {
+        "native" => {
             // Direct OpenAI HTTP — no app-server pool, so narration and
             // analysis never contend here regardless of `narration`.
             crate::openai_client::run_prompt(prompt, timeout_ms, on_progress, Some(&artifacts))
         }
-        "native-oauth" if narration => {
-            // OAuth via the app-server, but on the dedicated narration slot.
-            crate::codex::ensure_mcp_config();
-            crate::codex::run_codex_prompt_narration(prompt, timeout_ms, on_progress)
-        }
-        "native-oauth" => crate::openai_client::run_prompt_oauth(
-            prompt,
-            timeout_ms,
-            on_progress,
-            Some(&artifacts),
-        ),
         _ if narration => {
             // Codex backend, narration: dedicated narration slot.
             crate::codex::ensure_mcp_config();
@@ -158,4 +147,18 @@ fn run_prompt_inner(
 /// Get current backend name for UI display.
 pub fn current_backend_name() -> String {
     resolve_backend()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backend_from_env;
+
+    #[test]
+    fn env_backend_maps_removed_native_oauth_to_codex() {
+        assert_eq!(backend_from_env("native-oauth"), Some("codex"));
+        assert_eq!(backend_from_env(" NATIVE "), Some("native"));
+        assert_eq!(backend_from_env("openai"), Some("native"));
+        assert_eq!(backend_from_env("codex"), Some("codex"));
+        assert_eq!(backend_from_env("  "), None);
+    }
 }

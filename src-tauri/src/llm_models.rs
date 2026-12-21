@@ -2,7 +2,7 @@
 //!
 //! Single home for everything that decides *which* model a call uses and
 //! *how* an LLM failure is classified, shared by the codex app-server path
-//! (`codex.rs` — codex + native-oauth modes) and the direct API path
+//! (`codex.rs` — codex mode) and the direct API path
 //! (`openai_client.rs` — native mode):
 //!
 //! - [`model_score`] / [`rank_models`]: generic `gpt-<major>.<minor>[-suffix]`

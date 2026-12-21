@@ -771,7 +771,7 @@ use crate::storage::read_json_file;
     }
 
     /// Parity / non-regression for the "Partial latest-run artifact" bug
-    /// (native + native-oauth, runs 019edc1c0aeb / 019edc06b126 stuck at
+    /// (native, runs 019edc1c0aeb / 019edc06b126 stuck at
     /// orchestration.status=running / stage=llm_generating with an empty
     /// composed_payload while the report DID contain the synthesis).
     ///
@@ -799,7 +799,7 @@ use crate::storage::read_json_file;
 
         // Force the native (in-process finalize) path. Without this the test
         // could read the codex backend name and take a divergent branch; the
-        // bug is specific to native/native-oauth where finalize shares the cache.
+        // bug is specific to native where finalize shares the cache.
         std::env::set_var("LITELLM_GENERATION_MODE", "native");
 
         let base_dir = std::env::temp_dir().join(format!(
@@ -1118,8 +1118,8 @@ use crate::storage::read_json_file;
     // The `line_done` event's `completed` field feeds both the live UI counter
     // and the run narrator's ProgressSnapshot. It used to be derived by counting
     // `"recommendation"` lines in the `_mcp_results.jsonl` sidecar, which
-    // `merge_mcp_results` renames away after every batch — so in native /
-    // native-oauth (multi-batch) the count reset to ~1 each batch and the
+    // `merge_mcp_results` renames away after every batch — so in native
+    // (multi-batch) the count reset to ~1 each batch and the
     // narrator concluded Alfred was stuck/looping ("1/35"). It is now derived
     // from `pending_recommandations` (cumulative, deduped by line_id), the same
     // set the coverage gate counts.
@@ -8075,7 +8075,7 @@ use crate::storage::read_json_file;
     // ── Item 2 (2026-05-17): collective_memory=0 parity fix ──────────────
     //
     // Production audit revealed `deep_news_persisted=0`, `fundamentals_persisted=0`,
-    // `insights_persisted=0` on 3 consecutive native/native-oauth runs. Root
+    // `insights_persisted=0` on 3 consecutive native runs. Root
     // cause traced to `services/native_mcp_analysis::persist_line_extras`
     // dispatching tools without `run_id` (legacy bug) and routing deep-news
     // through `llm_parsing::persist_deep_news_if_present` (bypassed the MCP
@@ -8283,6 +8283,64 @@ use crate::storage::read_json_file;
             Some("growth"),
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cash_account_links_patch_merges_by_investment_account() {
+        // The cash wizard sends only the accounts the user just answered; the
+        // links confirmed earlier must survive, `null` removes one link, and
+        // a top-level `null` (Settings "Reset all links") clears the map.
+        let _guard = env_lock();
+        let base = isolate_user_prefs_dir();
+        let save = |patch: serde_json::Value| crate::runtime_settings::save_user_preferences(&patch).expect("save");
+        let links = || crate::runtime_settings::get_user_preferences()["cash_account_links"].clone();
+
+        save(json!({ "cash_account_links": { "Plan Epargne en Action": "compte-espece-pea-a" } }));
+        save(json!({ "cash_account_links": { "Compte Titre Ordinaire": "__none__" } }));
+        assert_eq!(links(), json!({
+            "Plan Epargne en Action": "compte-espece-pea-a",
+            "Compte Titre Ordinaire": "__none__",
+        }));
+        save(json!({ "cash_account_links": { "Compte Titre Ordinaire": null } }));
+        assert_eq!(links(), json!({ "Plan Epargne en Action": "compte-espece-pea-a" }));
+        save(json!({ "cash_account_links": null }));
+        assert!(crate::runtime_settings::get_user_preferences().get("cash_account_links").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_preference_saves_do_not_lose_updates() {
+        // Each `save_user_preferences_local` runs on its own blocking thread.
+        // Startup fires several at once (cash wizard, first_run_completed,
+        // dismissed update, device identity…): a read-merge-write that is
+        // not serialised let the later write drop the earlier one's keys.
+        let _guard = env_lock();
+        let base = isolate_user_prefs_dir();
+        let handles: Vec<_> = (0..24)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let patch = if i % 2 == 0 {
+                        json!({ "cash_account_links": { format!("inv-{i}"): format!("cash-{i}") } })
+                    } else {
+                        json!({ format!("flag_{i}"): true })
+                    };
+                    crate::runtime_settings::save_user_preferences(&patch).expect("save");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread");
+        }
+        let prefs = crate::runtime_settings::get_user_preferences();
+        for i in 0..24 {
+            if i % 2 == 0 {
+                assert_eq!(prefs["cash_account_links"][format!("inv-{i}")], json!(format!("cash-{i}")), "lost link {i}");
+            } else {
+                assert_eq!(prefs[format!("flag_{i}")], json!(true), "lost flag {i}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -9711,8 +9769,8 @@ use crate::storage::read_json_file;
     // Production audit (2026-05-28) showed `insights:<ISIN>` total = 41
     // entries, all `last_updated` between 2026-05-15 and 2026-05-16 —
     // frozen for 12 days across 11+ runs and 6 client hashes. The
-    // collaborative-analysis feature was silently dead in native /
-    // native-oauth mode.
+    // collaborative-analysis feature was silently dead in native
+    // mode.
     //
     // Root cause: `services/native_mcp_analysis::persist_line_extras`
     // gated the `dispatch_tool_direct("persist_shared_insights", …)`
@@ -9723,7 +9781,7 @@ use crate::storage::read_json_file;
     //     "catalyseurs": [...], "deep_news_summary": "...", ... }
     // There is no wrapper `shared_insights` object. The gate was therefore
     // ALWAYS None and the persist call was NEVER dispatched in
-    // native/native-oauth modes. Codex mode masked the bug because the
+    // native modes. Codex mode masked the bug because the
     // LLM in tool-use loop emitted `tools/call persist_shared_insights`
     // directly — the codex prompt (`build_batch_prompt`, step 8)
     // instructs the model to call the tool itself. When the default

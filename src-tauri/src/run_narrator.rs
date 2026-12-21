@@ -217,7 +217,7 @@ pub fn stop(run_id: &str) {
 pub type LlmCall = fn(&str, u64) -> Result<String>;
 
 fn llm_call_real(prompt: &str, timeout_ms: u64) -> Result<String> {
-    // Route through the narration-specific entry point so codex / native-oauth
+    // Route through the narration-specific entry point so codex
     // modes use the dedicated narration app-server slot and never block behind
     // an in-flight line-analysis LLM call (root-cause fix for narration lag).
     let value = crate::llm_backend::run_prompt_narration(prompt, timeout_ms, None)?;

@@ -17,7 +17,9 @@ pub type ProgressFn = Box<dyn Fn(usize, usize, &str) + Send>;
 /// codex / native clients through the same callback). Consumers route them to
 /// `token_usage` / `rate_limit` events; they must never reach a line status.
 pub fn is_telemetry_label(label: &str) -> bool {
-    label.starts_with("tokens:") || label.starts_with("rate_limit:")
+    label.starts_with("tokens:")
+        || label.starts_with("rate_limit:")
+        || label.starts_with(crate::line_provenance::WEB_SEARCH_LABEL_PREFIX)
 }
 
 /// Token usage carried by a `tokens:` progress label:

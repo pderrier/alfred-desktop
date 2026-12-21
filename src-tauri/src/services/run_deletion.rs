@@ -249,6 +249,7 @@ fn remove_run_files(run_id: &str) -> usize {
         format!("{run_id}_mcp_results.jsonl"),
         format!("{run_id}_mcp_results.merging"),
         format!("{run_id}_mcp_progress.jsonl"),
+        crate::line_provenance::sidecar_file_name(run_id),
     ];
     for name in candidates {
         let path = state_dir.join(&name);

@@ -51,6 +51,7 @@ mod enrichment;
 mod finary;
 mod health;
 mod helpers;
+mod line_provenance;
 mod llm;
 mod llm_backend;
 mod llm_models;
@@ -833,6 +834,16 @@ async fn export_report_markdown_local(
     .map_err(|e| e.to_string())
 }
 
+/// Write the selected proposed orders (CSV built by the UI from the run's
+/// actions) to the exports folder — same place and naming as the report export.
+#[tauri::command]
+async fn export_orders_csv_local(account: String, csv: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || command_handlers::run_export_orders_csv(&account, &csv))
+        .await
+        .map_err(|e| format!("export_orders_csv_local_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
 /// `get_admin_usage_local` — fetch `/admin/usage`. v0.4.0 P0-14.
 ///
 /// Gated client-side by the `admin_check_local` cold-start probe
@@ -1293,6 +1304,7 @@ fn run_tauri_app() -> anyhow::Result<()> {
             save_alfred_state_local,
             load_alfred_state_local,
             export_report_markdown_local,
+            export_orders_csv_local,
             get_admin_usage_local,
             get_admin_vps_stats_local,
             current_user_hash_local,

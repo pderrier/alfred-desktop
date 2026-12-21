@@ -3095,6 +3095,7 @@ impl McpBatchDispatchQueue {
                         let tk2 = tk.clone();
 
                         let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                            if crate::line_provenance::record_web_search_label(&pdd2, &prid, std::slice::from_ref(&tk2), label) { return; }
                             if crate::llm_backend::is_telemetry_label(label) {
                                 crate::run_stats::append_telemetry_event(&pdd2, &prid, label, "native");
                                 return;
@@ -3152,7 +3153,9 @@ impl McpBatchDispatchQueue {
                 let prid = progress_run_id.clone();
                 let pdd = std::path::PathBuf::from(&progress_data_dir);
 
+                let batch_lines = progress_tickers.clone();
                 let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                    if crate::line_provenance::record_web_search_label(&pdd, &prid, &batch_lines, label) { return; }
                     if crate::llm_backend::is_telemetry_label(label) {
                         crate::run_stats::append_telemetry_event(&pdd, &prid, label, "codex");
                         return;

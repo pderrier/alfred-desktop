@@ -2721,6 +2721,32 @@ use crate::storage::read_json_file;
     }
 
     #[test]
+    fn export_file_names_share_one_safe_pattern() {
+        use crate::command_handlers::export_file_name;
+        assert_eq!(export_file_name("alfred-ordres", "PEA PME", "csv", "2026-12-21"), "alfred-ordres-PEA_PME-2026-12-21.csv");
+        assert_eq!(export_file_name("alfred-report", "Plan d'Épargne", "md", "2026-12-21"), "alfred-report-Plan_d_Épargne-2026-12-21.md");
+        assert_eq!(export_file_name("alfred-ordres", "  ", "csv", "2026-12-21"), "alfred-ordres-portfolio-2026-12-21.csv");
+        assert_eq!(export_file_name("alfred-ordres", "../etc", "csv", "d"), "alfred-ordres-___etc-d.csv");
+    }
+
+    /// The order e-mail draft (« Ouvrir dans ma messagerie ») is a multi-line
+    /// mailto body: its encoded line breaks are allowed in `body` only.
+    #[test]
+    fn validate_external_url_allows_encoded_line_breaks_in_mailto_body_only() {
+        let ok = "mailto:moi%40exemple.fr?subject=Ordres%20%C3%A0%20passer&body=Bonjour%2C%0D%0A%0D%0A%E2%80%A2%20VENTE%203%20Exemple";
+        assert!(crate::command_handlers::validate_external_url(ok).is_ok());
+        for bad in [
+            "mailto:moi%0d%0abcc%3Aspy%40x.fr?body=a",
+            "mailto:moi%40exemple.fr?subject=a%0D%0Abcc:spy&body=a",
+            "mailto:moi%40exemple.fr?body=a&subject=b%0Ac",
+            "https://example.org/a%0d%0aSet-Cookie:x",
+            "mailto:moi@exemple.fr?body=line\nbreak",
+        ] {
+            assert!(crate::command_handlers::validate_external_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn decode_http_response_body_parses_chunked_json_payload() {
         let head = concat!(
             "HTTP/1.1 200 OK\r\n",

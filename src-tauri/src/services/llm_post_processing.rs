@@ -147,6 +147,20 @@ fn extract_price_from_rationale(rationale: &str) -> Option<f64> {
     }
 }
 
+/// Extract the order quantity from a rationale: the number of shares right
+/// after an order verb (« Vendre 4 titres », « proposer à la vente 4 titres »,
+/// « acheter 1 titre »). A share count NOT tied to an order verb (« Garder
+/// 8 titres », « Conserver 10 titres ») is never taken — the quantity ends up
+/// in an order e-mail, so a wrong number is worse than none.
+fn extract_quantity_from_rationale(rationale: &str) -> Option<u64> {
+    let re = regex::Regex::new(
+        r"(?i)\b(?:vendre|vente|c[ée]der|acheter|achat|renforcer|renforcement|all[ée]ger|all[ée]gement|buy|sell)\b[^\d.;]{0,24}?(\d{1,6})\s+(?:titres?|actions?|parts?|shares?)\b",
+    )
+    .ok()?;
+    let qty: u64 = re.captures(rationale)?.get(1)?.as_str().parse().ok()?;
+    (qty > 0).then_some(qty)
+}
+
 /// Returns the f64 value of a numeric field, accepting both JSON Number and
 /// JSON String shapes ("12.50" is parsed). Returns `None` for null/missing/0.
 fn read_positive_number(v: Option<&Value>) -> Option<f64> {
@@ -194,7 +208,17 @@ pub fn backfill_action_immediate(action: &mut Value) -> bool {
         }
     }
 
-    // 2. estimated_amount_eur: only fill if null/missing AND both inputs
+    // 2. quantity: only fill if null/missing and the rationale names the
+    //    order's share count right after an order verb.
+    if read_positive_number(obj.get("quantity")).is_none() {
+        let rationale = obj.get("rationale").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(qty) = extract_quantity_from_rationale(rationale) {
+            obj.insert("quantity".to_string(), json!(qty));
+            mutated = true;
+        }
+    }
+
+    // 3. estimated_amount_eur: only fill if null/missing AND both inputs
     //    available (use the freshly-backfilled limit_price if applicable).
     let est_missing = obj
         .get("estimated_amount_eur")
@@ -473,5 +497,33 @@ mod tests {
         assert_eq!(actions[1]["limit_price"], json!(142.50));
         assert_eq!(actions[2]["limit_price"], json!(35.75));
         assert_eq!(actions[2]["estimated_amount_eur"], json!(143.00));
+    }
+
+    /// Rationale shapes observed on real runs (fictional values): the order
+    /// quantity sits right after the order verb; the « Garder / Conserver
+    /// N titres » tail never wins.
+    #[test]
+    fn actions_immediates_backfill_quantity_from_order_verb_only() {
+        let mut actions = json!([
+            { "ticker": "AAA", "action": "ALLEGEMENT", "order_type": "LIMIT", "limit_price": 30.5,
+              "rationale": "Proposer à la vente 3 titres à cours limité de 30,50 € minimum, soit 91,50 € brut à cette limite. Garder 9 titres." },
+            { "ticker": "BBB", "action": "ALLEGEMENT", "limit_price": 50.0,
+              "rationale": "Vendre 5 titres à cours limité de 50,00 € minimum, soit 250,00 € bruts si exécuté à cette limite. Conserver 15 titres." },
+            { "ticker": "CCC", "action": "ACHAT", "limit_price": 120.0,
+              "rationale": "Après stabilisation autour de 120 € et confirmation d’une croissance supérieure à 5 %, acheter 2 titres à cours limité à 120 €, soit 240 € maximum hors frais. Sinon 0 €." },
+            { "ticker": "DDD", "action": "ALLEGEMENT", "limit_price": 28.0,
+              "rationale": "Garder 10 titres, alléger plus tard si le cours dépasse 30 €." },
+        ]);
+        backfill_actions_immediates(&mut actions);
+        assert_eq!(actions[0]["quantity"], json!(3));
+        assert_eq!(actions[0]["estimated_amount_eur"], json!(91.5));
+        assert_eq!(actions[1]["quantity"], json!(5));
+        assert_eq!(actions[1]["estimated_amount_eur"], json!(250.0));
+        assert_eq!(actions[2]["quantity"], json!(2));
+        assert!(actions[3].get("quantity").is_none(), "no share count after an order verb → no quantity");
+        // Never overwrites a model-supplied quantity.
+        let mut explicit = json!({ "quantity": 2, "limit_price": 10.0, "rationale": "Vendre 4 titres" });
+        backfill_action_immediate(&mut explicit);
+        assert_eq!(explicit["quantity"], json!(2));
     }
 }

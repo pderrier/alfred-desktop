@@ -133,7 +133,7 @@ pub fn run_by_id(run_id: String) -> Result<serde_json::Value> {
         "action": "run:by-id-local",
         "result": {
             "ok": true,
-            "run": run_state::load_run_by_id(&run_id)?
+            "run": run_state::load_run_for_view(&run_id)?
         }
     }))
 }
@@ -265,7 +265,18 @@ pub(crate) fn validate_external_url(url: &str) -> Result<String> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(anyhow!("external_url_invalid"));
     }
-    if lower.contains("%0d") || lower.contains("%0a") {
+    // Exception: a `mailto:` body encodes its line breaks as %0D%0A (RFC 6068
+    // §5) — the order e-mail draft is multi-line. Only the `body` value may
+    // carry them; the address and the other header fields may not.
+    let has_encoded_crlf = |s: &str| s.contains("%0d") || s.contains("%0a");
+    let crlf_outside_body = if lower.starts_with("mailto:") {
+        let (address, query) = lower.split_once('?').unwrap_or((lower.as_str(), ""));
+        has_encoded_crlf(address)
+            || query.split('&').any(|field| !field.starts_with("body=") && has_encoded_crlf(field))
+    } else {
+        has_encoded_crlf(&lower)
+    };
+    if crlf_outside_body {
         return Err(anyhow!("external_url_invalid"));
     }
     Ok(trimmed.to_string())
@@ -1011,29 +1022,40 @@ pub fn run_load_alfred_state() -> Result<serde_json::Value> {
 // ── Export Report as Markdown (Item 12) ──
 
 pub fn run_export_report_markdown(payload: serde_json::Value) -> Result<serde_json::Value> {
-    // Build a default export path in the data dir
-    let data_dir = crate::paths::default_data_dir();
-    let exports_dir = data_dir.join("exports");
-    std::fs::create_dir_all(&exports_dir)
-        .map_err(|e| anyhow!("export_mkdir_failed:{e}"))?;
+    let account = payload.get("account").and_then(|v| v.as_str()).unwrap_or("portfolio");
+    write_export_file("alfred-report", account, "md", format_report_markdown(&payload).as_bytes())
+}
 
-    let account = payload.get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("portfolio");
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let safe_account = account.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "_");
-    let filename = format!("alfred-report-{}-{}.md", safe_account, date);
+/// Export the proposed orders the user selected, as CSV. The UI builds the
+/// CSV text (`orders-model.js::buildOrdersCsv`); a UTF-8 BOM is prepended so
+/// spreadsheet apps read the accents correctly.
+pub fn run_export_orders_csv(account: &str, csv: &str) -> Result<serde_json::Value> {
+    if csv.trim().is_empty() {
+        return Err(anyhow!("export_orders_csv_empty"));
+    }
+    let mut bytes = "\u{feff}".as_bytes().to_vec();
+    bytes.extend_from_slice(csv.as_bytes());
+    write_export_file("alfred-ordres", account, "csv", &bytes)
+}
+
+/// Write `<prefix>-<account>-<date>.<ext>` into `<data dir>/exports`.
+fn write_export_file(prefix: &str, account: &str, ext: &str, content: &[u8]) -> Result<serde_json::Value> {
+    let exports_dir = crate::paths::default_data_dir().join("exports");
+    std::fs::create_dir_all(&exports_dir).map_err(|e| anyhow!("export_mkdir_failed:{e}"))?;
+    let filename = export_file_name(prefix, account, ext, &chrono::Local::now().format("%Y-%m-%d").to_string());
     let path = exports_dir.join(&filename);
-
-    let md = format_report_markdown(&payload);
-    std::fs::write(&path, md.as_bytes())
-        .map_err(|e| anyhow!("export_write_failed:{e}"))?;
-
+    std::fs::write(&path, content).map_err(|e| anyhow!("export_write_failed:{e}"))?;
     Ok(json!({
         "ok": true,
         "path": path.to_string_lossy().to_string(),
         "filename": filename,
     }))
+}
+
+pub(crate) fn export_file_name(prefix: &str, account: &str, ext: &str, date: &str) -> String {
+    let account = if account.trim().is_empty() { "portfolio" } else { account.trim() };
+    let safe_account = account.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "_");
+    format!("{prefix}-{safe_account}-{date}.{ext}")
 }
 
 fn format_report_markdown(payload: &serde_json::Value) -> String {

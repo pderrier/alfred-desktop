@@ -72,9 +72,12 @@ mod run_state;
 mod run_state_cache;
 mod run_stats;
 mod runtime_settings;
+mod siwc;
 mod storage;
 mod storage_cleanup;
 mod updater;
+#[cfg(test)]
+mod test_http;
 
 use std::env;
 
@@ -631,6 +634,32 @@ async fn check_openai_api_key_local() -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(openai_client::validate_api_key)
         .await
         .map_err(|e| format!("check_openai_api_key_local_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+// ── Sign in with ChatGPT (native backend) ──────────────────────────────────
+
+#[tauri::command]
+async fn chatgpt_auth_status_local() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(command_handlers::run_chatgpt_auth_status)
+        .await
+        .map_err(|e| format!("chatgpt_auth_status_local_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn chatgpt_login_local() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(command_handlers::run_chatgpt_login)
+        .await
+        .map_err(|e| format!("chatgpt_login_local_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn chatgpt_logout_local() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(command_handlers::run_chatgpt_logout)
+        .await
+        .map_err(|e| format!("chatgpt_logout_local_failed:join:{e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -1228,6 +1257,9 @@ fn run_tauri_app() -> anyhow::Result<()> {
             validate_isin_local,
             csv_import_apply_corrections_local,
             check_openai_api_key_local,
+            chatgpt_auth_status_local,
+            chatgpt_login_local,
+            chatgpt_logout_local,
             check_for_update_local,
             download_update_local,
             install_update_local,

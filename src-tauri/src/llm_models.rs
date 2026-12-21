@@ -361,13 +361,25 @@ pub fn classify_llm_error(msg: &str) -> LlmErrorClass {
         "openai_api_key_missing",
         "openai_api_error:401",
         "invalid_api_key",
+        // Sign in with ChatGPT (native backend) — see `openai_client` / `siwc`.
+        "chatgpt_not_signed_in",
+        "chatgpt_reauth_required",
+        "chatgpt_plan_usage_disabled",
+        "chatgpt_access_denied",
+        "chatgpt_usage_limit",
+        "chatgpt_refresh_failed",
+        "chatgpt_registration_unreadable",
     ];
     const REQUEST_FATAL: &[&str] = &[
         "invalid_request_error",
         "codex_context_exceeded",
         "openai_api_error:400",
+        "chatgpt_unsupported_capability",
     ];
     const TRANSIENT: &[&str] = &[
+        "chatgpt_refresh_unavailable",
+        "chatgpt_unavailable",
+        "openai_stream_incomplete",
         "at capacity",
         "stream disconnected",
         "systemError",

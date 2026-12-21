@@ -64,10 +64,12 @@
                 </label>
                 <label class="splash-backend-option">
                   <input type="radio" name="splash-backend" value="native" />
-                  <span>API Key <em style="color:rgba(255,255,255,0.4)">(pay-per-use)</em></span>
+                  <span>Natif <em style="color:rgba(255,255,255,0.4)">(forfait ChatGPT ou clé API)</em></span>
                 </label>
               </div>
               <div id="splash-native-fields" class="hidden" style="margin-top:0.4rem">
+                <button id="splash-chatgpt-btn" class="cmd-btn cmd-btn-sm" type="button" style="width:100%">Se connecter avec ChatGPT</button>
+                <p id="splash-chatgpt-hint" style="font-size:0.68rem;color:rgba(255,255,255,0.4);margin:0.2rem 0 0.3rem">Utilise ton forfait ChatGPT (Plus ou Pro) — ou ta clé API OpenAI :</p>
                 <input id="splash-api-key" type="password" placeholder="sk-..." autocomplete="off"
                   style="width:100%;padding:0.35rem 0.5rem;border-radius:6px;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.3);color:#fff;font-size:0.78rem" />
                 <input id="splash-api-base" type="text" placeholder="https://api.openai.com/v1 (optional)"
@@ -581,10 +583,20 @@
             <label for="settings-llm-backend">Backend</label>
             <select id="settings-llm-backend">
               <option value="codex">Codex (free tier — OpenAI OAuth)</option>
-              <option value="native">Native (API key — pay-per-use)</option>
+              <option value="native">Natif (forfait ChatGPT ou clé API)</option>
             </select>
           </div>
           <div id="settings-native-fields" class="hidden">
+            <div id="settings-chatgpt-auth" class="settings-field">
+              <label>Forfait ChatGPT</label>
+              <p id="settings-chatgpt-status" class="settings-note">Non connecté à ChatGPT</p>
+              <div class="settings-storage-actions">
+                <button id="settings-chatgpt-login-btn" class="ghost-btn" type="button">Se connecter avec ChatGPT</button>
+                <button id="settings-chatgpt-logout-btn" class="ghost-btn danger-btn hidden" type="button">Se déconnecter</button>
+                <button id="settings-chatgpt-usage-btn" class="ghost-btn hidden" type="button">Gérer l'usage</button>
+              </div>
+              <p class="settings-note">Utilise ton forfait ChatGPT (Plus ou Pro) au lieu d'une clé API payante. Tant que tu es connecté, la clé API n'est pas utilisée.</p>
+            </div>
             <div class="settings-field">
               <label for="settings-openai-api-key">OpenAI API key</label>
               <input id="settings-openai-api-key" type="password" placeholder="sk-..." autocomplete="off" />

@@ -798,6 +798,29 @@ export function createDesktopBridgeClient({
         throw error;
       }
     },
+    // Sign in with ChatGPT (native backend). Status is local-only; login
+    // blocks until the browser callback completes (up to 5 min).
+    async chatgptAuthStatus() {
+      if (!invoke) {
+        throw createBridgeError("chatgpt_auth_requires_tauri", "chatgpt_auth_requires_tauri");
+      }
+      const payload = await invoke("chatgpt_auth_status_local");
+      return normalizeTauriPayload(payload, ["chatgpt:auth-status-local"]);
+    },
+    async chatgptLogin() {
+      if (!invoke) {
+        throw createBridgeError("chatgpt_auth_requires_tauri", "chatgpt_auth_requires_tauri");
+      }
+      const payload = await invoke("chatgpt_login_local");
+      return normalizeTauriPayload(payload, ["chatgpt:login-local"]);
+    },
+    async chatgptLogout() {
+      if (!invoke) {
+        throw createBridgeError("chatgpt_auth_requires_tauri", "chatgpt_auth_requires_tauri");
+      }
+      const payload = await invoke("chatgpt_logout_local");
+      return normalizeTauriPayload(payload, ["chatgpt:logout-local"]);
+    },
     async openExternalUrl(url) {
       const normalizedUrl = normalizeExternalUrl(url);
       if (invoke) {

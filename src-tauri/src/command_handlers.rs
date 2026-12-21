@@ -1414,6 +1414,24 @@ pub fn run_codex_session_logout() -> Result<serde_json::Value> {
     }))
 }
 
+// ── Sign in with ChatGPT (native backend) ──
+//
+// Status is local-only (registration + token files, never a network or model
+// call); login blocks until the browser callback completes; logout revokes
+// the refresh token, then clears the local tokens.
+
+pub fn run_chatgpt_auth_status() -> Result<serde_json::Value> {
+    Ok(bridge_envelope("chatgpt:auth-status-local", crate::siwc::session().status()))
+}
+
+pub fn run_chatgpt_login() -> Result<serde_json::Value> {
+    Ok(bridge_envelope("chatgpt:login-local", crate::siwc::session().login()?))
+}
+
+pub fn run_chatgpt_logout() -> Result<serde_json::Value> {
+    Ok(bridge_envelope("chatgpt:logout-local", crate::siwc::session().logout()?))
+}
+
 pub fn run_probe_codex_quota() -> Result<serde_json::Value> {
     Ok(json!({
         "ok": true,

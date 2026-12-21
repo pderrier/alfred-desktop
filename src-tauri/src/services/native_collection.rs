@@ -1509,6 +1509,66 @@ pub fn invalidate_finary_snapshot_cache() -> Result<()> {
     Ok(())
 }
 
+/// `true` once the snapshot went through `build_finary_snapshot`'s account
+/// visibility pass. Older snapshots still include Finary archived-history
+/// accounts and must be re-projected before being served.
+fn has_account_visibility_projection(snapshot: &Value) -> bool {
+    snapshot.get("hidden_accounts").is_some()
+}
+
+/// Record the user's hide/show choice for the Finary accounts `keys`
+/// (`account_visibility` preference) and re-project the latest snapshot so
+/// the account list, totals, cash mapping and the next run all see it.
+pub fn set_finary_accounts_hidden(keys: &[String], hidden: bool) -> Result<Value> {
+    use crate::finary_account_visibility::{visibility_pref_value, ACCOUNT_VISIBILITY_PREF_KEY};
+    let choices: Map<String, Value> = keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(|k| (k.to_string(), json!(visibility_pref_value(hidden))))
+        .collect();
+    if choices.is_empty() {
+        return Err(anyhow!("account_visibility_keys_missing"));
+    }
+    crate::runtime_settings::save_user_preferences(&json!({ ACCOUNT_VISIBILITY_PREF_KEY: choices }))?;
+    let snapshot = reproject_latest_finary_snapshot()?;
+    Ok(json!({
+        "ok": true,
+        "hidden_accounts": snapshot.get("hidden_accounts").cloned().unwrap_or_else(|| json!([]))
+    }))
+}
+
+/// Rebuild the latest Finary snapshot from the persisted raw payloads with the
+/// current preferences — no Finary call. The latest entry is replaced in place
+/// (same `snapshot_id` / `saved_at`: the Finary data itself did not change).
+/// Without raw payloads (snapshot saved by an older version) a fresh fetch is
+/// the only correct source.
+fn reproject_latest_finary_snapshot() -> Result<Value> {
+    let raw_path = resolve_finary_raw_payload_path();
+    if !raw_path.exists() {
+        crate::debug_log("finary_visibility: no raw Finary payload on disk — fetching a fresh snapshot");
+        let normalized = normalize_finary_snapshot(&fetch_finary_snapshot("__visibility__", request_http_json)?);
+        persist_local_finary_snapshot(&normalized)?;
+        return Ok(normalized);
+    }
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&raw_path)?)?;
+    let prefs = crate::runtime_settings::get_user_preferences();
+    let normalized = normalize_finary_snapshot(&build_finary_snapshot("__visibility__", &raw, &prefs));
+    let mut store = read_source_snapshot_store()?;
+    match store
+        .get_mut("latest_by_source")
+        .and_then(|v| v.get_mut(LOCAL_FINARY_SOURCE_ID))
+        .and_then(|v| v.as_object_mut())
+    {
+        Some(entry) => {
+            entry.insert("snapshot".to_string(), normalized.clone());
+            write_source_snapshot_store(&store)?;
+        }
+        None => persist_local_finary_snapshot(&normalized)?,
+    }
+    Ok(normalized)
+}
+
 fn local_day_key(raw: &str) -> String {
     raw.get(0..10).unwrap_or_default().to_string()
 }
@@ -1544,8 +1604,22 @@ pub fn fetch_finary_snapshot_standalone() -> Result<Value> {
             .map(|a| a.len())
             .unwrap_or(0);
         if count > 0 {
-            crate::debug_log(&format!("finary_sync: using cached snapshot ({count} positions)"));
-            return Ok(existing.get("snapshot").cloned().unwrap_or(existing));
+            let cached = existing.get("snapshot").cloned().unwrap_or(existing);
+            if has_account_visibility_projection(&cached) {
+                crate::debug_log(&format!("finary_sync: using cached snapshot ({count} positions)"));
+                return Ok(cached);
+            }
+            // Built by a version without account visibility: it still carries
+            // Finary archived-history accounts and deleted positions.
+            return match reproject_latest_finary_snapshot() {
+                Ok(snapshot) => Ok(snapshot),
+                Err(e) => {
+                    crate::debug_log(&format!(
+                        "finary_sync: re-projecting pre-visibility snapshot failed ({e}) — serving it until the next sync"
+                    ));
+                    Ok(cached)
+                }
+            };
         }
     }
 
@@ -1563,84 +1637,78 @@ pub fn fetch_finary_snapshot_standalone() -> Result<Value> {
 fn fetch_finary_snapshot(run_id: &str, _request_fn: HttpRequestFn) -> Result<Value> {
     let raw = crate::finary::fetch_snapshot()
         .map_err(|e| anyhow!("finary_snapshot_failed:{e}"))?;
-    // The native fetch_snapshot returns raw API payloads — map them
-    let investments = raw.get("investmentsPayload").cloned().unwrap_or_else(|| json!({}));
-    let holdings = raw.get("accountsPayload").cloned().unwrap_or_else(|| json!({}));
-    let transactions = raw.get("transactionsPayload").cloned().unwrap_or_else(|| json!({}));
-    let orders = raw.get("ordersPayload").cloned().unwrap_or_else(|| json!({}));
-    // Build snapshot using the same field extraction as the JS mapper
-    let securities = extract_securities(&investments);
-    let positions: Vec<Value> = securities.iter().map(|row| map_security_to_position(row)).collect();
+    // Keep the raw payloads of the latest fetch so an account-visibility
+    // change re-projects the snapshot without a new Finary round-trip.
+    if let Err(e) = write_json_file(&resolve_finary_raw_payload_path(), &raw) {
+        crate::debug_log(&format!("finary_sync: raw payload persist failed: {e}"));
+    }
+    Ok(build_finary_snapshot(run_id, &raw, &crate::runtime_settings::get_user_preferences()))
+}
+
+/// Latest raw Finary payloads (`investmentsPayload`, `accountsPayload`,
+/// `transactionsPayload`, `ordersPayload`) — overwritten on every fetch.
+fn resolve_finary_raw_payload_path() -> PathBuf {
+    resolve_source_snapshot_store_path().with_file_name("finary-raw-latest.json")
+}
+
+/// Project raw Finary payloads into the snapshot. Pure apart from debug logs:
+/// every user-preference input (`account_visibility`, `cash_account_links`)
+/// comes from `prefs`.
+///
+/// Account visibility is applied here, once, before ANY field is derived:
+/// hidden accounts (Finary archived-history accounts by default, plus the
+/// user's `account_visibility` choices) and their securities never reach
+/// positions, accounts, totals, global cash, cash mapping / wizard groups,
+/// `holdings_accounts` or `portfolio_summary` (→ cross-account context).
+/// Deleted empty "Position supprimée" lines are dropped the same way.
+pub(crate) fn build_finary_snapshot(run_id: &str, raw: &Value, prefs: &Value) -> Value {
+    use crate::finary_account_visibility::{
+        is_deleted_empty_position, partition_holdings_accounts, visibility_overrides,
+    };
+    let empty = json!({});
+    let investments = raw.get("investmentsPayload").unwrap_or(&empty);
+    let holdings = raw.get("accountsPayload").unwrap_or(&empty);
+    let transactions = raw.get("transactionsPayload").unwrap_or(&empty);
+    let orders = raw.get("ordersPayload").unwrap_or(&empty);
+
+    let all_holdings_accounts = extract_result_list(holdings);
+    log_raw_holdings_accounts(holdings, &all_holdings_accounts);
+    let partition = partition_holdings_accounts(&all_holdings_accounts, &visibility_overrides(prefs));
+    let holdings_accounts = &partition.visible;
+
+    let securities = extract_securities(investments);
+    let mut hidden_account_rows = 0usize;
+    let mut deleted_rows = 0usize;
+    let positions: Vec<Value> = securities
+        .iter()
+        .filter(|row| {
+            let hidden = partition.hides_security_row(row);
+            hidden_account_rows += usize::from(hidden);
+            !hidden
+        })
+        .map(map_security_to_position)
+        .filter(|pos| {
+            let deleted = is_deleted_empty_position(pos);
+            deleted_rows += usize::from(deleted);
+            !deleted
+        })
+        .collect();
+    crate::debug_log(&format!(
+        "finary_visibility: {} hidden accounts ({} securities rows dropped), {} deleted empty positions dropped, {} positions kept",
+        partition.hidden.len(), hidden_account_rows, deleted_rows, positions.len()
+    ));
+
     let total_value: f64 = positions.iter().map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0)).sum();
     let total_gain: f64 = positions.iter().map(|p| p.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0)).sum();
     // Build accounts summary from positions
-    let mut account_map: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
+    let mut account_map: HashMap<String, (f64, f64)> = HashMap::new();
     for pos in &positions {
         let compte = pos.get("compte").and_then(|v| v.as_str()).unwrap_or("Unknown");
         let entry = account_map.entry(compte.to_string()).or_insert((0.0, 0.0));
         entry.0 += pos.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         entry.1 += pos.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
     }
-    // Compute cash per investment account by matching via connection_id
-    let holdings_accounts = extract_result_list(&holdings);
-    if holdings_accounts.is_empty() {
-        let keys: Vec<String> = holdings.as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        crate::debug_log(&format!(
-            "finary_cash: holdings_accounts empty after extract_result_list — accountsPayload keys: {:?}",
-            keys
-        ));
-    } else {
-        crate::debug_log(&format!(
-            "finary_cash: extracted {} holdings_accounts from accountsPayload",
-            holdings_accounts.len()
-        ));
-        // Dump raw holdings structure for cash debugging
-        for acct in &holdings_accounts {
-            let name = acct.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-            let secs = acct.get("securities").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            let fiats = acct.get("fiats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let conn_id = acct.get("connection_id").and_then(|v| v.as_i64());
-            let corr_id = acct.get("correlation_id").and_then(|v| v.as_i64());
-            let inst = acct.get("institution").and_then(|v| v.get("name")).and_then(|v| v.as_str()).unwrap_or("?");
-            let slug = acct.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
-            let acct_id = acct.get("id");
-            let manual = acct.get("manual");
-            let inst_conn = acct.get("institution_connection");
-            let provider_conn = acct.get("provider_connection");
-            let bank = acct.get("bank");
-            let acct_type = acct.get("account_type").and_then(|v| v.as_str())
-                .or_else(|| acct.get("type").and_then(|v| v.as_str()))
-                .unwrap_or("?");
-            let fiat_details: Vec<String> = fiats.iter().map(|f| {
-                let cv = f.get("current_value").and_then(|v| v.as_f64());
-                let amt = f.get("amount").and_then(|v| v.as_f64());
-                let qty = f.get("quantity").and_then(|v| v.as_f64());
-                let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let currency = f.get("currency").and_then(|v| v.get("code")).and_then(|v| v.as_str()).unwrap_or("?");
-                let fid = f.get("id").and_then(|v| v.as_i64());
-                format!("{fname}({currency}) id={fid:?}: cv={cv:?} amt={amt:?} qty={qty:?}")
-            }).collect();
-            crate::debug_log(&format!(
-                "finary_cash_raw: '{}' id={} conn={} corr={} inst='{}' slug='{}' type='{}' manual={} inst_conn={} provider_conn={} bank={} secs={} fiats={}",
-                name,
-                acct_id.map(|v| v.to_string()).unwrap_or("MISSING".into()),
-                conn_id.map(|v| v.to_string()).unwrap_or_else(|| acct.get("connection_id").map(|v| v.to_string()).unwrap_or("MISSING".into())),
-                corr_id.map(|v| v.to_string()).unwrap_or_else(|| acct.get("correlation_id").map(|v| v.to_string()).unwrap_or("MISSING".into())),
-                inst, slug, acct_type,
-                manual.map(|v| v.to_string()).unwrap_or("MISSING".into()),
-                inst_conn.map(|v| v.to_string()).unwrap_or("MISSING".into()),
-                provider_conn.map(|v| v.to_string()).unwrap_or("MISSING".into()),
-                bank.map(|v| v.to_string()).unwrap_or("MISSING".into()),
-                secs, fiats.len()
-            ));
-            for fd in &fiat_details {
-                crate::debug_log(&format!("finary_cash_fiat:   {}", fd));
-            }
-        }
-    }
-    let cash_result = build_cash_mapping(&holdings_accounts);
+    let cash_result = build_cash_mapping(holdings_accounts, prefs);
     let investment_name_to_cash = cash_result.mapping;
     // Global cash = ALL EUR fiats across ALL holdings accounts (skip non-EUR to avoid JPY/USD face values)
     let cash: f64 = holdings_accounts.iter().map(|acct| {
@@ -1679,7 +1747,7 @@ fn fetch_finary_snapshot(run_id: &str, _request_fn: HttpRequestFn) -> Result<Val
     // view (~29 accounts vs the 7 investment-only ones above). This is consumed
     // by the per-account synthesis prompt, never by the UI — `snapshot.accounts`
     // stays byte-identical to the legacy shape.
-    let holdings_metadata = build_holdings_metadata(&holdings_accounts);
+    let holdings_metadata = build_holdings_metadata(holdings_accounts);
     let portfolio_summary = build_portfolio_summary(&holdings_metadata);
     let cash_by_currency = aggregate_cash_by_currency(&holdings_metadata);
 
@@ -1687,8 +1755,8 @@ fn fetch_finary_snapshot(run_id: &str, _request_fn: HttpRequestFn) -> Result<Val
         "run_id": run_id,
         "positions": positions,
         "accounts": snapshot_accounts,
-        "transactions": extract_result_list(&transactions),
-        "orders": extract_result_list(&orders),
+        "transactions": extract_result_list(transactions),
+        "orders": extract_result_list(orders),
         "total_value": total_value,
         "total_gain": total_gain,
         "cash": cash,
@@ -1699,7 +1767,12 @@ fn fetch_finary_snapshot(run_id: &str, _request_fn: HttpRequestFn) -> Result<Val
         "liquidites_known": !holdings_accounts.is_empty(),
         "cash_by_currency": cash_by_currency,
         "holdings_accounts": holdings_metadata,
-        "portfolio_summary": portfolio_summary
+        "portfolio_summary": portfolio_summary,
+        // Account visibility (parallel fields — `accounts` keeps its UI shape):
+        // what was excluded and why, and the keys the account list needs to
+        // hide a visible entry.
+        "hidden_accounts": partition.hidden,
+        "account_keys": partition.visible_account_keys()
     });
     // Include ambiguous cash groups that need user confirmation
     if !cash_result.ambiguous_groups.is_empty() {
@@ -1710,7 +1783,75 @@ fn fetch_finary_snapshot(run_id: &str, _request_fn: HttpRequestFn) -> Result<Val
             );
         }
     }
-    Ok(snapshot)
+    snapshot
+}
+
+/// Raw holdings dump for cash-mapping / account-shape debugging. `keys=` lists
+/// the raw field NAMES only (never values) so new Finary flags show up.
+fn log_raw_holdings_accounts(holdings: &Value, holdings_accounts: &[Value]) {
+    if holdings_accounts.is_empty() {
+        let keys: Vec<String> = holdings.as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        crate::debug_log(&format!(
+            "finary_cash: holdings_accounts empty after extract_result_list — accountsPayload keys: {:?}",
+            keys
+        ));
+        return;
+    }
+    crate::debug_log(&format!(
+        "finary_cash: extracted {} holdings_accounts from accountsPayload",
+        holdings_accounts.len()
+    ));
+    for acct in holdings_accounts {
+        let name = acct.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let secs = acct.get("securities").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        let fiats = acct.get("fiats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let conn_id = acct.get("connection_id").and_then(|v| v.as_i64());
+        let corr_id = acct.get("correlation_id").and_then(|v| v.as_i64());
+        let inst = acct.get("institution").and_then(|v| v.get("name")).and_then(|v| v.as_str()).unwrap_or("?");
+        let slug = acct.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
+        let acct_id = acct.get("id");
+        let manual = acct.get("manual");
+        let inst_conn = acct.get("institution_connection");
+        let provider_conn = acct.get("provider_connection");
+        let bank = acct.get("bank");
+        let acct_type = acct.get("account_type").and_then(|v| v.as_str())
+            .or_else(|| acct.get("type").and_then(|v| v.as_str()))
+            .unwrap_or("?");
+        let mut keys: Vec<&str> = acct.as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        let fiat_details: Vec<String> = fiats.iter().map(|f| {
+            let cv = f.get("current_value").and_then(|v| v.as_f64());
+            let amt = f.get("amount").and_then(|v| v.as_f64());
+            let qty = f.get("quantity").and_then(|v| v.as_f64());
+            let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let currency = f.get("currency").and_then(|v| v.get("code")).and_then(|v| v.as_str()).unwrap_or("?");
+            let fid = f.get("id").and_then(|v| v.as_i64());
+            format!("{fname}({currency}) id={fid:?}: cv={cv:?} amt={amt:?} qty={qty:?}")
+        }).collect();
+        crate::debug_log(&format!(
+            "finary_cash_raw: '{}' id={} conn={} corr={} inst='{}' slug='{}' type='{}' manual={} manual_type={} connection_state={} archived_history={} inst_conn={} provider_conn={} bank={} secs={} fiats={} keys={:?}",
+            name,
+            acct_id.map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            conn_id.map(|v| v.to_string()).unwrap_or_else(|| acct.get("connection_id").map(|v| v.to_string()).unwrap_or("MISSING".into())),
+            corr_id.map(|v| v.to_string()).unwrap_or_else(|| acct.get("correlation_id").map(|v| v.to_string()).unwrap_or("MISSING".into())),
+            inst, slug, acct_type,
+            manual.map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            acct.get("manual_type").map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            acct.get("connection_state").map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            crate::finary_account_visibility::is_archived_history_account(acct),
+            inst_conn.map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            provider_conn.map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            bank.map(|v| v.to_string()).unwrap_or("MISSING".into()),
+            secs, fiats.len(), keys
+        ));
+        for fd in &fiat_details {
+            crate::debug_log(&format!("finary_cash_fiat:   {}", fd));
+        }
+    }
 }
 
 fn extract_securities(payload: &Value) -> Vec<Value> {
@@ -1749,15 +1890,13 @@ struct CashMappingResult {
 /// "Plan Epargne en Action" (securities) gets matched with "Compte espèce PEA"
 /// (fiats) when they share the same connection.
 ///
-/// Before heuristic matching, checks user-preferences.json for persisted
-/// `cash_account_links` (investment_name → cash_name). Ambiguous groups
-/// (N:M within same connection) that aren't covered by saved preferences
-/// are flagged for user confirmation in the snapshot.
-fn build_cash_mapping(holdings_accounts: &[Value]) -> CashMappingResult {
+/// Before heuristic matching, applies the user's persisted
+/// `cash_account_links` preference (investment_name → cash_name). Ambiguous
+/// groups (N:M within same connection) that aren't covered by saved
+/// preferences are flagged for user confirmation in the snapshot.
+fn build_cash_mapping(holdings_accounts: &[Value], prefs: &Value) -> CashMappingResult {
     use std::collections::HashMap;
 
-    // Load persisted cash account links from user preferences
-    let prefs = crate::runtime_settings::get_user_preferences();
     let saved_links: HashMap<String, String> = prefs
         .get("cash_account_links")
         .and_then(|v| v.as_object())
@@ -3001,7 +3140,8 @@ fn resolve_native_snapshot(
                 .unwrap_or(0);
             // Only reuse same-day cache if it has positions — skip empty snapshots
             // force_finary_refresh bypasses same-day cache (user explicitly requested resync)
-            if !force_refresh && !saved_at.is_empty() && same_local_day(&saved_at) && cached_positions > 0 {
+            let projected = entry.get("snapshot").map(has_account_visibility_projection).unwrap_or(false);
+            if !force_refresh && !saved_at.is_empty() && same_local_day(&saved_at) && cached_positions > 0 && projected {
                 let snapshot = entry.get("snapshot").cloned().unwrap_or_else(|| json!({}));
                 return Ok((snapshot, "success".to_string(), json!({
                     "used_latest_snapshot": true,
@@ -4159,7 +4299,7 @@ mod tests {
 
     #[test]
     fn build_cash_mapping_empty_returns_empty() {
-        let result = build_cash_mapping(&[]);
+        let result = build_cash_mapping(&[], &json!({}));
         assert!(result.mapping.is_empty(), "empty holdings should produce empty mapping");
         assert!(result.ambiguous_groups.is_empty());
     }
@@ -4170,7 +4310,7 @@ mod tests {
             make_account("PEA", Some(101), 3, 0.0, "Bourso"),
             make_account("Compte espèce PEA", Some(101), 0, 500.0, "Bourso"),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         assert_eq!(result.mapping.get("PEA").copied(), Some(500.0),
             "1:1 connection group should auto-match");
         assert!(result.ambiguous_groups.is_empty(), "1:1 should not be flagged ambiguous");
@@ -4184,7 +4324,7 @@ mod tests {
             make_account("Cash PEA", Some(200), 0, 300.0, "Bourso"),
             make_account("Cash CTO", Some(200), 0, 150.0, "Bourso"),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         // N:M should NOT auto-pair — mapping stays empty, group flagged ambiguous
         assert!(result.mapping.is_empty(), "N:M should not auto-pair");
         assert!(!result.ambiguous_groups.is_empty(),
@@ -4204,7 +4344,7 @@ mod tests {
             make_account("PEA Boursorama", None, 3, 0.0, "Boursorama Banque"),
             make_account("Compte espèces PEA", None, 0, 750.0, "Boursorama Banque"),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         assert_eq!(result.mapping.get("PEA Boursorama").copied(), Some(750.0),
             "semantic name match (espèce + shared word) should assign cash to investment");
     }
@@ -4221,7 +4361,7 @@ mod tests {
                 "institution": {"name": "Bourso"}
             }),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         // The investment account has direct fiats so it should appear in mapping
         assert_eq!(result.mapping.get("PEA avec espèces").copied(), Some(200.0),
             "investment with direct fiats should contribute cash from fiats field");
@@ -4283,7 +4423,7 @@ mod tests {
             json!({"name": "PEA", "connection_id": "12345", "correlation_id": "100", "securities": [{"symbol": "X"}], "fiats": [], "institution": {"name": "CA"}}),
             json!({"name": "Compte espèce PEA", "connection_id": "12345", "correlation_id": "101", "securities": [], "fiats": [{"current_value": 500.0, "currency": {"code": "EUR"}}], "institution": {"name": "CA"}}),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         assert_eq!(result.mapping.get("PEA").copied(), Some(500.0), "string connection_id should be parsed and matched");
         assert!(result.ambiguous_groups.is_empty(), "1:1 match should not be ambiguous");
     }
@@ -4297,7 +4437,7 @@ mod tests {
             json!({"name": "Compte espèce PEA", "connection_id": "99", "correlation_id": "11", "securities": [], "fiats": [{"current_value": 0.82, "currency": {"code": "EUR"}}], "institution": {"name": "CA"}}),
             json!({"name": "Compte espèce PEA", "connection_id": "99", "correlation_id": "21", "securities": [], "fiats": [{"current_value": 3252.0, "currency": {"code": "EUR"}}], "institution": {"name": "CA"}}),
         ];
-        let result = build_cash_mapping(&accounts);
+        let result = build_cash_mapping(&accounts, &json!({}));
         assert!(!result.ambiguous_groups.is_empty(), "2:2 N:M on same connection should be flagged ambiguous");
     }
 
@@ -4899,5 +5039,264 @@ mod tests {
         // Sanity: it's the row we put in last.
         assert_eq!(entry["position_index"].as_u64(), Some(27),
             "the flagged row must be position 27 (the PARTS row), not any of the 27 valid ones");
+    }
+}
+
+#[cfg(test)]
+mod account_visibility_tests {
+    //! Finary archived-history accounts / deleted positions / user-hidden
+    //! accounts excluded at the snapshot chokepoint (`build_finary_snapshot`).
+    //! Fixtures mirror the prod 2026-12 raw payload shape (anonymised).
+    use super::*;
+
+    const PEA: &str = "Plan Epargne en Action";
+    const PEA_KEY: &str = "plan-epargne-en-action-1111";
+    const PEA_PME: &str = "Plan d'Epargne en Actions PME";
+    const ARCHIVED_0701: &str = "Compte historique archivé 07.01.2026";
+    const ARCHIVED_3011: &str = "Compte historique archivé 30.11.2024";
+    const ARCHIVED_3011_KEY: &str = "compte-historique-archive-30-11-2024-cccc";
+
+    fn eur(amount: f64) -> Value {
+        json!({ "name": "EUR", "current_value": amount, "currency": { "code": "EUR" } })
+    }
+
+    fn live(name: &str, slug: &str, conn: i64, securities: usize, fiats: Vec<Value>, total: f64) -> Value {
+        json!({
+            "id": format!("id-{slug}"), "name": name, "slug": slug,
+            "connection_id": conn,
+            "institution": { "name": "Boursorama" },
+            "institution_connection": { "id": format!("ic-{conn}") },
+            "securities": (0..securities).map(|i| json!({ "id": i })).collect::<Vec<_>>(),
+            "fiats": fiats, "total_value": total, "total_gain": 0.0
+        })
+    }
+
+    fn archived(name: &str, slug: &str, securities: usize, fiats: Vec<Value>, total: f64) -> Value {
+        json!({
+            "id": format!("id-{slug}"), "name": name, "slug": slug,
+            "connection_id": null, "correlation_id": "5cfb904e-0000-4000-8000-000000000000",
+            "institution": { "name": "Default" },
+            "institution_connection": null, "provider_connection": null,
+            "securities": (0..securities).map(|i| json!({ "id": 100 + i })).collect::<Vec<_>>(),
+            "fiats": fiats, "total_value": total, "total_gain": 0.0
+        })
+    }
+
+    fn row(account: &str, name: &str, symbol: &str, isin: &str, qty: f64, value: f64) -> Value {
+        let price = if qty > 0.0 { value / qty } else { 30.8 };
+        json!({
+            "security": { "name": name, "symbol": symbol, "isin": isin },
+            "account": { "name": account },
+            "quantity": qty, "buying_price": 0.0, "current_value": value,
+            "current_price": price,
+            "current_upnl": 0.0, "current_upnl_percent": 0.0
+        })
+    }
+
+    fn prod_shaped_raw() -> Value {
+        // Manual real-estate asset: Default institution, no connection, no
+        // archive slug → must stay.
+        let mut manual = archived("12 Bd Exemple, 06600 Antibes", "12-bd-exemple-dddd", 0, vec![], 300000.0);
+        manual["correlation_id"] = Value::Null;
+        json!({
+            "accountsPayload": { "result": [
+                live(PEA, PEA_KEY, 101, 1, vec![], 1600.0),
+                live("Compte espèce PEA", "compte-espece-pea-1", 101, 0, vec![eur(500.0)], 500.0),
+                live(PEA_PME, "plan-d-epargne-en-actions-pme-2222", 202, 2, vec![], 500.0),
+                live("Livret A", "livret-a-3333", 303, 0, vec![eur(1000.0)], 1000.0),
+                archived(ARCHIVED_0701, "compte-historique-archive-07-01-2026-aaaa", 2, vec![eur(50.0)], 4635.0),
+                archived(ARCHIVED_0701, "compte-historique-archive-07-01-2026-bbbb", 1, vec![], 900.0),
+                archived(ARCHIVED_3011, ARCHIVED_3011_KEY, 1, vec![], 15462.0),
+                manual
+            ]},
+            "investmentsPayload": { "result": [
+                row(PEA, "LVMH", "MC", "FR0000121014", 2.0, 1600.0),
+                row(PEA_PME, "Position supprimée 71", "", "", 0.0, 0.0),
+                row(PEA_PME, "Acme SA", "ACME", "FR0000000001", 10.0, 500.0),
+                row(ARCHIVED_0701, "Position supprimée 24", "", "", 16235.0, 4335.0),
+                row(ARCHIVED_0701, "TotalEnergies", "TTE", "FR0000120271", 5.0, 300.0),
+                row(ARCHIVED_0701, "Air Liquide", "AI", "FR0000120073", 5.0, 900.0),
+                row(ARCHIVED_3011, "Sanofi", "SAN", "FR0000120578", 170.0, 15462.0)
+            ]},
+            "transactionsPayload": { "result": [] },
+            "ordersPayload": { "result": [] }
+        })
+    }
+
+    fn names(values: &Value, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = values.as_array().cloned().unwrap_or_default().iter()
+            .map(|v| v.get(key).and_then(|n| n.as_str()).unwrap_or_default().to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn all_ambiguous_names(snapshot: &Value) -> Vec<String> {
+        snapshot.get("ambiguous_cash_groups").and_then(|g| g.as_array()).cloned().unwrap_or_default()
+            .iter()
+            .flat_map(|g| {
+                let mut n = names(&g["investment_accounts"], "name");
+                n.extend(names(&g["cash_accounts"], "name"));
+                n
+            })
+            .collect()
+    }
+
+    #[test]
+    fn archived_accounts_and_deleted_positions_excluded_everywhere_by_default() {
+        let snap = build_finary_snapshot("run", &prod_shaped_raw(), &json!({}));
+
+        assert_eq!(names(&snap["positions"], "nom"), vec!["Acme SA", "LVMH"],
+            "archived securities and the empty 'Position supprimée' line are dropped");
+        assert_eq!(names(&snap["accounts"], "name"), vec![PEA, PEA_PME]);
+        assert_eq!(snap["total_value"].as_f64(), Some(2100.0), "totals exclude archived 21k");
+        assert_eq!(snap["cash"].as_f64(), Some(1500.0), "archived fiats excluded from global cash");
+
+        let holdings = names(&snap["holdings_accounts"], "name");
+        assert!(holdings.iter().all(|n| !n.starts_with("Compte historique")), "{holdings:?}");
+        assert!(holdings.contains(&"12 Bd Exemple, 06600 Antibes".to_string()), "manual asset kept");
+        assert_eq!(snap["portfolio_summary"]["account_count"], 5);
+
+        let ambiguous = all_ambiguous_names(&snap);
+        assert!(ambiguous.iter().all(|n| !n.starts_with("Compte historique")),
+            "cash wizard never offers archived accounts: {ambiguous:?}");
+
+        let hidden = &snap["hidden_accounts"];
+        assert_eq!(names(hidden, "name"), vec![ARCHIVED_0701, ARCHIVED_0701, ARCHIVED_3011]);
+        assert!(hidden.as_array().unwrap().iter().all(|h| h["reason"] == "archived_history"));
+        assert_eq!(snap["account_keys"][PEA], json!([PEA_KEY]));
+    }
+
+    #[test]
+    fn archived_accounts_flagged_ambiguous_before_the_fix_shape() {
+        // Guard on the fixture itself: without exclusion the archived accounts
+        // (securities, no cash link) land in the wizard's ambiguous group, as
+        // observed in prod. Proves the default test above exercises the fix.
+        let raw = prod_shaped_raw();
+        let all = extract_result_list(&raw["accountsPayload"]);
+        let groups = build_cash_mapping(&all, &json!({})).ambiguous_groups;
+        let names: Vec<String> = groups.iter()
+            .flat_map(|g| g["investment_accounts"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("Compte historique")), "{names:?}");
+    }
+
+    #[test]
+    fn cross_account_context_excludes_archived_accounts() {
+        let snap = normalize_finary_snapshot(&build_finary_snapshot("run", &prod_shaped_raw(), &json!({})));
+        let ctx = crate::native_collection_helpers::build_cross_account_context(&snap, PEA, json!([]));
+        let others = names(&ctx["other_accounts"], "name");
+        assert!(!others.is_empty());
+        assert!(others.iter().all(|n| !n.starts_with("Compte historique")), "{others:?}");
+        assert_eq!(ctx["portfolio_totals"]["account_count"], 5);
+    }
+
+    #[test]
+    fn user_preference_overrides_both_ways() {
+        let prefs = json!({ "account_visibility": {
+            ARCHIVED_3011_KEY: "visible",
+            PEA_KEY: "hidden"
+        }});
+        let snap = build_finary_snapshot("run", &prod_shaped_raw(), &prefs);
+        assert_eq!(names(&snap["positions"], "nom"), vec!["Acme SA", "Sanofi"],
+            "un-hidden archived account comes back, user-hidden PEA leaves");
+        assert_eq!(names(&snap["accounts"], "name"), vec![ARCHIVED_3011, PEA_PME]);
+        let hidden = snap["hidden_accounts"].as_array().unwrap();
+        let pea = hidden.iter().find(|h| h["key"] == PEA_KEY).expect("PEA hidden");
+        assert_eq!(pea["reason"], "user");
+        assert!(hidden.iter().all(|h| h["key"] != ARCHIVED_3011_KEY));
+        assert_eq!(snap["account_keys"][ARCHIVED_3011], json!([ARCHIVED_3011_KEY]));
+    }
+
+    #[test]
+    fn normalize_finary_snapshot_preserves_parallel_fields() {
+        // Contract: every parallel field build_finary_snapshot emits survives
+        // the normalize whitelist (hidden_accounts/account_keys feed the UI).
+        let snap = build_finary_snapshot("run", &prod_shaped_raw(), &json!({}));
+        let normalized = normalize_finary_snapshot(&snap);
+        for key in crate::native_collection_helpers::FINARY_SNAPSHOT_PARALLEL_FIELDS {
+            assert!(snap.get(key).is_some(), "build_finary_snapshot must emit {key}");
+            assert_eq!(normalized[key], snap[key], "{key} must survive normalization");
+        }
+        assert!(has_account_visibility_projection(&normalized));
+    }
+
+    struct IsolatedStore {
+        base: PathBuf,
+        store_path: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl IsolatedStore {
+        fn new(tag: &str) -> Self {
+            let guard = crate::helpers::test_env_lock();
+            let base = std::env::temp_dir().join(format!("alfred-acct-vis-{tag}-{}", now_epoch_ms()));
+            let store_path = base.join("source-sync").join("source-snapshots.json");
+            fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+            std::env::set_var("ALFRED_DATA_DIR", base.display().to_string());
+            std::env::set_var("ALFRED_SOURCE_SNAPSHOTS_PATH", store_path.as_os_str());
+            IsolatedStore { base, store_path, _guard: guard }
+        }
+    }
+
+    impl Drop for IsolatedStore {
+        fn drop(&mut self) {
+            std::env::remove_var("ALFRED_SOURCE_SNAPSHOTS_PATH");
+            std::env::remove_var("ALFRED_DATA_DIR");
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn hiding_an_account_reprojects_latest_snapshot_in_place() {
+        let iso = IsolatedStore::new("toggle");
+        write_json_file(&resolve_finary_raw_payload_path(), &prod_shaped_raw()).unwrap();
+        // Latest snapshot saved by a pre-visibility version (archived included).
+        let legacy = json!({ "positions": [{ "nom": "Sanofi", "compte": ARCHIVED_3011 }] });
+        let store = json!({
+            "latest_by_source": { LOCAL_FINARY_SOURCE_ID: {
+                "snapshot_id": "snap_legacy", "saved_at": "2026-12-01T08:00:00.000Z", "snapshot": legacy
+            }},
+            "snapshots_by_source": { LOCAL_FINARY_SOURCE_ID: [{ "snapshot_id": "snap_legacy", "snapshot": legacy }] }
+        });
+        write_json_file(&iso.store_path, &store).unwrap();
+
+        let out = set_finary_accounts_hidden(&[PEA_KEY.to_string()], true).expect("hide PEA");
+        assert_eq!(out["ok"], true);
+
+        let store = read_source_snapshot_store().unwrap();
+        let latest = &store["latest_by_source"][LOCAL_FINARY_SOURCE_ID];
+        assert_eq!(latest["saved_at"], "2026-12-01T08:00:00.000Z", "Finary data unchanged → saved_at kept");
+        assert_eq!(latest["snapshot_id"], "snap_legacy");
+        assert_eq!(names(&latest["snapshot"]["positions"], "nom"), vec!["Acme SA"]);
+        assert_eq!(store["snapshots_by_source"][LOCAL_FINARY_SOURCE_ID].as_array().unwrap().len(), 1,
+            "a re-projection is not a new Finary snapshot");
+        let prefs = crate::runtime_settings::get_user_preferences();
+        assert_eq!(prefs["account_visibility"][PEA_KEY], "hidden");
+
+        // Restore it: explicit "visible" choice, PEA back in the snapshot.
+        set_finary_accounts_hidden(&[PEA_KEY.to_string()], false).expect("show PEA");
+        let store = read_source_snapshot_store().unwrap();
+        assert_eq!(names(&store["latest_by_source"][LOCAL_FINARY_SOURCE_ID]["snapshot"]["positions"], "nom"),
+            vec!["Acme SA", "LVMH"]);
+        assert_eq!(crate::runtime_settings::get_user_preferences()["account_visibility"][PEA_KEY], "visible");
+    }
+
+    #[test]
+    fn account_visibility_pref_merges_per_account_and_null_resets() {
+        let _iso = IsolatedStore::new("prefs");
+        crate::runtime_settings::save_user_preferences(&json!({ "account_visibility": { "a": "hidden" } })).unwrap();
+        crate::runtime_settings::save_user_preferences(&json!({ "account_visibility": { "b": "visible" } })).unwrap();
+        let prefs = crate::runtime_settings::get_user_preferences();
+        assert_eq!(prefs["account_visibility"], json!({ "a": "hidden", "b": "visible" }));
+        crate::runtime_settings::save_user_preferences(&json!({ "account_visibility": { "a": null } })).unwrap();
+        assert_eq!(crate::runtime_settings::get_user_preferences()["account_visibility"], json!({ "b": "visible" }));
+    }
+
+    #[test]
+    fn hiding_without_keys_is_rejected() {
+        let err = set_finary_accounts_hidden(&["  ".to_string()], true).unwrap_err();
+        assert!(err.to_string().contains("account_visibility_keys_missing"));
     }
 }

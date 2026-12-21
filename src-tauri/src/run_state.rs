@@ -491,7 +491,55 @@ fn load_latest_finary_snapshot_meta() -> serde_json::Value {
             }
         }
     }
+    forward_account_visibility_meta(entry.and_then(|v| v.get("snapshot")), &mut meta);
     meta
+}
+
+/// Snapshot fields the account list needs to hide / restore Finary accounts.
+/// Whitelist — pinned by `finary_meta_forwards_account_visibility_fields`.
+const FINARY_META_ACCOUNT_VISIBILITY_FIELDS: [&str; 2] = ["hidden_accounts", "account_keys"];
+
+fn forward_account_visibility_meta(snapshot: Option<&serde_json::Value>, meta: &mut serde_json::Value) {
+    let (Some(snapshot), Some(obj)) = (snapshot, meta.as_object_mut()) else { return };
+    for key in FINARY_META_ACCOUNT_VISIBILITY_FIELDS {
+        if let Some(value) = snapshot.get(key) {
+            obj.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod finary_meta_tests {
+    use super::*;
+
+    #[test]
+    fn finary_meta_forwards_account_visibility_fields() {
+        // Contract: every visibility field normalize_finary_snapshot keeps for
+        // the account list reaches the dashboard meta.
+        let snapshot = json!({
+            "hidden_accounts": [{ "key": "compte-historique-archive-x", "name": "Compte historique archivé 07.01.2026", "reason": "archived_history" }],
+            "account_keys": { "PEA": ["pea-1"] }
+        });
+        let mut meta = json!({ "available": true });
+        forward_account_visibility_meta(Some(&snapshot), &mut meta);
+        for key in FINARY_META_ACCOUNT_VISIBILITY_FIELDS {
+            assert_eq!(meta[key], snapshot[key], "{key} must be forwarded");
+        }
+        let ui_fields: Vec<&str> = crate::native_collection_helpers::FINARY_SNAPSHOT_PARALLEL_FIELDS
+            .iter()
+            .copied()
+            .filter(|k| *k == "hidden_accounts" || *k == "account_keys")
+            .collect();
+        assert_eq!(ui_fields, FINARY_META_ACCOUNT_VISIBILITY_FIELDS.to_vec(),
+            "normalize whitelist and dashboard meta whitelist must agree");
+    }
+
+    #[test]
+    fn finary_meta_without_visibility_fields_is_unchanged() {
+        let mut meta = json!({ "available": true });
+        forward_account_visibility_meta(Some(&json!({ "positions": [] })), &mut meta);
+        assert_eq!(meta, json!({ "available": true }));
+    }
 }
 
 fn compact_audit_event(event: &serde_json::Value) -> serde_json::Value {

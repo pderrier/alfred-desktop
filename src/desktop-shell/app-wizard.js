@@ -8,6 +8,7 @@ import {
   hasCsvRunnableInput
 } from "/desktop-shell/run-wizard-policy.js";
 import { buildRunAnalysisOptions } from "/desktop-shell/report-view-model.js";
+import { partitionSidebarAccounts } from "/desktop-shell/account-visibility-model.js";
 import { formatBridgeError, isErrorCritical, extractErrorCode } from "/shared/run-operations-controller.js";
 import { parseStructuredErrorCode } from "/shared/bridge-client.js";
 import { displayQuotaAwareError } from "/desktop-shell/quota-copy.js";
@@ -398,7 +399,8 @@ export function initWizard(deps) {
       const key = pos.compte || pos.account || "";
       if (key && !accountSet.has(key)) accountSet.set(key, { name: key });
     }
-    populateWizardAccounts(Array.from(accountSet.values()));
+    // Hidden Finary accounts (archived history, user-hidden) are not offered.
+    populateWizardAccounts(partitionSidebarAccounts(Array.from(accountSet.values()), finaryMeta).visible);
     const canRetry = snapshot.latest_run_summary?.status === "completed_degraded" ||
       (snapshot.latest_run_summary?.status === "failed" && (snapshot.latest_run_summary?.pending_recommendations_count || 0) > 0);
     setRetrySynthesisVisible(canRetry);

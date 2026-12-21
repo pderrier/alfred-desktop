@@ -583,6 +583,8 @@ const PER_ACCOUNT_MERGE_KEYS: &[&str] = &[
     // Watchlist Curation v2 (D3 / D4):
     "watchlist_by_account",
     "watchlist_feedback_by_account",
+    // Finary account hide/show choices, keyed by Finary account slug.
+    "account_visibility",
 ];
 
 pub fn save_user_preferences(prefs: &serde_json::Value) -> Result<()> {

@@ -176,7 +176,13 @@ fn api_key_auth() -> Result<NativeAuth> {
 /// ChatGPT sign-in when it is the selected source, else the API key. The
 /// ChatGPT bearer only ever goes to `api.openai.com` — a custom
 /// `openai_api_base` (proxy) must never receive the user's OAuth token.
+///
+/// Inside an API-key analysis scope (the user chose « Utiliser ma clé API
+/// pour cette analyse ») the API key serves that analysis.
 fn resolve_native_auth() -> Result<NativeAuth> {
+    if crate::llm_usage::api_key_run_active() {
+        return api_key_auth();
+    }
     if crate::siwc::session().is_selected()? {
         if api_base() != DEFAULT_API_BASE {
             crate::debug_log("openai_client: custom openai_api_base ignored under Sign in with ChatGPT");
@@ -1003,8 +1009,16 @@ fn call_responses_streamed(
             Ok(r) => r,
             Err(ureq::Error::Status(status, resp)) => {
                 let server_wait = parse_retry_after(resp.header("retry-after-ms"), resp.header("retry-after"));
+                let limit_headers: Vec<(&str, String)> = crate::llm_usage::LIMIT_HEADERS
+                    .iter()
+                    .filter_map(|name| resp.header(name).map(|v| (*name, v.to_string())))
+                    .collect();
                 let err_body = resp.into_string().unwrap_or_default();
-                match classify_responses_error(kind, status, &err_body) {
+                let action = classify_responses_error(kind, status, &err_body);
+                if let HttpErrorAction::Fail(msg) = &action {
+                    note_usage_limit(msg, &limit_headers, &err_body);
+                }
+                match action {
                     HttpErrorAction::Retry(msg) => {
                         record_retry(artifacts, on_progress, attempt, &format!("status_{status}"));
                         retry_after = server_wait;
@@ -1046,16 +1060,36 @@ fn call_responses_streamed(
             interrupted()?;
         }
         match parsed {
-            Ok(streamed) => return Ok(streamed),
+            Ok(streamed) => {
+                if kind == AuthKind::ChatGpt {
+                    crate::llm_usage::record_usage_available();
+                }
+                return Ok(streamed);
+            }
             Err(StreamFailure::Retryable(msg)) => {
                 record_retry(artifacts, on_progress, attempt, "stream");
                 last_err = Some(anyhow!(msg));
             }
-            Err(StreamFailure::Fatal(msg)) => return Err(RoundError::Failed(anyhow!(msg))),
+            Err(StreamFailure::Fatal(msg)) => {
+                note_usage_limit(&msg, &[], "");
+                return Err(RoundError::Failed(anyhow!(msg)));
+            }
         }
     }
 
     Err(RoundError::Failed(last_err.unwrap_or_else(|| anyhow!("openai_api_retries_exhausted"))))
+}
+
+/// Record a ChatGPT plan usage-limit refusal (`chatgpt_usage_limit:` failure)
+/// so the UI shows « Limite d'usage atteinte » with the reset time the
+/// response carried (`llm_usage::reset_from_limit_response`).
+fn note_usage_limit(failure: &str, headers: &[(&str, String)], body: &str) {
+    if !failure.starts_with("chatgpt_usage_limit:") {
+        return;
+    }
+    let header = |name: &str| headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+    let resets_at_ms = crate::llm_usage::reset_from_limit_response(&header, body, crate::helpers::now_epoch_ms());
+    crate::llm_usage::record_limit_reached(resets_at_ms);
 }
 
 /// A `response.failed` / `error` stream event → failure (SIWC usage limits

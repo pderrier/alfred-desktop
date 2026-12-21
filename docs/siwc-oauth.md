@@ -67,7 +67,7 @@ Auth source rule (`openai_client::resolve_native_auth`): ChatGPT while `registra
 | 403 `subscription_sharing_route_not_supported` | `chatgpt_access_denied:route_not_supported` | run-fatal |
 | 403 `chatpass_v2_*` | `chatgpt_access_denied:<code>` | run-fatal |
 | 403 other (region, `{"detail":…}`) | `chatgpt_access_denied:policy` | run-fatal |
-| 429 `subscription_sharing_usage_limit_exceeded` (HTTP or `response.failed`) | `chatgpt_usage_limit` | run-fatal, NOT retried, hint links https://chatgpt.com/settings/usage |
+| 429 `subscription_sharing_usage_limit_exceeded` (HTTP or `response.failed`) | `chatgpt_usage_limit` | run-fatal, NOT retried, hint links https://chatgpt.com/settings/usage; recorded as the « Limite d'usage atteinte » state with the reset from `x-codex-*-reset-at` / body `resets_at` / `retry-after` (see `docs/llm-usage-limit.md`) |
 | 429 other, 5xx, `*_usage_unavailable`, `*_user_unavailable` | — | existing bounded retry (4 attempts) |
 | 400 `subscription_sharing_unsupported_capability`, param `model` | `chatgpt_unsupported_capability:model_not_found` | model marked unusable, next candidate |
 | 400 other unsupported capability | `chatgpt_unsupported_capability:<param>` | request-fatal |

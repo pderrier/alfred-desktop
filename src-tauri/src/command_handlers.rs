@@ -369,7 +369,7 @@ pub fn invoke_command(command: &str) -> Result<serde_json::Value> {
         "codex:session-status-local" | "codex_session_status_local" => run_codex_session_status(),
         "codex:session-login-local" | "codex_session_login_local" => run_codex_session_login(),
         "codex:session-logout-local" | "codex_session_logout_local" => run_codex_session_logout(),
-        "codex:probe-quota-local" | "probe_codex_quota_local" => run_probe_codex_quota(),
+        "llm:usage-status-local" | "llm_usage_status_local" => run_llm_usage_status(None),
         "codex:auth-mode-local" | "codex_auth_mode_local" => run_codex_auth_mode(),
         "storage_usage_local" => run_storage_usage(),
         "storage_prune_local" => run_storage_prune(10),
@@ -1454,12 +1454,10 @@ pub fn run_chatgpt_logout() -> Result<serde_json::Value> {
     Ok(bridge_envelope("chatgpt:logout-local", crate::siwc::session().logout()?))
 }
 
-pub fn run_probe_codex_quota() -> Result<serde_json::Value> {
-    Ok(json!({
-        "ok": true,
-        "action": "codex:probe-quota-local",
-        "result": crate::codex::probe_quota()?
-    }))
+/// ChatGPT plan usage of `engine` (`None`: the configured backend) — never
+/// a model call (see `llm_usage`).
+pub fn run_llm_usage_status(engine: Option<String>) -> Result<serde_json::Value> {
+    Ok(bridge_envelope("llm:usage-status-local", crate::llm_usage::status(engine.as_deref())?))
 }
 
 pub fn run_codex_auth_mode() -> Result<serde_json::Value> {

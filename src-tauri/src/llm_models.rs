@@ -392,6 +392,8 @@ pub fn classify_llm_error(msg: &str) -> LlmErrorClass {
         "chatgpt_plan_usage_disabled",
         "chatgpt_access_denied",
         "chatgpt_usage_limit",
+        // Codex: the ChatGPT plan's usage limit (`UsageLimitExceeded`).
+        "codex_usage_limit",
         // API-key account out of credits (429 `insufficient_quota`).
         "openai_insufficient_quota",
         "chatgpt_refresh_failed",

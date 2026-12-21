@@ -1,6 +1,7 @@
 import { createDesktopBridgeClient, parseStructuredErrorCode } from "/shared/bridge-client.js";
 import {
   createRunOperationsController,
+  extractErrorCode,
   formatBridgeError
 } from "/shared/run-operations-controller.js";
 import {
@@ -34,6 +35,15 @@ import {
   llmConnectionLabel,
   planLlmConnection,
 } from "/desktop-shell/llm-connection.js";
+import {
+  USAGE_COPY,
+  decideRunStart,
+  describeUsage,
+  isUsageLimitError,
+  runCredentialOption,
+  usageRecheckDelayMs,
+} from "/desktop-shell/llm-usage-view.js";
+import { openUsageLimitModal } from "/desktop-shell/app-usage-limit-modal.js";
 import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
 import {
   createCashLinkPrompter,
@@ -351,6 +361,11 @@ const wizard = initWizard({
   populateWizardAccounts,
   setRetrySynthesisVisible,
   promptCashLinks: () => cashLinks.promptNow(currentAmbiguousCashGroups()),
+  getRunCredentialOption: () => runCredentialOption(runCredential),
+  // A run refused for the plan's usage limit: show the limit at once.
+  onRunFailed: (error) => {
+    if (isUsageLimitError(extractErrorCode(error))) void refreshLlmUsage({ force: true });
+  },
 });
 
 // ── Events ───────────────────────────────────────────────────────
@@ -687,7 +702,7 @@ function renderValidationWarnings(warnings, count) {
 // OAuth is available (codex CLI auth.json is in chatgpt mode + probe ok)
 // but the user is on a paid path (native API key, or codex with a manually-
 // swapped apikey + OAuth backup on disk). The decision tree lives in
-// `decideOauthProposal` (codex-fallback-policy.js); this function is the
+// `decideOauthProposal` (oauth-proposal-policy.js); this function is the
 // renderer + action handlers.
 function renderOauthProposalBanner(proposal) {
   const host = document.getElementById("report-notices");
@@ -745,14 +760,6 @@ function renderOauthProposalBanner(proposal) {
           switchBtn.textContent = "Switch";
           return;
         }
-        // Clear the v0.2.14 auto-fallback flag + restore-retry throttle so the
-        // splash treats the next launch as a clean OAuth state.
-        await tauriInvoke("runtime_settings_update_local", {
-          settings: {
-            codex_auth_auto_fallback: 0,
-            codex_auth_oauth_retry_after_ms: 0,
-          },
-        });
         showToast("Restored OAuth — Codex back on your ChatGPT subscription.");
       }
       clearPendingOauthProposal();
@@ -1096,8 +1103,42 @@ async function resolveCurrentFinarySession() {
 
 // ── Wizard (implementation in app-wizard.js) ────────────────────
 
-function openRunWizard({ statusText, statusClass } = {}) {
-  wizard.open({ statusText, statusClass });
+/**
+ * Credential of the analysis the wizard launches: "account" (the user's own
+ * connection) or "api_key" — only after they chose « Utiliser ma clé API
+ * pour cette analyse » while their ChatGPT plan was limited. Set on every
+ * wizard opening, so the choice never outlives that one analysis.
+ */
+let runCredential = "account";
+
+/**
+ * « Lancer une analyse »: while the ChatGPT plan is limited the wizard does
+ * not open; a modal explains why (reset time when known) and offers the API
+ * key for this analysis, or adding one in Settings. Everything else in the
+ * app stays usable.
+ */
+async function openRunWizard({ statusText, statusClass, account } = {}) {
+  runCredential = "account";
+  const gate = decideRunStart({ usage: lastUsageView, savedApiKey: await savedOpenaiApiKey() });
+  if (gate.canStart) {
+    wizard.open({ statusText, statusClass, account });
+    return;
+  }
+  const choice = await openUsageLimitModal(gate);
+  if (choice === "use-api-key") {
+    runCredential = "api_key";
+    wizard.open({ statusText: USAGE_COPY.apiKeyRunStatus, statusClass: "status-warning", account });
+  } else if (choice === "add-api-key") {
+    document.getElementById("gear-btn")?.click();
+  }
+}
+
+async function savedOpenaiApiKey() {
+  let values = latestRuntimeSettings?.values;
+  if (!values) {
+    try { values = (await bridge.getRuntimeSettings())?.values; } catch { values = null; }
+  }
+  return String(values?.openai_api_key || "");
 }
 
 
@@ -1563,6 +1604,7 @@ const bootstrap = initBootstrap({
   refreshWizardSourcePolicy: (sp) => refreshWizardSourcePolicy(sp),
   refreshHealthPill,
   refreshAccountStatus,
+  setLlmUsage: (status) => applyLlmUsage(status),
   getLatestFinarySessionPayload: () => latestFinarySessionPayload,
   // Main UI visible: deferred startup prompts (cash links) may open now.
   dismissSplash: () => { cashLinks.markUiReady().catch(() => {}); },
@@ -1769,9 +1811,7 @@ window.__openLineMemoryModal = (rec) => { if (rec?.ticker) selectLine(rec.ticker
 
 /** Run wizard pre-selected on an account. */
 function openWizardOnAccount(accountName) {
-  openRunWizard({});
-  const select = document.getElementById("wizard-account-select");
-  if (select) select.value = accountName;
+  void openRunWizard({ account: accountName });
 }
 
 // ── Tauri events + modal overlays + news links (delegated to app-events.js) ──
@@ -1882,6 +1922,37 @@ const authPopoverFinaryConnect = document.getElementById("auth-popover-finary-co
 
 let lastOpenaiOk = false;
 let lastFinaryOk = false;
+/** ChatGPT plan usage (`describeUsage` view of `llm_usage_status_local`). */
+let lastUsageView = describeUsage(null);
+let lastUsageState = null;
+let lastUsageReadAt = 0;
+/** Settings « OpenAI » status before the usage limit is layered on it. */
+let settingsOpenaiBase = { text: "checking...", ok: false };
+let usageRecheckTimer = null;
+/** A read younger than this is reused (each codex read spawns an app-server). */
+const USAGE_READ_FRESH_MS = 60_000;
+
+/** Show a usage status everywhere and re-read it when the limit should lift. */
+function applyLlmUsage(status) {
+  lastUsageView = describeUsage(status);
+  lastUsageState = status?.state || null;
+  lastUsageReadAt = Date.now();
+  clearTimeout(usageRecheckTimer);
+  const delay = usageRecheckDelayMs(lastUsageView);
+  if (delay !== null) usageRecheckTimer = setTimeout(() => { void refreshLlmUsage({ force: true }); }, delay);
+  updateAuthPills();
+}
+
+/** Re-read the usage (no model call); a recent read is reused unless `force`. */
+async function refreshLlmUsage({ force = false } = {}) {
+  const tauriInvoke = window?.__TAURI__?.core?.invoke;
+  if (!tauriInvoke) return;
+  if (!force && Date.now() - lastUsageReadAt < USAGE_READ_FRESH_MS) return;
+  try {
+    const envelope = await tauriInvoke("llm_usage_status_local", { engine: null });
+    applyLlmUsage(envelope?.result || envelope);
+  } catch { /* an unreadable usage keeps the last known state */ }
+}
 /** "Connexion à OpenAI" choice shown on the account row / pill / popover. */
 let accountLlmConnection = LLM_CONNECTION.CODEX_CHATGPT;
 const settingsOpenaiLabel = document.getElementById("settings-openai-label");
@@ -1890,9 +1961,17 @@ const authPopoverOpenaiLabel = document.getElementById("auth-popover-openai-labe
 function updateAuthPills() {
   // OpenAI pill
   const connectionLabel = llmConnectionLabel(accountLlmConnection);
+  const limited = lastOpenaiOk && lastUsageView.limited;
   if (authPillOpenai) {
-    authPillOpenai.className = lastOpenaiOk ? "auth-pill tone-ok" : "auth-pill tone-error";
-    authPillOpenai.title = `OpenAI — ${connectionLabel}`;
+    authPillOpenai.className = !lastOpenaiOk ? "auth-pill tone-error" : limited ? "auth-pill tone-limited" : "auth-pill tone-ok";
+    authPillOpenai.title = limited ? `OpenAI — ${connectionLabel} — ${lastUsageView.label}` : `OpenAI — ${connectionLabel}`;
+  }
+  if (settingsOpenaiStatus) {
+    settingsOpenaiStatus.textContent = limited
+      ? `${LLM_CONNECTION_COPY.connected} · ${lastUsageView.label}`
+      : settingsOpenaiBase.text;
+    settingsOpenaiStatus.className = `settings-account-status ${limited ? "status-limited" : settingsOpenaiBase.ok ? "status-ok" : "status-error"}`;
+    settingsOpenaiStatus.title = limited ? lastUsageView.detail : "";
   }
   if (settingsOpenaiLabel) settingsOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
   if (authPopoverOpenaiLabel) authPopoverOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
@@ -1909,8 +1988,11 @@ function updateAuthPills() {
   }
   // Auth popover statuses
   if (authPopoverOpenaiStatus) {
-    authPopoverOpenaiStatus.textContent = lastOpenaiOk ? "connected" : "not connected";
-    authPopoverOpenaiStatus.style.color = lastOpenaiOk ? "#2f8f5d" : "#ba4b3a";
+    authPopoverOpenaiStatus.textContent = !lastOpenaiOk
+      ? LLM_CONNECTION_COPY.notConnected
+      : limited ? `${LLM_CONNECTION_COPY.connected} · ${lastUsageView.label}` : LLM_CONNECTION_COPY.connected;
+    authPopoverOpenaiStatus.style.color = "";
+    authPopoverOpenaiStatus.className = `auth-popover-status ${!lastOpenaiOk ? "is-error" : limited ? "is-limited" : "is-ok"}`;
   }
   if (authPopoverOpenaiLogin) authPopoverOpenaiLogin.classList.toggle("hidden", lastOpenaiOk);
   // An API key has no session to sign out of (it is changed in Settings).
@@ -1930,7 +2012,12 @@ function updateAuthPills() {
     const apiOk = isApiHealthy();
     const canRun = lastOpenaiOk && apiOk;
     cmdRunAnalysis.disabled = !canRun;
-    cmdRunAnalysis.title = !lastOpenaiOk ? "Connect OpenAI first" : !apiOk ? "API unreachable — analysis needs market data" : "";
+    // A limited plan keeps the button: clicking it explains and offers.
+    cmdRunAnalysis.classList.toggle("is-limited", canRun && limited);
+    cmdRunAnalysis.title = !lastOpenaiOk
+      ? "Connect OpenAI first"
+      : !apiOk ? "API unreachable — analysis needs market data"
+      : limited ? USAGE_COPY.runBlockedButton(lastUsageView.back) : "";
   }
 }
 
@@ -1944,12 +2031,10 @@ async function refreshNativeAccountStatus(values) {
   const view = renderChatgptAuth(chatgptStatus);
   const apiKeyConfigured = String(values?.openai_api_key || "").trim().length > 0;
   lastOpenaiOk = isNativeCredentialReady({ chatgptStatus, apiKeyConfigured });
-  if (settingsOpenaiStatus) {
-    settingsOpenaiStatus.textContent = view.selected
-      ? view.label
-      : apiKeyConfigured ? "API key configured" : "API key missing";
-    settingsOpenaiStatus.className = lastOpenaiOk ? "settings-account-status status-ok" : "settings-account-status status-error";
-  }
+  settingsOpenaiBase = {
+    text: view.selected ? view.label : apiKeyConfigured ? "API key configured" : "API key missing",
+    ok: lastOpenaiOk,
+  };
   // Codex sign-in buttons do not apply to the native backend; its ChatGPT
   // sign-in lives in the LLM Backend card.
   settingsOpenaiLoginBtn?.classList.add("hidden");
@@ -1972,16 +2057,24 @@ async function refreshAccountStatus() {
       const status = await bridge.getCodexSessionStatus();
       const r = status?.result || status;
       lastOpenaiOk = r?.logged_in === true;
-      if (settingsOpenaiStatus) {
-        settingsOpenaiStatus.textContent = lastOpenaiOk ? "connected" : "not connected";
-        settingsOpenaiStatus.className = lastOpenaiOk ? "settings-account-status status-ok" : "settings-account-status status-error";
-      }
-      if (settingsOpenaiLoginBtn) settingsOpenaiLoginBtn.classList.toggle("hidden", lastOpenaiOk);
-      if (settingsOpenaiLogoutBtn) settingsOpenaiLogoutBtn.classList.toggle("hidden", !lastOpenaiOk);
+      settingsOpenaiBase = { text: lastOpenaiOk ? "connected" : "not connected", ok: lastOpenaiOk };
     } catch {
       lastOpenaiOk = false;
-      if (settingsOpenaiStatus) { settingsOpenaiStatus.textContent = "error"; settingsOpenaiStatus.className = "settings-account-status status-error"; }
+      settingsOpenaiBase = { text: "error", ok: false };
     }
+  }
+  // ChatGPT plan usage (no model call). A missing login is the only usage
+  // state that is a connection failure; a limit stays « connecté ».
+  if (lastOpenaiOk) {
+    await refreshLlmUsage();
+    if (lastUsageState === "signed_out") {
+      lastOpenaiOk = false;
+      settingsOpenaiBase = { text: "not connected", ok: false };
+    }
+  }
+  if (runtimeValues?.llm_backend !== "native") {
+    settingsOpenaiLoginBtn?.classList.toggle("hidden", lastOpenaiOk);
+    settingsOpenaiLogoutBtn?.classList.toggle("hidden", !lastOpenaiOk);
   }
   // Finary status
   try {

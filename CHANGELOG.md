@@ -16,7 +16,9 @@
 ### Connection to OpenAI
 
 - **Clearer choice.** "Moteur Codex (recommandé)" with your ChatGPT subscription or an OpenAI API key (billed per use), and a separate "Bêta" section for Alfred's own analysis engine with "Se connecter avec ChatGPT".
-- **Usage limit shown as such.** When your ChatGPT/Codex usage limit is reached, Alfred says so (with the time it comes back when known) instead of showing you as disconnected, and no longer switches to your API key behind your back — using the key is now an explicit choice.
+- **Usage limit shown as such.** When your ChatGPT/Codex usage limit is reached, Alfred says so in amber, with the time it comes back (« de retour vers 19:49 »), instead of showing you as disconnected. You can still browse past analyses, the synthesis and your orders.
+- **No more automatic switch to your API key.** Alfred no longer moves you to pay-per-use billing on its own. When you launch an analysis during the limit, you can choose « Utiliser ma clé API pour cette analyse » — for that analysis only. If an earlier version switched you automatically, your ChatGPT login is restored once.
+- **Startup no longer uses your quota.** Alfred reads your usage limit from Codex without sending any request to the model.
 
 ### More reliable, less expensive
 

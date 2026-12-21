@@ -153,6 +153,10 @@ pre {
   color: var(--state-error);
 }
 
+.status-warning {
+  color: var(--warn);
+}
+
 .app-header {
   display: grid;
   gap: 0.45rem;

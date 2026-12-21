@@ -63,14 +63,11 @@ test("copy: codex is the recommended section, native is labelled beta, API keys 
   assert.equal(connectionBackend(LLM_CONNECTION.CODEX_APIKEY), "codex");
 });
 
-test("codex + API key: swaps the codex credential, explicit choice clears the auto-fallback flag", () => {
+test("codex + API key: swaps the codex credential (the user's explicit choice)", () => {
   const plan = planLlmConnection({ target: LLM_CONNECTION.CODEX_APIKEY, apiKey: " sk-1 ", codexAuthMode: "chatgpt" });
   assert.deepEqual(plan.steps, ["codex-apikey"]);
   assert.equal(plan.apiKey, "sk-1");
-  assert.deepEqual(plan.settings, { llm_backend: "codex", openai_api_key: "sk-1", codex_auth_auto_fallback: 0 });
-  // Rate-limit fallback on the splash: the swap is automatic → flag set.
-  const auto = planLlmConnection({ target: LLM_CONNECTION.CODEX_APIKEY, apiKey: "sk-1", autoFallback: true });
-  assert.equal(auto.settings.codex_auth_auto_fallback, 1);
+  assert.deepEqual(plan.settings, { llm_backend: "codex", openai_api_key: "sk-1" });
   // Same key already active: nothing to swap.
   const same = planLlmConnection({ target: LLM_CONNECTION.CODEX_APIKEY, apiKey: "sk-1", savedApiKey: "sk-1", codexAuthMode: "apikey" });
   assert.deepEqual(same.steps, []);
@@ -83,8 +80,7 @@ test("codex + ChatGPT: restore the backed-up login, else sign in; nothing when a
   assert.deepEqual(planLlmConnection({ target: LLM_CONNECTION.CODEX_CHATGPT, codexAuthMode: "none" }).steps, ["codex-login"]);
   const ok = planLlmConnection({ target: LLM_CONNECTION.CODEX_CHATGPT, codexAuthMode: "chatgpt", codexLoggedIn: true });
   assert.deepEqual(ok.steps, []);
-  assert.equal(ok.settings.llm_backend, "codex");
-  assert.equal(ok.settings.codex_auth_auto_fallback, 0);
+  assert.deepEqual(ok.settings, { llm_backend: "codex" });
 });
 
 test("native + ChatGPT requires the Alfred sign-in first", () => {
@@ -121,7 +117,7 @@ test("apply: credential steps run before the backend is persisted", async () => 
   await applyLlmConnectionPlan(plan, deps);
   assert.deepEqual(calls, [
     ["swap_codex_to_apikey_local", { apiKey: "sk-3" }],
-    ["settings", { llm_backend: "codex", openai_api_key: "sk-3", codex_auth_auto_fallback: 0 }],
+    ["settings", { llm_backend: "codex", openai_api_key: "sk-3" }],
   ]);
 });
 

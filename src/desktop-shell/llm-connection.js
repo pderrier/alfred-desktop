@@ -126,8 +126,6 @@ export function llmConnectionLabel(connection) {
  *   codexLoggedIn?: boolean,      codex session currently usable
  *   codexHasOauthBackup?: boolean,
  *   chatgptStatus?: object|null,  SIWC status
- *   autoFallback?: boolean,       the codex key swap is the automatic
- *                                 rate-limit fallback (auto-restored later)
  * }} input
  * @returns {{ error: string } | { steps: string[], settings: object, apiKey?: string }}
  *   steps (run in order, any failure aborts before `settings` is saved):
@@ -142,7 +140,6 @@ export function planLlmConnection(input) {
     codexLoggedIn,
     codexHasOauthBackup,
     chatgptStatus,
-    autoFallback,
   } = input || {};
   const key = String(apiKey || "").trim();
   const chatgpt = describeChatgptAuth(chatgptStatus);
@@ -157,7 +154,7 @@ export function planLlmConnection(input) {
       }
       return {
         steps,
-        settings: { llm_backend: "codex", codex_auth_auto_fallback: 0, codex_auth_oauth_retry_after_ms: 0 },
+        settings: { llm_backend: "codex" },
       };
     }
     case LLM_CONNECTION.CODEX_APIKEY: {
@@ -166,11 +163,7 @@ export function planLlmConnection(input) {
       return {
         steps: alreadyActive ? [] : ["codex-apikey"],
         apiKey: key,
-        settings: {
-          llm_backend: "codex",
-          openai_api_key: key,
-          codex_auth_auto_fallback: autoFallback === true ? 1 : 0,
-        },
+        settings: { llm_backend: "codex", openai_api_key: key },
       };
     }
     case LLM_CONNECTION.NATIVE_CHATGPT:

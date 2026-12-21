@@ -64,6 +64,20 @@ function installMock(fixture) {
     get_stale_positions_local: () => ({ stale_count: 0 }),
     export_orders_csv_local: () => ({ ok: true, path: "exports/alfred-ordres.csv" }),
   };
+  if (fixture.usageLimit) {
+    // Codex connected on a ChatGPT plan whose usage limit is reached.
+    Object.assign(handlers, {
+      codex_session_status_local: () => envelope("codex_session_status_local", { status: "connected", logged_in: true, models_available: 3 }),
+      codex_auth_mode_local: () => envelope("codex_auth_mode_local", { mode: "chatgpt" }),
+      llm_usage_status_local: () => envelope("llm_usage_status_local", fixture.usageLimit),
+      check_api_auth_local: () => ({ status: "healthy", ok: true, services: [] }),
+      stack_health_local: () => envelope("stack_health_local", { status: "healthy", ok: true, services: [] }),
+      // The bridge accepts this command's envelope only under its action name.
+      runtime_settings_local: () => envelope("runtime:settings-local", {
+        settings: { values: { line_analysis_concurrency: 2, llm_backend: "codex", openai_api_key: fixture.usageLimit.savedKey }, definitions: {} },
+      }),
+    });
+  }
   window.__TAURI__ = {
     core: {
       invoke: async (cmd, args) => {
@@ -177,6 +191,65 @@ for (const theme of ["light", "dark"]) {
     });
     await shot(page, "06-live-ended");
   }
+  await page.close();
+}
+
+// ChatGPT plan usage limit: amber « Limite d'usage atteinte » in the splash
+// row, the account pill / popover and Settings; « Lancer une analyse » opens
+// the limit modal (API key for this analysis / add a key) instead of the
+// wizard. The reset is 19:49 local time today (or in 1 h once 19:49 passed).
+for (const savedKey of ["sk-fictional-key", ""]) {
+  const reset = new Date();
+  reset.setHours(19, 49, 0, 0);
+  if (reset.getTime() <= Date.now()) reset.setTime(Date.now() + 60 * 60 * 1000);
+  const usageLimit = { state: "limited", engine: "codex", credential: "chatgpt", resets_at_ms: reset.getTime(), reason: null, savedKey };
+  const tag = savedKey ? "key" : "nokey";
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e?.stack || e?.message || e).split("\n").slice(0, 3).join(" ")));
+  await page.addInitScript(installMock, { ...FIXTURE, usageLimit });
+  await page.goto(`${base}/desktop-shell/index.html`);
+  if (savedKey) {
+    // Finary is not connected in the mock: the connect card shows both rows.
+    await page.waitForSelector("#splash-row-openai.is-limited", { timeout: 15_000 });
+    const row = await page.textContent("#splash-openai-status");
+    if (!/^connecté · Limite d'usage atteinte · de retour (vers|demain vers) \d\d:\d\d$/.test(row)) failures.push(`splash row: ${row}`);
+    if (!(await page.locator("#splash-backend-selector.hidden").count())) failures.push("splash: key input revealed while connected");
+    await shot(page, "09-splash-usage-limited");
+  }
+  await page.evaluate(() => {
+    document.getElementById("splash-screen")?.remove();
+    document.querySelectorAll(".legal-consent-overlay, #legal-consent-modal, .alfred-overlay").forEach((n) => n.remove());
+    document.documentElement.setAttribute("data-theme", "dark");
+  });
+  await page.waitForSelector("#auth-pill-openai.tone-limited", { timeout: 10_000 });
+  if (savedKey) {
+    await page.click("#auth-pill-openai");
+    await page.waitForSelector("#auth-popover-openai-status.is-limited");
+    await shot(page, "10-popover-usage-limited");
+    await page.click("#auth-pill-openai");
+    await page.click("#gear-btn");
+    await page.waitForSelector("#settings-openai-status.status-limited");
+    await shot(page, "11-settings-usage-limited");
+    await page.click("#gear-close-btn");
+  }
+  if (await page.locator("#cmd-run-analysis[disabled]").count()) failures.push(`run button disabled while only limited (${tag})`);
+  await page.click("#cmd-run-analysis");
+  await page.waitForSelector('[data-testid="usage-limit-modal"]');
+  const offer = (await page.textContent(".usage-limit-offer-btn")).trim();
+  const expected = savedKey ? "Utiliser ma clé API pour cette analyse (facturé à l'usage)" : "Ajouter une clé API dans les réglages";
+  if (offer !== expected) failures.push(`limit modal (${tag}): offer ${offer}`);
+  if (!(await page.locator("#run-wizard.hidden").count())) failures.push(`limit modal (${tag}): wizard opened`);
+  await shot(page, `12-run-limited-modal-${tag}`);
+  if (savedKey) {
+    // The explicit choice opens the wizard for this analysis, billed to the key.
+    await page.click(".usage-limit-offer-btn");
+    await page.waitForSelector("#run-wizard:not(.hidden)");
+    const status = await page.textContent("#wizard-status");
+    if (!/facturée à l'usage sur ta clé API/.test(status || "")) failures.push(`wizard status after key choice: ${status}`);
+    await shot(page, "13-wizard-api-key-run");
+  }
+  if (errors.length) failures.push(`usage-limit (${tag}): page errors ${errors.join(" | ")}`);
   await page.close();
 }
 

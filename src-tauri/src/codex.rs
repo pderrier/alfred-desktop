@@ -359,6 +359,8 @@ pub struct AppServerClient {
     stdout: BufReader<Box<dyn Read + Send>>,
     stderr: Option<ChildStderr>,
     initialized: bool,
+    /// Received messages go to the debug log (off for account reads).
+    log_bodies: bool,
 }
 
 // ── Turn interruption (Stop, batch timeout) ──────────────────────────
@@ -659,9 +661,14 @@ struct SpawnProfile {
     config: &'static [&'static str],
     /// Analysis work: Stop interrupts its turns (`interrupt_active_turns`).
     interruptible: bool,
+    /// Serves an analysis: inside an API-key analysis scope it spawns on the
+    /// scope's codex home. `false` (account reads): always the user's own
+    /// credential, and message bodies (account identifiers) are not logged.
+    run_credential: bool,
 }
 
-const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config: &[], interruptible: true };
+const ANALYSIS_PROFILE: SpawnProfile =
+    SpawnProfile { mcp: McpTools::All, config: &[], interruptible: true, run_credential: true };
 
 /// Run narration: no MCP server, no web search, no built-in tool, low
 /// reasoning effort. Every key verified against codex 0.179
@@ -670,6 +677,7 @@ const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config
 const NARRATION_PROFILE: SpawnProfile = SpawnProfile {
     mcp: McpTools::None,
     interruptible: false,
+    run_credential: true,
     config: &[
         "web_search=\"disabled\"",
         "model_reasoning_effort=\"low\"",
@@ -739,6 +747,9 @@ impl AppServerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         prepare_codex_cmd(&mut cmd);
+        if profile.run_credential && crate::llm_usage::api_key_run_active() {
+            cmd.env("CODEX_HOME", api_key_home());
+        }
         let mut child = cmd.spawn()
             .map_err(|e| anyhow!("codex_app_server_spawn_failed:{e}"))?;
 
@@ -752,13 +763,15 @@ impl AppServerClient {
             .ok_or_else(|| anyhow!("codex_app_server_stdout_unavailable"))?;
         let stderr = child.stderr.take();
 
-        Ok(Self::assemble(
+        let mut client = Self::assemble(
             Box::new(stdout),
             Box::new(BufWriter::new(stdin)),
             stderr,
             Some(child),
             profile.interruptible,
-        ))
+        );
+        client.log_bodies = profile.run_credential;
+        Ok(client)
     }
 
     /// Wire a client over the app-server's stdout / stdin (registered for
@@ -774,7 +787,7 @@ impl AppServerClient {
         if interruptible {
             register_interruptible(&control);
         }
-        Self { control, stdout: BufReader::new(stdout), stderr, initialized: false }
+        Self { control, stdout: BufReader::new(stdout), stderr, initialized: false, log_bodies: true }
     }
 
     /// Send a JSON-RPC request (has `id`, expects a response). Returns the request ID.
@@ -841,7 +854,7 @@ impl AppServerClient {
         }
         let trimmed = line.trim();
         // Only log non-delta messages to avoid flooding debug.log
-        if !trimmed.contains("agentMessage/delta") && !trimmed.contains("reasoning/text") {
+        if self.log_bodies && !trimmed.contains("agentMessage/delta") && !trimmed.contains("reasoning/text") {
             crate::debug_log(&format!("codex app-server RX: {}", truncate(trimmed, 200)));
         }
 
@@ -968,7 +981,26 @@ impl Drop for AppServerClient {
 
 // ── Error mapping ─────────────────────────────────────────────────
 
-/// Map a JSON-RPC error object to an anyhow error with codex_* prefix.
+/// Variant (lowercased) and `httpStatusCode` of a `codexErrorInfo`. codex
+/// 0.179 (v2 `TurnError` / RPC errors) sends a camelCase string
+/// (`"usageLimitExceeded"`) or a one-key object
+/// (`{"httpConnectionFailed": {"httpStatusCode": 429}}`); older payloads
+/// used PascalCase or `{"type": …, "httpStatusCode": …}`.
+fn codex_error_kind(info: &Value) -> (String, Option<u64>) {
+    let status = |v: &Value| v.get("httpStatusCode").and_then(Value::as_u64);
+    if let Some(kind) = info.as_str() {
+        return (kind.to_ascii_lowercase(), None);
+    }
+    if let Some(kind) = info.get("type").and_then(Value::as_str) {
+        return (kind.to_ascii_lowercase(), status(info));
+    }
+    match info.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) {
+        Some((kind, details)) => (kind.to_ascii_lowercase(), status(details)),
+        None => ("unknown".to_string(), None),
+    }
+}
+
+/// Map a JSON-RPC / turn error object to an anyhow error with codex_* prefix.
 fn map_rpc_error(err: &Value) -> anyhow::Error {
     let message = err.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error");
     let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -976,21 +1008,23 @@ fn map_rpc_error(err: &Value) -> anyhow::Error {
     if let Some(info) = err
         .get("codexErrorInfo")
         .or_else(|| err.get("additionalDetails").and_then(|d| d.get("codexErrorInfo")))
+        .filter(|info| !info.is_null())
     {
-        let error_type = info
-            .as_str()
-            .unwrap_or(info.get("type").and_then(|v| v.as_str()).unwrap_or("unknown"));
-        match error_type {
-            "UsageLimitExceeded" => return anyhow!("codex_rate_limited:{message}"),
-            "HttpConnectionFailed" => {
-                let status = info.get("httpStatusCode").and_then(|v| v.as_u64()).unwrap_or(0);
+        let (kind, status) = codex_error_kind(info);
+        match kind.as_str() {
+            // The ChatGPT plan's usage limit: run-fatal like the native
+            // `chatgpt_usage_limit` (every further call would be refused).
+            "usagelimitexceeded" => return anyhow!("codex_usage_limit:{message}"),
+            "ratelimitexceeded" => return anyhow!("codex_rate_limited:{message}"),
+            "httpconnectionfailed" => {
+                let status = status.unwrap_or(0);
                 if status == 429 {
                     return anyhow!("codex_rate_limited:http_429:{message}");
                 }
                 return anyhow!("codex_http_failed:status={status}:{message}");
             }
-            "Unauthorized" => return anyhow!("codex_unauthorized:{message}"),
-            "ContextWindowExceeded" => return anyhow!("codex_context_exceeded:{message}"),
+            "unauthorized" => return anyhow!("codex_unauthorized:{message}"),
+            "contextwindowexceeded" => return anyhow!("codex_context_exceeded:{message}"),
             _ => {}
         }
     }
@@ -1289,6 +1323,9 @@ struct ThreadEngine {
 /// The codex CLI credential in use: `codex-oauth` (ChatGPT login) or
 /// `codex-apikey` (`codex login --with-api-key`).
 pub fn codex_auth_kind() -> &'static str {
+    if crate::llm_usage::api_key_run_active() {
+        return "codex-apikey";
+    }
     match auth_mode() {
         Ok("chatgpt") => "codex-oauth",
         Ok("apikey") => "codex-apikey",
@@ -1686,6 +1723,7 @@ pub fn run_synthesis_prompt(
         mcp: McpTools::Only(SYNTHESIS_TOOLS),
         config: &[],
         interruptible: true,
+        run_credential: true,
     })?;
     client.initialize()?;
     client.run_call(Some(token), |client| {
@@ -1794,24 +1832,14 @@ fn run_synthesis_turn_with_model(
 
 // ── Session management (OpenAI auth) ──────────────────────────────
 
-/// Classify a stringified codex error into one of the structured
-/// `failure_reason` values surfaced to the JS bootstrap layer:
-/// - `rate_limited`: OAuth quota exhausted (UsageLimitExceeded or HTTP 429)
-/// - `auth`: token invalid/expired, login required
-/// - `network`: connection / transport error, retryable
-/// - `null` (None): unknown / generic error
+/// Why a codex session / account read failed: `auth` (login required),
+/// `network` (transport, retryable) or `None` (anything else).
 ///
-/// Match only specific known prefixes (`codex_*:`), a single well-known
-/// reqwest/tokio variant (`HttpConnectionFailed`), and a small set of exact
-/// codex CLI stderr strings emitted by `codex exec` on quota exhaustion or
-/// login failure. Loose substrings like "connection" or "network" are NOT
-/// matched — they appear in unrelated user-facing messages (e.g. an account
-/// name containing "Connection") and would mis-classify generic errors as
-/// transient transport failures.
+/// Match only specific known prefixes (`codex_*:`) and one well-known
+/// transport variant (`HttpConnectionFailed`). Loose substrings like
+/// "connection" or "network" are NOT matched — they appear in unrelated
+/// user-facing messages (e.g. an account name containing "Connection").
 fn classify_session_failure(err_str: &str) -> Option<&'static str> {
-    if err_str.contains("codex_rate_limited") {
-        return Some("rate_limited");
-    }
     if err_str.contains("codex_unauthorized") {
         return Some("auth");
     }
@@ -1821,40 +1849,116 @@ fn classify_session_failure(err_str: &str) -> Option<&'static str> {
     {
         return Some("network");
     }
-
-    // codex CLI stderr signals from `codex exec` — match exact phrases the
-    // CLI prints when the ChatGPT-subscription OAuth quota is exhausted.
-    // Keep this list tight so it can't fire on unrelated text.
-    if err_str.contains("You've hit your usage limit")
-        || err_str.contains("usage limit reached")
-        || err_str.contains("Upgrade to Pro")
-        || err_str.contains("try again at ")
-        || err_str.contains("Rate limit exceeded")
-        || err_str.contains("429 Too Many Requests")
-    {
-        return Some("rate_limited");
-    }
-
-    // codex CLI auth-required stderr signals
-    if err_str.contains("Please run `codex login`")
-        || err_str.contains("not logged in")
-        || err_str.contains("authentication required")
-        || err_str.contains("401 Unauthorized")
-    {
-        return Some("auth");
-    }
-
     None
 }
 
-// ── Internal codex auth fallback (chatgpt OAuth → apikey) ────────────
+// ── ChatGPT plan usage (no model call) ────────────────────────────
+
+/// Account reads (`account/rateLimits/read`): no MCP server, no tool, and
+/// always the user's own credential (never an API-key analysis scope).
+const ACCOUNT_PROFILE: SpawnProfile =
+    SpawnProfile { mcp: McpTools::None, config: &[], interruptible: false, run_credential: false };
+
+/// Budget for spawning an app-server and reading the account's limits.
+const USAGE_READ_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Usage status of the codex credential (`llm_usage::status_payload`
+/// shape) without any model call: the credential kind comes from the local
+/// `auth.json`; a ChatGPT login reads `account/rateLimits/read` on a
+/// short-lived app-server of its own (never a pool slot, which an analysis
+/// may hold for minutes).
+pub fn read_usage() -> Value {
+    use crate::llm_usage::{failure_payload, status_payload, Usage};
+    if resolve_codex_binary().is_err() {
+        return failure_payload("codex", "none", Some("no_binary"));
+    }
+    match auth_mode() {
+        Ok("apikey") => return status_payload("codex", "apikey", &Usage::Available),
+        Ok("chatgpt") => {}
+        Ok(_) => return failure_payload("codex", "none", None),
+        Err(e) => {
+            crate::debug_log(&format!("codex: read_usage: auth.json unreadable: {e}"));
+            return failure_payload("codex", "none", Some("error"));
+        }
+    }
+    match read_rate_limits() {
+        Ok(response) => {
+            let usage = crate::llm_usage::usage_from_rate_limits(&response);
+            crate::debug_log(&format!("codex: read_usage: {usage:?}"));
+            status_payload("codex", "chatgpt", &usage)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            crate::debug_log(&format!("codex: read_usage failed: {}", truncate(&message, 300)));
+            match classify_session_failure(&message) {
+                Some("auth") => failure_payload("codex", "chatgpt", None),
+                Some(reason) => failure_payload("codex", "chatgpt", Some(reason)),
+                None => failure_payload("codex", "chatgpt", Some("error")),
+            }
+        }
+    }
+}
+
+/// `initialize` + `account/rateLimits/read` on a dedicated app-server,
+/// killed after `USAGE_READ_TIMEOUT` (a hung read reports `network`).
+fn read_rate_limits() -> Result<Value> {
+    let mut client = AppServerClient::spawn(ACCOUNT_PROFILE)?;
+    let control = client.control.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = client.initialize().and_then(|_| {
+            // Background poll: no reset-credit detail lookup.
+            let id = client.send_request("account/rateLimits/read", json!({ "excludeResetCreditDetails": true }))?;
+            client.recv_response(id, |_, _| {})
+        });
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(USAGE_READ_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => {
+            control.stop();
+            Err(anyhow!("codex_network:account/rateLimits/read timed out"))
+        }
+    }
+}
+
+// ── "Utiliser ma clé API pour cette analyse" (codex side) ─────────
+
+/// `CODEX_HOME` of an API-key analysis scope: a directory of Alfred's own
+/// holding only an API-key `auth.json`. The user's `~/.codex` (their
+/// ChatGPT login) is never touched.
+fn api_key_home() -> PathBuf {
+    crate::resolve_runtime_state_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("codex-apikey-home")
+}
+
+/// Log the API-key home in with `key` and restart the pool so every
+/// analysis app-server spawns on it (`llm_usage::ApiKeyRunScope::begin`).
+pub fn prepare_api_key_home(key: &str) -> Result<()> {
+    let home = api_key_home();
+    fs::create_dir_all(&home).map_err(|e| anyhow!("api_key_run_home_failed:{e}"))?;
+    login_with_api_key(key, Some(&home))?;
+    stop_app_server();
+    Ok(())
+}
+
+/// End of an API-key scope: back to the user's credential, and the key
+/// copy is removed from the scope's home.
+pub fn release_api_key_home() {
+    stop_app_server();
+    let _ = fs::remove_file(api_key_home().join("auth.json"));
+}
+
+// ── Codex CLI credential (ChatGPT login ↔ API key, user's choice) ────
 //
-// Self-healing path for the legacy `codex` mode: when the user's ChatGPT
-// subscription quota is exhausted we keep using the same codex pipeline
-// (prompts, tools, MCP integration) but swap the codex CLI's stored auth
-// from `chatgpt` (OAuth tokens) to `apikey` (OpenAI API key). The auth
-// file ($HOME/.codex/auth.json) is backed up to `auth.json.oauth.bak`
-// so the OAuth credentials can be restored later.
+// The "Connexion à OpenAI" choice « Moteur Codex · Clé API OpenAI » swaps
+// the codex CLI's stored auth from `chatgpt` (OAuth tokens) to `apikey`;
+// the auth file ($HOME/.codex/auth.json) is backed up to
+// `auth.json.oauth.bak` so choosing « Abonnement ChatGPT » again restores
+// the login without a new browser sign-in.
 
 /// Resolve the codex CLI's auth file path: `$HOME/.codex/auth.json`.
 /// Returns an error if neither HOME nor USERPROFILE is set.
@@ -1872,12 +1976,10 @@ fn codex_auth_backup_path() -> Result<PathBuf> {
 
 /// Report whether an OAuth backup exists at `~/.codex/auth.json.oauth.bak`.
 ///
-/// Used by the v0.2.16 OAuth-availability proposal banner: if a user is on
-/// codex+apikey *without* the auto-fallback flag set (i.e. they swapped
-/// manually or carried over from an earlier app version), we can only
-/// propose a "restore to OAuth" when this backup is present. Without it,
-/// restoring would require a fresh device-auth flow which is out of scope
-/// for the non-blocking splash banner.
+/// Used by the OAuth-availability proposal banner: a user on codex + API key
+/// can only be offered a "restore to OAuth" when this backup is present.
+/// Without it, restoring would require a fresh browser sign-in, which is out
+/// of scope for the non-blocking banner.
 ///
 /// Cheap: `Path::exists` only — no read, no parse.
 pub fn has_oauth_backup() -> bool {
@@ -1933,131 +2035,6 @@ pub fn auth_mode() -> Result<&'static str> {
     Ok("none")
 }
 
-/// Probe the codex CLI quota by running a tiny `codex exec` invocation.
-/// Returns `{ status, failure_reason, message }` mirroring `session_status()`
-/// so the JS layer can reuse the same decision logic.
-///
-/// Uses a fresh subprocess (no shared app-server pool) and a 30s timeout.
-pub fn probe_quota() -> Result<Value> {
-    let bin = match resolve_codex_binary() {
-        Ok(p) => p,
-        Err(e) => {
-            return Ok(json!({
-                "status": "no_binary",
-                "failure_reason": serde_json::Value::Null,
-                "message": format!("Codex CLI not found: {e}"),
-            }));
-        }
-    };
-
-    crate::debug_log("codex: probe_quota launching 'codex exec' (1-token probe)");
-
-    let mut cmd = Command::new(bin.as_os_str());
-    // `codex exec <prompt>` is a one-shot non-interactive invocation that
-    // exercises the same auth/quota path used by the app-server.
-    cmd.args(["exec", "--skip-git-repo-check", "OK"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    prepare_codex_cmd(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("codex_probe_spawn_failed:{e}"))?;
-
-    // Manual 30s wait — std::process::Child has no built-in timeout.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(anyhow!("codex_probe_wait_failed:{e}"));
-            }
-        }
-    };
-
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_string(&mut out, &mut stdout_buf);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr_buf);
-    }
-
-    let verdict = match exit_status {
-        None => json!({
-            "status": "error",
-            "failure_reason": "network",
-            "message": "codex exec probe timed out after 30s",
-        }),
-        Some(status) if status.success() => json!({
-            "status": "ok",
-            "failure_reason": serde_json::Value::Null,
-            "message": "quota_ok",
-        }),
-        Some(_) => {
-            let combined = format!("{stdout_buf}\n{stderr_buf}");
-            let failure_reason = classify_session_failure(&combined);
-            let status = match failure_reason {
-                Some("rate_limited") => "rate_limited",
-                Some("auth") => "auth",
-                Some(_) => "error",
-                None => "unknown",
-            };
-            let message = match failure_reason {
-                Some("rate_limited") => "OAuth quota exhausted.".to_string(),
-                Some("auth") => "codex login required.".to_string(),
-                _ => truncate(combined.trim(), 400),
-            };
-            json!({
-                "status": status,
-                "failure_reason": failure_reason,
-                "message": message,
-            })
-        }
-    };
-
-    // Surface the verdict (status + failure_reason ONLY — never the raw
-    // codex stdout/stderr, which can echo tokens/prompt text) so splash
-    // reconnect issues are diagnosable from debug.log. The decision logic
-    // downstream (`decideFallback` in `codex-fallback-policy.js`) keys off
-    // exactly these two fields.
-    crate::debug_log(&format!(
-        "codex: probe_quota verdict — {}",
-        format_probe_verdict(
-            verdict.get("status").and_then(Value::as_str).unwrap_or("unknown"),
-            verdict.get("failure_reason").unwrap_or(&Value::Null),
-        )
-    ));
-
-    Ok(verdict)
-}
-
-/// Format a `probe_quota` verdict for the debug log.
-///
-/// Emits ONLY `status` + `failure_reason` — NEVER the raw codex
-/// stdout/stderr (which can echo OAuth tokens or prompt text). Pure /
-/// side-effect-free so it is unit-testable without spawning a subprocess.
-fn format_probe_verdict(status: &str, failure_reason: &Value) -> String {
-    let reason = match failure_reason {
-        Value::Null => "none".to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    format!("status={status} failure_reason={reason}")
-}
-
 /// Swap the codex CLI auth from chatgpt OAuth to a user-provided API key.
 ///
 /// Workflow:
@@ -2089,6 +2066,16 @@ pub fn swap_to_apikey(api_key: &str) -> Result<()> {
         ));
     }
 
+    login_with_api_key(key, None)?;
+    // Ensure subsequent JSON-RPC calls pick up the new auth.
+    stop_app_server();
+    crate::debug_log("codex: swap_to_apikey completed, app-server pool reset");
+    Ok(())
+}
+
+/// `codex login --with-api-key` (key on stdin) into `codex_home`
+/// (`None`: the user's own codex home).
+fn login_with_api_key(key: &str, codex_home: Option<&Path>) -> Result<()> {
     let bin = resolve_codex_binary()?;
     crate::debug_log("codex: invoking 'codex login --with-api-key'");
 
@@ -2098,6 +2085,9 @@ pub fn swap_to_apikey(api_key: &str) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     prepare_codex_cmd(&mut cmd);
+    if let Some(home) = codex_home {
+        cmd.env("CODEX_HOME", home);
+    }
 
     let mut child = cmd
         .spawn()
@@ -2124,18 +2114,13 @@ pub fn swap_to_apikey(api_key: &str) -> Result<()> {
             truncate(stderr.trim(), 200)
         ));
     }
-
-    // Ensure subsequent JSON-RPC calls pick up the new auth.
-    stop_app_server();
-    crate::debug_log("codex: swap_to_apikey completed, app-server pool reset");
     Ok(())
 }
 
 /// Restore codex CLI auth from the OAuth backup written by `swap_to_apikey`.
 /// Returns `Ok(true)` when the restore succeeded AND the codex CLI accepts
 /// the restored auth (re-init handshake passes); returns `Ok(false)` when
-/// no backup exists. Caller is expected to clear the
-/// `codex_auth_auto_fallback` flag only when this returns `true`.
+/// no backup exists (or the restored login is refused — rolled back).
 pub fn swap_to_oauth() -> Result<bool> {
     let auth_path = codex_auth_path()?;
     let backup_path = codex_auth_backup_path()?;
@@ -2197,82 +2182,35 @@ pub fn swap_to_oauth() -> Result<bool> {
     }
 }
 
-/// Check if the user has a valid Codex/OpenAI session.
-/// Tries to start the app-server and run `model/list` — if auth fails, returns
-/// a status indicating login is required.
-///
-/// On failure, the returned payload includes a structured `failure_reason`
-/// field (`"rate_limited" | "auth" | "network" | null`) so the JS splash
-/// bootstrap can react (e.g. auto-fallback to native API key on rate-limit).
+/// Check if the user has a valid Codex/OpenAI session: start the app-server
+/// and run `model/list` (local, never a model call). The plan's usage limit
+/// is not a session failure — it is read by `read_usage`.
 pub fn session_status() -> Result<Value> {
-    // First check: can we even find the binary?
-    let binary_ok = resolve_codex_binary().is_ok();
-    if !binary_ok {
+    if resolve_codex_binary().is_err() {
         return Ok(json!({
             "status": "no_binary",
             "logged_in": false,
-            "failure_reason": serde_json::Value::Null,
             "message": "Codex CLI not found. Reinstall Alfred Desktop or install manually: npm install -g @openai/codex"
         }));
     }
-
-    // Try to start app-server + initialize (this validates auth)
-    match get_or_start_app_server() {
-        Ok(()) => {
-            // App-server started — try model/list to confirm auth is valid
-            let model_check = with_app_server(|client| {
-                let id = client.send_request("model/list", json!({}))?;
-                client.recv_response(id, |_, _| {})
-            });
-            match model_check {
-                Ok(models) => {
-                    let model_count = models
-                        .get("models")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    Ok(json!({
-                        "status": "connected",
-                        "logged_in": true,
-                        "failure_reason": serde_json::Value::Null,
-                        "models_available": model_count
-                    }))
-                }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    let failure_reason = classify_session_failure(&err_str);
-                    let status = match failure_reason {
-                        Some("rate_limited") => "rate_limited",
-                        Some("auth") => "requires_login",
-                        _ => "error",
-                    };
-                    let message = match failure_reason {
-                        Some("rate_limited") => {
-                            "OAuth quota exhausted. Switch to API key or wait for reset.".to_string()
-                        }
-                        Some("auth") => {
-                            "OpenAI session expired or not found. Please log in.".to_string()
-                        }
-                        _ => err_str,
-                    };
-                    Ok(json!({
-                        "status": status,
-                        "logged_in": false,
-                        "failure_reason": failure_reason,
-                        "message": message
-                    }))
-                }
-            }
+    let model_check = get_or_start_app_server().and_then(|()| {
+        with_app_server(|client| {
+            let id = client.send_request("model/list", json!({}))?;
+            client.recv_response(id, |_, _| {})
+        })
+    });
+    match model_check {
+        Ok(models) => {
+            let model_count = models.get("models").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            Ok(json!({ "status": "connected", "logged_in": true, "models_available": model_count }))
         }
         Err(e) => {
             let err_str = e.to_string();
-            let failure_reason = classify_session_failure(&err_str);
-            Ok(json!({
-                "status": "error",
-                "logged_in": false,
-                "failure_reason": failure_reason,
-                "message": err_str
-            }))
+            let (status, message) = match classify_session_failure(&err_str) {
+                Some("auth") => ("requires_login", "OpenAI session expired or not found. Please log in.".to_string()),
+                _ => ("error", err_str),
+            };
+            Ok(json!({ "status": status, "logged_in": false, "message": message }))
         }
     }
 }
@@ -2596,14 +2534,49 @@ mod tests {
     }
 
     #[test]
-    fn map_rpc_error_rate_limited() {
+    fn map_rpc_error_usage_limit_is_its_own_run_fatal_code() {
         let err = json!({
             "code": -1,
-            "message": "rate limited",
+            "message": "You've hit your usage limit",
             "codexErrorInfo": "UsageLimitExceeded"
         });
-        let e = map_rpc_error(&err);
-        assert!(e.to_string().contains("codex_rate_limited"));
+        let e = map_rpc_error(&err).to_string();
+        assert!(e.starts_with("codex_usage_limit:"), "{e}");
+        assert_eq!(crate::llm_models::classify_llm_error(&e), crate::llm_models::LlmErrorClass::RunFatal);
+        // A plain HTTP 429 throttle stays a rate limit, not the plan limit.
+        let throttle = json!({
+            "code": -1,
+            "message": "slow down",
+            "codexErrorInfo": { "type": "HttpConnectionFailed", "httpStatusCode": 429 }
+        });
+        assert!(map_rpc_error(&throttle).to_string().starts_with("codex_rate_limited:http_429:"));
+    }
+
+    /// codex 0.179 v2 `TurnError` shapes (camelCase string / one-key object).
+    #[test]
+    fn map_rpc_error_reads_codex_v2_turn_error_shapes() {
+        let limit = json!({
+            "message": "You've hit your usage limit.",
+            "codexErrorInfo": "usageLimitExceeded",
+            "additionalDetails": null,
+            "misalignment": null
+        });
+        assert!(map_rpc_error(&limit).to_string().starts_with("codex_usage_limit:"));
+        let throttle = json!({
+            "message": "too many requests",
+            "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 429 } },
+            "additionalDetails": null
+        });
+        assert!(map_rpc_error(&throttle).to_string().starts_with("codex_rate_limited:http_429:"));
+        let bad_gateway = json!({
+            "message": "bad gateway",
+            "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 502 } }
+        });
+        assert!(map_rpc_error(&bad_gateway).to_string().starts_with("codex_http_failed:status=502:"));
+        let unauthorized = json!({ "message": "expired", "codexErrorInfo": "unauthorized" });
+        assert!(map_rpc_error(&unauthorized).to_string().starts_with("codex_unauthorized:"));
+        let none = json!({ "message": "boom", "codexErrorInfo": null, "code": -32603 });
+        assert_eq!(map_rpc_error(&none).to_string(), "codex_rpc_error:code=-32603:boom");
     }
 
     #[test]
@@ -2623,18 +2596,6 @@ mod tests {
         let e = map_rpc_error(&err);
         assert!(e.to_string().contains("codex_rpc_error"));
         assert!(e.to_string().contains("-32600"));
-    }
-
-    #[test]
-    fn classify_failure_rate_limited() {
-        assert_eq!(
-            classify_session_failure("codex_rate_limited:quota"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("codex_rate_limited:http_429:too many"),
-            Some("rate_limited")
-        );
     }
 
     #[test]
@@ -2672,55 +2633,6 @@ mod tests {
         assert_eq!(
             classify_session_failure("Account 'Connection 401' has no balance"),
             None
-        );
-    }
-
-    #[test]
-    fn classify_failure_codex_cli_rate_limit_stderr() {
-        // Exact stderr phrases printed by `codex exec` on quota exhaustion.
-        assert_eq!(
-            classify_session_failure("You've hit your usage limit for the day"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("error: usage limit reached, try again later"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("Upgrade to Pro for more usage"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("Please try again at 2026-05-14T18:00:00Z"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("Rate limit exceeded; back off"),
-            Some("rate_limited")
-        );
-        assert_eq!(
-            classify_session_failure("HTTP 429 Too Many Requests"),
-            Some("rate_limited")
-        );
-    }
-
-    #[test]
-    fn classify_failure_codex_cli_auth_stderr() {
-        assert_eq!(
-            classify_session_failure("Please run `codex login` to authenticate"),
-            Some("auth")
-        );
-        assert_eq!(
-            classify_session_failure("error: not logged in"),
-            Some("auth")
-        );
-        assert_eq!(
-            classify_session_failure("authentication required to call this endpoint"),
-            Some("auth")
-        );
-        assert_eq!(
-            classify_session_failure("response: 401 Unauthorized"),
-            Some("auth")
         );
     }
 
@@ -2984,7 +2896,12 @@ mod tests {
         assert!(analysis.contains(ALFRED_MCP_APPROVAL_OVERRIDE));
         assert!(!analysis.contains("web_search"));
         let synthesis = app_server_args(
-            SpawnProfile { mcp: McpTools::Only(&["check_coverage", "finalize_report"]), config: &[], interruptible: true },
+            SpawnProfile {
+                mcp: McpTools::Only(&["check_coverage", "finalize_report"]),
+                config: &[],
+                interruptible: true,
+                run_credential: true,
+            },
             "alfred",
             "d",
         )
@@ -3011,42 +2928,6 @@ mod tests {
             pool.narration_slot.lock().unwrap().is_none(),
             "narration slot must be None after stop_app_server"
         );
-    }
-
-    // ── probe_quota verdict logging (BUG-2) ──────────────────────────
-
-    #[test]
-    fn format_probe_verdict_emits_status_and_failure_reason_only() {
-        // A null failure_reason renders as "none" (the OK / no-binary path).
-        let ok = format_probe_verdict("ok", &Value::Null);
-        assert_eq!(ok, "status=ok failure_reason=none");
-
-        // A string failure_reason is emitted verbatim (rate_limited / auth).
-        let rate = format_probe_verdict("rate_limited", &json!("rate_limited"));
-        assert_eq!(rate, "status=rate_limited failure_reason=rate_limited");
-        let auth = format_probe_verdict("auth", &json!("auth"));
-        assert_eq!(auth, "status=auth failure_reason=auth");
-    }
-
-    #[test]
-    fn format_probe_verdict_never_leaks_raw_output() {
-        // The verdict line must NEVER contain raw codex stdout/stderr — which
-        // can echo OAuth tokens or prompt text (feedback_no_leak_tokens). The
-        // helper only ever receives status + failure_reason, so even if a
-        // caller fed it tainted strings the format string is fixed: there is
-        // no field that carries `message` or the combined output buffer.
-        let secret = "sk-LEAKED-TOKEN-abc123 prompt: do the thing";
-        let verdict = format_probe_verdict("error", &Value::Null);
-        assert!(
-            !verdict.contains(secret),
-            "verdict must not echo raw output"
-        );
-        assert!(
-            !verdict.contains("message"),
-            "verdict carries only status + failure_reason, never the message/raw buffer"
-        );
-        // Sanity: it is exactly the two sanctioned fields, nothing else.
-        assert_eq!(verdict, "status=error failure_reason=none");
     }
 
     // ── Stop reaches running turns (2026-12) ─────────────────────────

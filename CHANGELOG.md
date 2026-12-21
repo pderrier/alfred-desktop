@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.17
+
+**Required update.** Fixes v0.4.16, where Alfred showed "OpenAI / Codex not connected" and could not run analyses.
+
+### What's new
+
+- **Codex connection restored.** The newer Codex runtime shipped in v0.4.16 rejected a setting Alfred used to start it, so the app reported OpenAI as disconnected even though you were signed in. Alfred now uses the current setting.
+- **Analyses can use their tools again.** The newer Codex runtime needs a companion program to run Alfred's tools, and v0.4.16 did not include it. It is now bundled, and the build fails if it is ever missing.
+- **Uses your account's default model.** Alfred now picks the model your Codex account marks as default, and recognises newer GPT versions (such as GPT-6) instead of preferring an older GPT-5 model.
+
+### Compatibility
+
+- **Required.** v0.4.16 cannot run analyses with the Codex sign-in.
+- Privacy and authentication unchanged — your sign-in token is never sent to the server.
+
 ## v0.4.16
 
 **Required update.** Fixes analyses failing with "model is not supported when using Codex with a ChatGPT account".

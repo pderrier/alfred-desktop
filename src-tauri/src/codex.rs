@@ -435,7 +435,7 @@ impl AppServerClient {
             };
             cmd.args(["-c", &format!("mcp_servers.alfred-mcp.command='{self_binary}'")]);
             cmd.args(["-c", &format!("mcp_servers.alfred-mcp.args=[{tools_arg}]")]);
-            cmd.args(["-c", "mcp_servers.alfred-mcp.auto_approved=['*']"]);
+            cmd.args(["-c", ALFRED_MCP_APPROVAL_OVERRIDE]);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -865,6 +865,12 @@ where
     f(client)
 }
 
+/// `-c` override that auto-approves alfred-mcp tool calls. codex >= 0.17x
+/// rejects the legacy `auto_approved` key (app-server exits at spawn), so
+/// this MUST use `default_tools_approval_mode` (AppToolApproval::Approve).
+const ALFRED_MCP_APPROVAL_OVERRIDE: &str =
+    "mcp_servers.alfred-mcp.default_tools_approval_mode='approve'";
+
 /// Query model/list and pick the best available model.
 /// Preference order: explicit ALFRED_MODEL env > highest gpt-5.x > o3-mini > first available.
 fn resolve_best_model(client: &mut AppServerClient) -> Result<String> {
@@ -879,18 +885,36 @@ fn resolve_best_model(client: &mut AppServerClient) -> Result<String> {
     let id = client.send_request("model/list", json!({}))?;
     let resp = client.recv_response(id, |_, _| {})?;
 
-    let models: Vec<String> = resp
+    pick_model_from_list(&resp)
+}
+
+/// Pick the model from a `model/list` response. Codex's own `isDefault`
+/// entry wins (it reflects what the signed-in account can actually use);
+/// otherwise fall back to the version heuristic. Pure — unit-tested.
+fn pick_model_from_list(resp: &Value) -> Result<String> {
+    let entries: Vec<&Value> = resp
         .get("data")
         .or_else(|| resp.get("models"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|m| m.get("id").or(m.get("model")).and_then(|v| v.as_str()))
-                .map(String::from)
+                .filter(|m| !m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false))
                 .collect()
         })
         .unwrap_or_default();
+    let model_id = |m: &Value| -> Option<String> {
+        m.get("id").or(m.get("model")).and_then(|v| v.as_str()).map(String::from)
+    };
 
+    if let Some(default) = entries
+        .iter()
+        .find(|m| m.get("isDefault").and_then(|v| v.as_bool()).unwrap_or(false))
+        .and_then(|m| model_id(m))
+    {
+        return Ok(default);
+    }
+
+    let models: Vec<String> = entries.iter().filter_map(|m| model_id(m)).collect();
     if models.is_empty() {
         return Err(anyhow!("codex_no_models_available"));
     }
@@ -900,13 +924,12 @@ fn resolve_best_model(client: &mut AppServerClient) -> Result<String> {
     let mut best_score: i32 = -1;
 
     for model in &models {
-        let score = if model.starts_with("gpt-5") {
-            // gpt-5.4 > gpt-5.3 > gpt-5 etc.
-            let version: f32 = model
-                .strip_prefix("gpt-")
-                .and_then(|s| s.split('-').next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5.0);
+        let gpt_version: Option<f32> = model
+            .strip_prefix("gpt-")
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse().ok());
+        let score = if let Some(version) = gpt_version.filter(|v| *v >= 5.0) {
+            // gpt-6.3 > gpt-6 > gpt-5.6 > gpt-5 etc. (any major >= 5)
             (version * 10.0) as i32
         } else if model.starts_with("o4") {
             40
@@ -2156,6 +2179,53 @@ fn truncate(text: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Model selection + MCP approval override (v0.4.17 hotfix) ─────
+
+    #[test]
+    fn approval_override_uses_supported_codex_key() {
+        // codex 0.179 hard-fails app-server spawn on `auto_approved`.
+        assert!(!ALFRED_MCP_APPROVAL_OVERRIDE.contains("auto_approved"));
+        assert_eq!(
+            ALFRED_MCP_APPROVAL_OVERRIDE,
+            "mcp_servers.alfred-mcp.default_tools_approval_mode='approve'"
+        );
+    }
+
+    #[test]
+    fn pick_model_prefers_codex_default_entry() {
+        // Real codex 0.179 model/list shape (2026-12-21).
+        let resp = json!({"data": [
+            {"id": "gpt-6.2-astra", "hidden": false, "isDefault": false},
+            {"id": "gpt-6.3-astra", "hidden": false, "isDefault": true},
+            {"id": "gpt-5.6-luna", "hidden": false, "isDefault": false}
+        ]});
+        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn pick_model_ignores_hidden_default() {
+        let resp = json!({"data": [
+            {"id": "gpt-7-secret", "hidden": true, "isDefault": true},
+            {"id": "gpt-5.6-luna", "isDefault": false},
+            {"id": "gpt-6.1-terra", "isDefault": false}
+        ]});
+        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6.1-terra");
+    }
+
+    #[test]
+    fn pick_model_heuristic_ranks_gpt6_above_gpt5() {
+        let resp = json!({"data": [
+            {"id": "gpt-5.6-luna"}, {"id": "o3-mini"},
+            {"id": "gpt-6-sol"}, {"id": "gpt-4.1"}
+        ]});
+        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6-sol");
+    }
+
+    #[test]
+    fn pick_model_empty_list_errors() {
+        assert!(pick_model_from_list(&json!({"data": []})).is_err());
+    }
 
     // ── Bundled codex path resolution (MAC-1) ────────────────────────
 

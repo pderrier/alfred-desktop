@@ -106,6 +106,18 @@ if (-not $NativeBin) {
 Copy-Item $NativeBin -Destination $OutDir
 Write-Host "codex.exe OK ($NativeBin)" -ForegroundColor Green
 
+# codex >= 0.17x runs every tool call (incl. MCP) through a sibling
+# `codex-code-mode-host.exe`, resolved next to codex.exe. Without it every
+# alfred-mcp tool call fails ("host executable was not found") and analyses
+# produce nothing (v0.4.16 regression). Fail the build rather than ship it.
+$HostBin = JP (Split-Path $NativeBin -Parent) "codex-code-mode-host.exe"
+if (Test-Path $HostBin) {
+    Copy-Item $HostBin -Destination $OutDir
+    Write-Host "codex-code-mode-host.exe OK ($HostBin)" -ForegroundColor Green
+} elseif ((Split-Path (Split-Path $NativeBin -Parent) -Leaf) -eq "bin") {
+    throw "codex-code-mode-host.exe missing next to $NativeBin (required by codex >= 0.17x)"
+}
+
 # Copy rg.exe. New layout: codex-path/rg.exe. Legacy: path/rg.exe.
 $RgBin = $null
 if ($TripleDir) {

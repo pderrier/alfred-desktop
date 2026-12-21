@@ -107,6 +107,21 @@ cp "$NATIVE_BIN" "$OUT_DIR/codex"
 chmod +x "$OUT_DIR/codex"
 echo "codex binary OK ($NATIVE_BIN)"
 
+# codex >= 0.17x runs every tool call (incl. MCP) through a sibling
+# `codex-code-mode-host`, resolved next to the codex binary. Without it every
+# alfred-mcp tool call fails and analyses produce nothing (v0.4.16
+# regression). Fail the build rather than ship it.
+HOST_BIN="$(dirname "$NATIVE_BIN")/codex-code-mode-host"
+if [ -f "$HOST_BIN" ]; then
+    cp "$HOST_BIN" "$OUT_DIR/codex-code-mode-host"
+    chmod +x "$OUT_DIR/codex-code-mode-host"
+    echo "codex-code-mode-host OK ($HOST_BIN)"
+elif [ "$(basename "$(dirname "$NATIVE_BIN")")" = "bin" ]; then
+    echo "ERROR: codex-code-mode-host missing next to $NATIVE_BIN (required by codex >= 0.17x)"
+    rm -rf "$STAGE_DIR"
+    exit 1
+fi
+
 # Copy rg — new layout `codex-path/rg`, legacy `path/rg`
 RG_BIN="$VENDOR_DIR/codex-path/rg"
 if [ ! -f "$RG_BIN" ]; then

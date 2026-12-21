@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.4.18
+
+**Optional update.** Sign in with your ChatGPT account directly, cleaner account list, and several fixes.
+
+### What's new
+
+- **Sign in with ChatGPT (native mode).** In Settings, native mode can now use your ChatGPT plan through Alfred's own connection ("Se connecter avec ChatGPT"), without going through Codex. Alfred then appears as its own app in your ChatGPT usage settings, where you can set a weekly limit for it. Your sign-in tokens are stored encrypted, with the key kept in your system's keychain. The API-key option is still available.
+- **Finary archived accounts hidden.** The "Compte historique archivé" accounts Finary keeps after a bank reconnection no longer count in your totals, your analyses or the cash-account assistant. You can also hide or restore any account from the account list ("Masquer ce compte" / "Réafficher").
+- **Deleted positions ignored.** Empty "Position supprimée" rows from Finary no longer appear in your analyses.
+- **Watchlist confirmation works again.** Confirming your curated watchlist during a run no longer fails with an error.
+- **Cash accounts remembered at 0 €.** A cash account you linked to an investment account (e.g. PEA-PME) stays linked even when its balance is 0 €, so the assistant no longer asks again.
+- **Accurate live progress.** The live counter now reflects completed lines instead of staying at "0 on N", and raw technical labels ("tokens:…") no longer appear.
+
+### Compatibility
+
+- **Optional.** No change to existing analyses; Codex sign-in keeps working as before.
+- Privacy unchanged — your sign-in tokens never leave your computer except to OpenAI.
+
 ## v0.4.17
 
 **Required update.** Fixes v0.4.16, where Alfred showed "OpenAI / Codex not connected" and could not run analyses.

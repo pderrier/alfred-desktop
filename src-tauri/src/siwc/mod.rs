@@ -474,7 +474,7 @@ pub(crate) mod test_support {
                 "issuer": "https://auth.openai.com",
                 "revocation_endpoint": format!("{}/api/accounts/oauth/revoke", req.header("Host").map(|h| format!("http://{h}")).unwrap_or_default()),
             })),
-            "/api/accounts/oauth/revoke" => MockResponse { status: 200, content_type: "application/json", body: String::new() },
+            "/api/accounts/oauth/revoke" => MockResponse { status: 200, content_type: "application/json", body: String::new(), headers: Vec::new() },
             _ => MockResponse::json(404, json!({"error": "not_found"})),
         })
     }

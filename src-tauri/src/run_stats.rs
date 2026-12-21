@@ -23,10 +23,6 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
     let mut lines_analyzed = 0u32;
     let mut validation_passes = 0u32;
     let mut validation_failures = 0u32;
-    let mut deep_news_persisted = 0u32;
-    let mut deep_news_banned = 0u32;
-    let mut fundamentals_persisted = 0u32;
-    let mut insights_persisted = 0u32;
     let mut web_searches = 0u32;
     let mut reasoning_steps = 0u32;
     let mut total_progress_events = 0u32;
@@ -37,6 +33,8 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
     let mut tokens = TokenTally::default();
     let mut token_updates = 0u32;
     let mut last_rate_limit_pct = 0u64;
+    let mut calls = CallTally::default();
+    let mut memory_writes = MemoryWriteTally::default();
 
     for line in content.lines() {
         let line = line.trim();
@@ -74,11 +72,6 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
                 if status == "repairing" {
                     validation_failures += 1;
                 }
-                // Count tool calls from progress text (Codex + native patterns)
-                if progress.contains("persisting fundamentals") || progress.contains("persist_extracted_fundamentals") { fundamentals_persisted += 1; }
-                if progress.contains("sharing insights") || progress.contains("persist_shared_insights") { insights_persisted += 1; }
-                if progress.contains("caching deep news") || progress.contains("persist_deep_news") { deep_news_persisted += 1; }
-                if progress.contains("banning noise") || progress.contains("ban_deep_news") { deep_news_banned += 1; }
                 // Count activity from streaming progress
                 if progress.contains("searching:") || progress.contains("web search") || progress.contains("searching the web") { web_searches += 1; }
                 if progress.contains("analyzing data") || progress.contains("evaluating") || progress.contains("assessing") || progress.contains("thinking:") {
@@ -87,8 +80,11 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
             }
             "token_usage" => {
                 tokens.add(&event);
+                calls.add_call(&event);
                 token_updates += 1;
             }
+            LLM_RETRY_EVENT => calls.add_retry(&event),
+            MEMORY_WRITE_EVENT => memory_writes.add(&event),
             "rate_limit" => {
                 let pct = event.get("used_pct").and_then(|v| v.as_str())
                     .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -108,18 +104,16 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
                 validation_failures * 100 / (validation_passes + validation_failures)
             } else { 0 },
         },
-        "collective_memory": {
-            "deep_news_persisted": deep_news_persisted,
-            "deep_news_banned": deep_news_banned,
-            "fundamentals_persisted": fundamentals_persisted,
-            "insights_persisted": insights_persisted,
-        },
+        "collective_memory": memory_writes.summary(),
         "codex_activity": {
             "web_searches": web_searches,
             "reasoning_steps": reasoning_steps,
             "total_progress_events": total_progress_events,
         },
         "token_usage": tokens.summary(token_updates, last_rate_limit_pct),
+        "llm_retries": calls.retries_summary(),
+        "per_line": calls.per_line_summary(),
+        "synthesis_llm": calls.synthesis_summary(),
         "llm_engine": tokens.engine(),
         "narration_tokens": tokens.narration.summary(),
         "signals": signals,
@@ -135,15 +129,22 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
 /// `mode` of run-narration token events (see `NarrationTally`).
 pub const NARRATION_MODE: &str = "narration";
 
-/// JSONL progress event for a telemetry label (`tokens:` / `rate_limit:`),
-/// read back by `aggregate_from_progress_file`. `mode` tells the aggregator
-/// how to total: `native` = one event per call (summed), `codex` =
-/// cumulative per app-server thread (`stream`; max per stream, summed across
-/// streams), `narration` = run-narration toasts (separate bucket).
-/// `auth_kind` / `model` record the engine that served it.
-pub fn telemetry_progress_event(label: &str, mode: &str) -> Value {
-    match crate::llm_backend::TokenTelemetry::parse(label) {
-        Some(t) => json!({
+/// Progress-event type of one retried LLM request (`retry:` label).
+pub const LLM_RETRY_EVENT: &str = "llm_retry";
+
+/// Pseudo-ticker of the native synthesis call in telemetry events.
+pub const SYNTHESIS_LINE: &str = "__synthesis__";
+
+/// JSONL progress event for a telemetry label (`tokens:` / `retry:` /
+/// `rate_limit:`), read back by `aggregate_from_progress_file`. `mode` tells
+/// the aggregator how to total: `native` = one event per call (summed),
+/// `codex` = cumulative per app-server thread (`stream`; max per stream,
+/// summed across streams), `narration` = run-narration toasts (separate
+/// bucket). `line` (native only) is the ticker the call analysed, or
+/// `SYNTHESIS_LINE`; `auth_kind` / `model` record the engine that served it.
+pub fn telemetry_progress_event(label: &str, mode: &str, line: Option<&str>) -> Value {
+    let mut event = if let Some(t) = crate::llm_backend::TokenTelemetry::parse(label) {
+        json!({
             "type": "token_usage",
             "mode": mode,
             "total": t.total,
@@ -152,23 +153,162 @@ pub fn telemetry_progress_event(label: &str, mode: &str) -> Value {
             "stream": t.stream,
             "auth_kind": t.auth_kind,
             "model": t.model,
-        }),
-        None => json!({
+        })
+    } else if let Some(reason) = crate::llm_backend::parse_retry_label(label) {
+        json!({ "type": LLM_RETRY_EVENT, "mode": mode, "reason": reason })
+    } else {
+        json!({
             "type": "rate_limit",
             "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-        }),
+        })
+    };
+    if let Some(line) = line.filter(|l| !l.is_empty()) {
+        event["ticker"] = json!(line);
     }
+    event
 }
 
 /// Append a telemetry label of `run_id` to its progress JSONL
 /// (`<data_dir>/runtime-state/<run_id>_mcp_progress.jsonl`). Best-effort:
 /// statistics never fail a run.
 pub fn append_telemetry_event(data_dir: &std::path::Path, run_id: &str, label: &str, mode: &str) {
+    write_telemetry_event(data_dir, run_id, &telemetry_progress_event(label, mode, None));
+}
+
+/// `append_telemetry_event` for a call made for one line (native per-line
+/// analysis) or the synthesis (`SYNTHESIS_LINE`): feeds `per_line` /
+/// `synthesis_llm`.
+pub fn append_line_telemetry_event(data_dir: &std::path::Path, run_id: &str, line: &str, label: &str, mode: &str) {
+    write_telemetry_event(data_dir, run_id, &telemetry_progress_event(label, mode, Some(line)));
+}
+
+fn write_telemetry_event(data_dir: &std::path::Path, run_id: &str, event: &Value) {
     use std::io::Write;
     let path = data_dir.join("runtime-state").join(format!("{run_id}_mcp_progress.jsonl"));
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let event = telemetry_progress_event(label, mode);
-        let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+        let _ = writeln!(file, "{}", serde_json::to_string(event).unwrap_or_default());
+    }
+}
+
+// ── Collective-memory writes ──
+
+/// Progress-event type of one collective-memory write to the Alfred API
+/// (`kind` = `deep_news` | `deep_news_ban` | `fundamentals` | `insights`,
+/// `ok` = the server stored it). Written by the `persist_*` / `ban_*` MCP
+/// tools AFTER the request, so the run statistics count what the server
+/// actually accepted — not attempts.
+pub const MEMORY_WRITE_EVENT: &str = "memory_write";
+
+pub fn memory_write_event(kind: &str, ticker: &str, ok: bool) -> Value {
+    json!({ "type": MEMORY_WRITE_EVENT, "kind": kind, "ticker": ticker, "ok": ok })
+}
+
+#[derive(Default)]
+struct MemoryWriteTally {
+    stored: std::collections::BTreeMap<String, u32>,
+    failed: std::collections::BTreeMap<String, u32>,
+}
+
+impl MemoryWriteTally {
+    fn add(&mut self, event: &Value) {
+        let kind = event.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let ok = event.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let bucket = if ok { &mut self.stored } else { &mut self.failed };
+        *bucket.entry(kind).or_insert(0) += 1;
+    }
+
+    fn summary(&self) -> Value {
+        let stored = |k: &str| self.stored.get(k).copied().unwrap_or(0);
+        json!({
+            "deep_news_persisted": stored("deep_news"),
+            "deep_news_banned": stored("deep_news_ban"),
+            "fundamentals_persisted": stored("fundamentals"),
+            "insights_persisted": stored("insights"),
+            "failed_writes": self.failed.values().sum::<u32>(),
+            "failed_by_kind": self.failed,
+        })
+    }
+}
+
+// ── LLM calls and retries ──
+//
+// One native `token_usage` event = one completed model response, so the
+// per-line count includes validation retries and tool rounds. Codex batches
+// run many lines on one app-server thread: their usage cannot be split per
+// line and only feeds `token_usage` (`codex_threads`).
+
+#[derive(Default, Clone, Copy)]
+struct LineCalls {
+    llm_calls: u32,
+    retries: u32,
+    tokens: Counts,
+}
+
+impl LineCalls {
+    fn summary(&self) -> Value {
+        json!({
+            "llm_calls": self.llm_calls,
+            "retries": self.retries,
+            "total_tokens": self.tokens.total,
+            "input_tokens": self.tokens.input,
+            "output_tokens": self.tokens.output,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CallTally {
+    by_line: std::collections::BTreeMap<String, LineCalls>,
+    retries_by_reason: std::collections::BTreeMap<String, u32>,
+}
+
+impl CallTally {
+    fn line_of(event: &Value) -> Option<String> {
+        let mode = event.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        if mode == NARRATION_MODE {
+            return None;
+        }
+        event.get("ticker").and_then(|v| v.as_str()).filter(|t| !t.is_empty()).map(str::to_string)
+    }
+
+    fn add_call(&mut self, event: &Value) {
+        if let Some(line) = Self::line_of(event) {
+            let entry = self.by_line.entry(line).or_default();
+            entry.llm_calls += 1;
+            entry.tokens.add(Counts::of(event));
+        }
+    }
+
+    fn add_retry(&mut self, event: &Value) {
+        if event.get("mode").and_then(|v| v.as_str()) == Some(NARRATION_MODE) {
+            return;
+        }
+        let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        *self.retries_by_reason.entry(reason).or_insert(0) += 1;
+        if let Some(line) = Self::line_of(event) {
+            self.by_line.entry(line).or_default().retries += 1;
+        }
+    }
+
+    fn retries_summary(&self) -> Value {
+        json!({
+            "total": self.retries_by_reason.values().sum::<u32>(),
+            "by_reason": self.retries_by_reason,
+        })
+    }
+
+    fn per_line_summary(&self) -> Value {
+        let map: serde_json::Map<String, Value> = self
+            .by_line
+            .iter()
+            .filter(|(line, _)| line.as_str() != SYNTHESIS_LINE)
+            .map(|(line, calls)| (line.clone(), calls.summary()))
+            .collect();
+        Value::Object(map)
+    }
+
+    fn synthesis_summary(&self) -> Value {
+        self.by_line.get(SYNTHESIS_LINE).map(LineCalls::summary).unwrap_or(Value::Null)
     }
 }
 
@@ -395,4 +535,96 @@ pub fn collect_and_persist(run_id: &str, data_dir: &str) {
         stats.get("codex_activity").and_then(|v| v.get("web_searches")).and_then(|v| v.as_u64()).unwrap_or(0),
     ));
     persist_to_run_state(run_id, &stats);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_events(events: &[Value]) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "alfred-run-stats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("runtime-state")).unwrap();
+        let body: String = events.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(dir.join("runtime-state").join("r1_mcp_progress.jsonl"), body).unwrap();
+        (dir, "r1".to_string())
+    }
+
+    fn tokens(total: u64) -> String {
+        crate::llm_backend::TokenTelemetry {
+            total, input: total - 100, output: 100, stream: String::new(),
+            auth_kind: "siwc".into(), model: "gpt-6.2-sol".into(),
+        }
+        .label()
+    }
+
+    #[test]
+    fn native_calls_and_retries_are_counted_per_line() {
+        let ev = |line: &str, label: &str| telemetry_progress_event(label, "native", Some(line));
+        let (dir, run) = write_events(&[
+            // ASML: first answer rejected, second accepted, one 429 retry.
+            ev("ASML", &tokens(9000)),
+            ev("ASML", &crate::llm_backend::retry_label("status_429")),
+            ev("ASML", &tokens(9500)),
+            ev("MC", &tokens(8000)),
+            ev(SYNTHESIS_LINE, &tokens(30000)),
+            telemetry_progress_event(&tokens(700), NARRATION_MODE, None),
+            telemetry_progress_event(&crate::llm_backend::retry_label("status_503"), NARRATION_MODE, None),
+        ]);
+        let stats = aggregate_from_progress_file(dir.to_str().unwrap(), &run);
+        assert_eq!(stats["per_line"]["ASML"]["llm_calls"], json!(2));
+        assert_eq!(stats["per_line"]["ASML"]["retries"], json!(1));
+        assert_eq!(stats["per_line"]["ASML"]["total_tokens"], json!(18500));
+        assert_eq!(stats["per_line"]["MC"]["llm_calls"], json!(1));
+        assert!(stats["per_line"].get(SYNTHESIS_LINE).is_none(), "synthesis is not a line");
+        assert_eq!(stats["synthesis_llm"]["llm_calls"], json!(1));
+        assert_eq!(stats["llm_retries"], json!({"total": 1, "by_reason": {"status_429": 1}}), "narration retries excluded");
+        assert_eq!(stats["token_usage"]["total_tokens"], json!(9000 + 9500 + 8000 + 30000), "every attempt and the synthesis counted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collective_memory_counts_only_writes_the_server_stored() {
+        let progress = |text: &str| json!({"type": "line_progress", "ticker": "MC", "status": "analyzing", "progress": text});
+        let (dir, run) = write_events(&[
+            // Live progress labels are not writes.
+            progress("sharing insights\u{2026}"),
+            progress("caching deep news\u{2026}"),
+            memory_write_event("insights", "MC", true),
+            memory_write_event("deep_news", "MC", true),
+            memory_write_event("insights", "ASML", false),
+            memory_write_event("fundamentals", "ASML", false),
+            memory_write_event("deep_news_ban", "MC", true),
+        ]);
+        let stats = aggregate_from_progress_file(dir.to_str().unwrap(), &run);
+        assert_eq!(
+            stats["collective_memory"],
+            json!({
+                "deep_news_persisted": 1,
+                "deep_news_banned": 1,
+                "fundamentals_persisted": 0,
+                "insights_persisted": 1,
+                "failed_writes": 2,
+                "failed_by_kind": {"fundamentals": 1, "insights": 1},
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_thread_usage_stays_out_of_per_line() {
+        let label = crate::llm_backend::TokenTelemetry {
+            total: 5000, input: 4900, output: 100, stream: "thr1".into(),
+            auth_kind: "codex-oauth".into(), model: "gpt-6.3-astra".into(),
+        }
+        .label();
+        let (dir, run) = write_events(&[telemetry_progress_event(&label, "codex", None)]);
+        let stats = aggregate_from_progress_file(dir.to_str().unwrap(), &run);
+        assert_eq!(stats["per_line"], json!({}));
+        assert_eq!(stats["token_usage"]["codex_total_tokens"], json!(5000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

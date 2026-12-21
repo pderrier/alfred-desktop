@@ -30,13 +30,16 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::llm_backend::ProgressFn;
+use crate::llm_backend::{ProgressFn, ToolScope};
 use crate::llm_models::CatalogEntry;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
-const MAX_TOOL_ROUNDS: usize = 30;
 const MAX_RETRIES: usize = 4;
 const RETRY_BASE_MS: u64 = 500;
+/// Longest `Retry-After` honoured: a longer (or unparseable-but-huge) hint
+/// falls back to this, so one throttled call can never stall a line for
+/// minutes. The call's deadline still bounds every wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_TIMEOUT_SECS: u64 = 30;
 const ERROR_BODY_MAX_CHARS: usize = 600;
 
@@ -330,16 +333,21 @@ fn data_dir() -> PathBuf {
 
 // ── Tool definitions (Responses API format) ───────────────────────
 
-fn build_tools(web_search: bool) -> Vec<Value> {
-    let mut tools: Vec<Value> = crate::mcp_server::tool_definitions_openai()
-        .into_iter()
-        .map(|t| json!({
-            "type": "function",
-            "name": t.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
-            "description": t.get("description").and_then(|v| v.as_str()).unwrap_or_default(),
-            "parameters": t.get("parameters").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
-        }))
-        .collect();
+/// Tools offered to the model: the alfred-mcp function tools only for
+/// `ToolScope::McpTools`; the hosted web search whenever it is allowed.
+pub(crate) fn build_tools(scope: ToolScope, web_search: bool) -> Vec<Value> {
+    let mut tools: Vec<Value> = match scope {
+        ToolScope::McpTools => crate::mcp_server::tool_definitions_openai()
+            .into_iter()
+            .map(|t| json!({
+                "type": "function",
+                "name": t.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
+                "description": t.get("description").and_then(|v| v.as_str()).unwrap_or_default(),
+                "parameters": t.get("parameters").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
+            }))
+            .collect(),
+        ToolScope::WebSearchOnly => Vec::new(),
+    };
     if web_search {
         // Native web search — model decides when to search
         tools.push(json!({"type": "web_search_preview"}));
@@ -499,6 +507,12 @@ fn mentions_web_search(param: &str, message: &str) -> bool {
 pub(crate) fn classify_responses_error(kind: AuthKind, status: u16, body: &str) -> HttpErrorAction {
     let generic = || format!("openai_api_error:{status}:{}", truncate(body));
     if kind == AuthKind::ApiKey {
+        // `insufficient_quota` (429) is the account's billing quota, not a
+        // throttle: retrying cannot succeed — same stance as the ChatGPT
+        // plan usage limit.
+        if status == 429 && error_fields(body).0 == "insufficient_quota" {
+            return HttpErrorAction::Fail(format!("openai_insufficient_quota:{}", error_fields(body).2));
+        }
         return if status == 429 || status >= 500 {
             HttpErrorAction::Retry(generic())
         } else {
@@ -549,6 +563,7 @@ pub fn run_prompt(
     timeout_ms: u64,
     on_progress: Option<ProgressFn>,
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+    scope: ToolScope,
 ) -> Result<Value> {
     let auth = resolve_native_auth()?;
     // Same model fallback as the codex path: a refused model is marked
@@ -559,7 +574,7 @@ pub fn run_prompt(
         |_| select_model(&auth),
         |_, model| {
             let model = model.unwrap_or(crate::llm_models::LAST_RESORT_API_MODEL);
-            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth)
+            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth, scope)
         },
     )
 }
@@ -739,6 +754,7 @@ fn run_prompt_with_model(
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
     model: &str,
     auth: &NativeAuth,
+    scope: ToolScope,
 ) -> Result<Value> {
     let kind = auth.kind();
     if let Some(ctx) = artifacts {
@@ -746,7 +762,8 @@ fn run_prompt_with_model(
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut web_search = !(kind == AuthKind::ChatGpt && CHATGPT_WEB_SEARCH_REJECTED.load(Ordering::SeqCst));
-    let mut tools = build_tools(web_search);
+    let mut tools = build_tools(scope, web_search);
+    let max_rounds = scope.max_rounds();
 
     crate::debug_log(&format!(
         "openai_client: responses api, auth={} model={model} tools={} timeout={timeout_ms}ms",
@@ -758,11 +775,6 @@ fn run_prompt_with_model(
     let mut round = 0;
     loop {
         round += 1;
-        if round > MAX_TOOL_ROUNDS {
-            return Err(anyhow!(
-                "openai_client:max_tool_rounds_exceeded:{MAX_TOOL_ROUNDS}"
-            ));
-        }
         if Instant::now() > deadline {
             return Err(anyhow!("openai_client:timeout_exceeded:{timeout_ms}ms"));
         }
@@ -781,7 +793,7 @@ fn run_prompt_with_model(
                 ));
                 CHATGPT_WEB_SEARCH_REJECTED.store(true, Ordering::SeqCst);
                 web_search = false;
-                tools = build_tools(false);
+                tools = build_tools(scope, false);
                 round -= 1;
                 continue;
             }
@@ -807,6 +819,16 @@ fn run_prompt_with_model(
             return Ok(final_value(&final_text, artifacts));
         }
 
+        // Another round would resend the whole conversation (under the
+        // ChatGPT plan's store:false) — stop before running the tools when
+        // the scope allows no further round.
+        if round >= max_rounds {
+            let names: Vec<&str> = function_calls.iter().map(|(_, name, _)| name.as_str()).collect();
+            return Err(anyhow!(
+                "openai_client:max_tool_rounds_exceeded:{max_rounds}:{}",
+                names.join(",")
+            ));
+        }
         let tool_outputs = execute_tool_calls(&function_calls, round, on_progress, artifacts);
         conversation.record_round(streamed.response_id, &streamed.output_items, tool_outputs);
     }
@@ -865,7 +887,14 @@ pub(crate) enum StreamFailure {
     Fatal(String),
 }
 
-fn record_retry(artifacts: Option<&crate::agentos_artifacts::ArtifactContext>, attempt: usize, reason: &str) {
+/// Record a retried attempt: in the artifacts trail and as a `retry:<reason>`
+/// telemetry label, counted per run (and per line) by `run_stats`.
+fn record_retry(
+    artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+    on_progress: &Option<ProgressFn>,
+    attempt: usize,
+    reason: &str,
+) {
     if let Some(ctx) = artifacts {
         crate::agentos_artifacts::record_decision(
             ctx,
@@ -875,6 +904,33 @@ fn record_retry(artifacts: Option<&crate::agentos_artifacts::ArtifactContext>, a
             None,
             None,
         );
+    }
+    if let Some(cb) = on_progress {
+        cb(0, 0, &crate::llm_backend::retry_label(reason));
+    }
+}
+
+/// Server-requested wait before retrying a throttled request:
+/// `retry-after-ms` (OpenAI, milliseconds) first, else `Retry-After` in
+/// seconds (possibly fractional). An HTTP-date form is not used by these
+/// routes and yields `None` (local backoff applies).
+pub(crate) fn parse_retry_after(retry_after_ms: Option<&str>, retry_after: Option<&str>) -> Option<Duration> {
+    let positive = |v: f64| v.is_finite() && v >= 0.0;
+    if let Some(ms) = retry_after_ms.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| positive(*v)) {
+        return Some(Duration::from_secs_f64(ms / 1000.0));
+    }
+    retry_after
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| positive(*v))
+        .map(Duration::from_secs_f64)
+}
+
+/// Wait before retry number `attempt` (>= 1): the server's hint capped at
+/// `MAX_RETRY_AFTER`, else exponential backoff from `RETRY_BASE_MS`.
+pub(crate) fn retry_delay(attempt: usize, server_wait: Option<Duration>) -> Duration {
+    match server_wait {
+        Some(wait) => wait.min(MAX_RETRY_AFTER),
+        None => Duration::from_millis(RETRY_BASE_MS * (1u64 << attempt.min(4))),
     }
 }
 
@@ -895,14 +951,23 @@ fn call_responses_streamed(
     let mut refreshed = false;
 
     let mut last_err = None;
+    // Wait requested by the server for the next attempt (`Retry-After`).
+    let mut retry_after: Option<Duration> = None;
     for attempt in 0..MAX_RETRIES {
         if Instant::now() > deadline {
             break;
         }
         if attempt > 0 {
-            let delay = RETRY_BASE_MS * (1u64 << attempt.min(4));
-            std::thread::sleep(Duration::from_millis(delay));
-            crate::debug_log(&format!("openai_client: retry {attempt}/{MAX_RETRIES}"));
+            let delay = retry_delay(attempt, retry_after.take());
+            if Instant::now() + delay >= deadline {
+                crate::debug_log(&format!(
+                    "openai_client: retry {attempt}/{MAX_RETRIES} would wait {}ms past the call deadline — giving up",
+                    delay.as_millis()
+                ));
+                break;
+            }
+            std::thread::sleep(delay);
+            crate::debug_log(&format!("openai_client: retry {attempt}/{MAX_RETRIES} after {}ms", delay.as_millis()));
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -918,10 +983,12 @@ fn call_responses_streamed(
         {
             Ok(r) => r,
             Err(ureq::Error::Status(status, resp)) => {
+                let server_wait = parse_retry_after(resp.header("retry-after-ms"), resp.header("retry-after"));
                 let err_body = resp.into_string().unwrap_or_default();
                 match classify_responses_error(kind, status, &err_body) {
                     HttpErrorAction::Retry(msg) => {
-                        record_retry(artifacts, attempt, &format!("status_{status}"));
+                        record_retry(artifacts, on_progress, attempt, &format!("status_{status}"));
+                        retry_after = server_wait;
                         last_err = Some(anyhow!(msg));
                         continue;
                     }
@@ -940,7 +1007,7 @@ fn call_responses_streamed(
                 }
             }
             Err(e) => {
-                record_retry(artifacts, attempt, &e.to_string());
+                record_retry(artifacts, on_progress, attempt, "transport");
                 last_err = Some(anyhow!("openai_api_request_failed:{e}"));
                 continue;
             }
@@ -949,7 +1016,7 @@ fn call_responses_streamed(
         match parse_response_stream(BufReader::new(resp.into_reader()), kind, on_progress) {
             Ok(streamed) => return Ok(streamed),
             Err(StreamFailure::Retryable(msg)) => {
-                record_retry(artifacts, attempt, &msg);
+                record_retry(artifacts, on_progress, attempt, "stream");
                 last_err = Some(anyhow!(msg));
             }
             Err(StreamFailure::Fatal(msg)) => return Err(RoundError::Failed(anyhow!(msg))),
@@ -1508,7 +1575,7 @@ mod tests {
             call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None),
             Err(RoundError::WebSearchRejected(_))
         ));
-        assert_eq!(build_tools(false).iter().filter(|t| t["type"] == "web_search_preview").count(), 0);
+        assert_eq!(build_tools(ToolScope::McpTools, false).iter().filter(|t| t["type"] == "web_search_preview").count(), 0);
     }
 
     #[test]
@@ -1540,5 +1607,133 @@ mod tests {
         let entries = list_catalog(&auth).unwrap();
         assert_eq!(entries[0].id, "gpt-6.2-sol");
         assert!(server.requests().iter().all(|r| r.method == "GET" && r.path() == "/models"), "listing is never a model call");
+    }
+
+    // ── Line-call tool scope, Retry-After, retry telemetry ──────────────
+
+    /// Collects the labels a call reports through its progress callback.
+    fn label_sink() -> (Option<ProgressFn>, std::sync::Arc<Mutex<Vec<String>>>) {
+        let labels = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = labels.clone();
+        let cb: ProgressFn = Box::new(move |_, _, label| sink.lock().unwrap().push(label.to_string()));
+        (Some(cb), labels)
+    }
+
+    #[test]
+    fn line_calls_offer_only_the_web_search_tool() {
+        assert_eq!(build_tools(ToolScope::WebSearchOnly, true), vec![json!({"type": "web_search_preview"})]);
+        assert!(build_tools(ToolScope::WebSearchOnly, false).is_empty());
+        let mcp = build_tools(ToolScope::McpTools, true);
+        assert!(mcp.iter().filter(|t| t["type"] == "function").count() > 5, "MCP scope keeps the function tools");
+        assert_eq!(ToolScope::WebSearchOnly.max_rounds(), 1);
+    }
+
+    fn scripted_native_auth(base: &str) -> NativeAuth {
+        NativeAuth { source: Box::new(scripted()), base: base.to_string() }
+    }
+
+    #[test]
+    fn web_search_only_call_is_one_request_with_no_function_tool() {
+        let message = json!([{"type": "message", "content": [{"type": "output_text", "text": "{\"line_id\": \"position:MC\"}"}]}]);
+        let server = MockServer::start(move |_| MockResponse::sse(&[completed(message.clone())]));
+        let auth = scripted_native_auth(&server.base);
+        let out = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly).unwrap();
+        assert_eq!(out["line_id"], json!("position:MC"));
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        let body = reqs[0].json();
+        assert_siwc_compliant(&body);
+        assert_eq!(body["tools"], json!([{"type": "web_search_preview"}]), "no MCP schema resent with the line prompt");
+    }
+
+    #[test]
+    fn web_search_only_call_never_runs_a_second_round() {
+        let call = json!([{"type": "function_call", "call_id": "c1", "name": "get_run_context", "arguments": "{}"}]);
+        let server = MockServer::start(move |_| MockResponse::sse(&[completed(call.clone())]));
+        let auth = scripted_native_auth(&server.base);
+        let err = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("openai_client:max_tool_rounds_exceeded:1:get_run_context"), "{err}");
+        assert_eq!(server.requests().len(), 1, "no resend of the conversation");
+    }
+
+    #[test]
+    fn throttled_request_waits_the_server_retry_after_and_is_counted() {
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let server = MockServer::start(move |_| {
+            if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                MockResponse::json(429, json!({"error": {"code": "rate_limit_exceeded", "message": "slow down"}}))
+                    .with_header("retry-after-ms", "40")
+            } else {
+                MockResponse::sse(&[completed(json!([]))])
+            }
+        });
+        let auth = scripted();
+        let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
+        let (cb, labels) = label_sink();
+        let started = Instant::now();
+        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None).is_ok());
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(40), "honours retry-after-ms, waited {waited:?}");
+        assert!(waited < Duration::from_millis(900), "server hint replaces the 1 s local backoff, waited {waited:?}");
+        assert_eq!(server.requests().len(), 2);
+        let retries: Vec<String> = labels.lock().unwrap().iter().filter(|l| l.starts_with("retry:")).cloned().collect();
+        assert_eq!(retries, vec!["retry:status_429".to_string()]);
+    }
+
+    #[test]
+    fn a_retry_after_beyond_the_deadline_gives_up_instead_of_sleeping() {
+        let server = MockServer::start(|_| {
+            MockResponse::json(429, json!({"error": {"code": "rate_limit_exceeded", "message": "later"}}))
+                .with_header("retry-after", "20")
+        });
+        let auth = scripted();
+        let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
+        let started = Instant::now();
+        let result = call_responses_streamed(&server.base, &auth, &body, &None, Instant::now() + Duration::from_secs(3), None);
+        assert!(matches!(result, Err(RoundError::Failed(ref e)) if e.to_string().starts_with("openai_api_error:429")));
+        assert!(started.elapsed() < Duration::from_secs(2), "did not sleep past the deadline");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn throttle_retries_are_bounded() {
+        let server = MockServer::start(|_| {
+            MockResponse::json(429, json!({"error": {"code": "rate_limit_exceeded", "message": "busy"}}))
+                .with_header("retry-after-ms", "5")
+        });
+        let auth = scripted();
+        let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
+        let (cb, labels) = label_sink();
+        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None).is_err());
+        assert_eq!(server.requests().len(), MAX_RETRIES);
+        assert_eq!(labels.lock().unwrap().len(), MAX_RETRIES, "every throttled attempt counted");
+    }
+
+    #[test]
+    fn retry_after_parsing_and_cap() {
+        assert_eq!(parse_retry_after(Some("250"), Some("9")), Some(Duration::from_millis(250)), "ms header wins");
+        assert_eq!(parse_retry_after(None, Some("1.5")), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_retry_after(None, Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after(Some("-3"), None), None);
+        assert_eq!(retry_delay(1, Some(Duration::from_secs(600))), MAX_RETRY_AFTER);
+        assert_eq!(retry_delay(1, None), Duration::from_millis(1000));
+        assert_eq!(retry_delay(2, None), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn api_key_insufficient_quota_is_final_and_run_fatal() {
+        let body = json!({"error": {"code": "insufficient_quota", "message": "You exceeded your current quota"}}).to_string();
+        match classify_responses_error(AuthKind::ApiKey, 429, &body) {
+            HttpErrorAction::Fail(msg) => {
+                assert_eq!(msg, "openai_insufficient_quota:You exceeded your current quota");
+                assert_eq!(crate::llm_models::classify_llm_error(&msg), crate::llm_models::LlmErrorClass::RunFatal);
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        let throttle = json!({"error": {"code": "rate_limit_exceeded", "message": "slow"}}).to_string();
+        assert!(matches!(classify_responses_error(AuthKind::ApiKey, 429, &throttle), HttpErrorAction::Retry(_)));
     }
 }

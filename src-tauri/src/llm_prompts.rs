@@ -34,9 +34,49 @@ pub(crate) const TARGET_WEIGHT_PCT_SCHEMA_LINE: &str =
 //   * SURVEILLER      — pas encore le moment, garder sous observation.
 //   * ECARTER         — proposition invalidée : ne PAS entrer.
 
-/// The `signal` enum line injected into a watchlist line prompt schema.
+/// Signals of a held position (`position:` lines).
+pub(crate) const HELD_SIGNALS: [&str; 7] = [
+    "ACHAT_FORT", "ACHAT", "RENFORCEMENT", "CONSERVER", "ALLEGEMENT", "VENTE", "SURVEILLANCE",
+];
+
+/// Verdicts of a watchlist proposal (`watchlist:` lines).
+pub(crate) const WATCHLIST_SIGNALS: [&str; 4] = ["ENTRER", "ACHAT_SUR_REPLI", "SURVEILLER", "ECARTER"];
+
+/// The `signal` enum line injected into a held-position line prompt schema
+/// (`HELD_SIGNALS` joined by `|`, pinned by `signal_enum_strings_match_signal_sets`).
+pub(crate) const HELD_SIGNAL_ENUM: &str =
+    "ACHAT_FORT|ACHAT|RENFORCEMENT|CONSERVER|ALLEGEMENT|VENTE|SURVEILLANCE";
+
+/// The `signal` enum line injected into a watchlist line prompt schema
+/// (`WATCHLIST_SIGNALS` joined by `|`).
 pub(crate) const WATCHLIST_SIGNAL_ENUM: &str =
     "ENTRER|ACHAT_SUR_REPLI|SURVEILLER|ECARTER";
+
+/// Line kind of a `line_id` (`<type>:<ticker>`): `true` for a watchlist
+/// proposal. Single rule shared by the prompt builders and the validator.
+pub(crate) fn is_watchlist_line_id(line_id: &str) -> bool {
+    line_id.starts_with("watchlist:")
+}
+
+/// The signals a line of this kind may carry: the set every line prompt
+/// renders (via `LineSchemaFrame`) and `validate_recommendation` accepts.
+pub(crate) fn line_signals(is_watchlist: bool) -> &'static [&'static str] {
+    if is_watchlist {
+        &WATCHLIST_SIGNALS
+    } else {
+        &HELD_SIGNALS
+    }
+}
+
+/// The `verdict_validation` a watchlist signal implies (1:1 mapping).
+pub(crate) fn watchlist_verdict_for_signal(signal: &str) -> Option<&'static str> {
+    match signal {
+        "ENTRER" | "ACHAT_SUR_REPLI" => Some("valide"),
+        "SURVEILLER" => Some("a_surveiller"),
+        "ECARTER" => Some("ecartee"),
+        _ => None,
+    }
+}
 
 /// The `verdict_validation` enum line injected into a watchlist line prompt
 /// schema. Maps 1:1 to the signal: ENTRER/ACHAT_SUR_REPLI => "valide",
@@ -102,8 +142,7 @@ impl LineSchemaFrame {
             }
         } else {
             LineSchemaFrame {
-                signal_enum:
-                    "ACHAT_FORT|ACHAT|RENFORCEMENT|CONSERVER|ALLEGEMENT|VENTE|SURVEILLANCE",
+                signal_enum: HELD_SIGNAL_ENUM,
                 verdict_validation_schema_line: "",
                 action_rule_line:
                     "action_recommandee: TOUJOURS chiffree (nb titres, montant €, prix si pertinent)",
@@ -2571,5 +2610,19 @@ mod tests {
             report.contains("liquidites inconnu"),
             "report actions rule must address 'liquidites inconnu'; got:\n{report}"
         );
+    }
+
+    #[test]
+    fn signal_enum_strings_match_signal_sets() {
+        assert_eq!(HELD_SIGNAL_ENUM, HELD_SIGNALS.join("|"));
+        assert_eq!(WATCHLIST_SIGNAL_ENUM, WATCHLIST_SIGNALS.join("|"));
+        assert!(HELD_SIGNALS.iter().all(|s| !WATCHLIST_SIGNALS.contains(s)), "disjoint vocabularies");
+        for signal in WATCHLIST_SIGNALS {
+            let verdict = watchlist_verdict_for_signal(signal).expect("every verdict maps");
+            assert!(WATCHLIST_VERDICT_VALIDATION_ENUM.split('|').any(|v| v == verdict));
+        }
+        assert!(HELD_SIGNALS.iter().all(|s| watchlist_verdict_for_signal(s).is_none()));
+        assert!(is_watchlist_line_id("watchlist:ASML"));
+        assert!(!is_watchlist_line_id("position:ASML"));
     }
 }

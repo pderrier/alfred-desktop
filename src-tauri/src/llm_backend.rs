@@ -12,12 +12,69 @@ use std::time::Instant;
 /// Progress callback: `(bytes_received, line_count, latest_label)`.
 pub type ProgressFn = Box<dyn Fn(usize, usize, &str) + Send>;
 
+/// A progress callback shared by several calls (e.g. a line's validation
+/// retries): each call gets its own `ProgressFn` via `forward_progress`.
+pub type SharedProgressFn = std::sync::Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
+
+/// A `ProgressFn` that forwards to `shared`.
+pub fn forward_progress(shared: &SharedProgressFn) -> ProgressFn {
+    let shared = shared.clone();
+    Box::new(move |bytes, lines, label| shared(bytes, lines, label))
+}
+
+/// How many line analyses may call the LLM at once (`line_analysis_concurrency`
+/// runtime setting; its schema default and range). Sizes the codex
+/// app-server pool and the native per-line gate.
+pub fn line_analysis_concurrency() -> usize {
+    crate::runtime_setting_integer_direct("line_analysis_concurrency", 6).clamp(1, 12) as usize
+}
+
 /// Progress labels that carry LLM telemetry, not human progress text:
-/// `tokens:<total>:<input>:<output>` and `rate_limit:<pct>%` (emitted by the
-/// codex / native clients through the same callback). Consumers route them to
-/// `token_usage` / `rate_limit` events; they must never reach a line status.
+/// `tokens:<total>:<input>:<output>…`, `rate_limit:<pct>%` and
+/// `retry:<reason>` (emitted by the codex / native clients through the same
+/// callback). Consumers route them to `token_usage` / `rate_limit` /
+/// `llm_retry` events; they must never reach a line status.
 pub fn is_telemetry_label(label: &str) -> bool {
-    label.starts_with("tokens:") || label.starts_with("rate_limit:")
+    label.starts_with("tokens:") || label.starts_with("rate_limit:") || label.starts_with(RETRY_LABEL_PREFIX)
+}
+
+const RETRY_LABEL_PREFIX: &str = "retry:";
+
+/// Telemetry label of one retried LLM request (`reason`: `status_429`,
+/// `status_503`, `transport`, `stream`).
+pub fn retry_label(reason: &str) -> String {
+    format!("{RETRY_LABEL_PREFIX}{reason}")
+}
+
+/// The reason carried by a `retry:` telemetry label.
+pub fn parse_retry_label(label: &str) -> Option<&str> {
+    label.strip_prefix(RETRY_LABEL_PREFIX)
+}
+
+/// Which tools a native-backend (Responses API) call may offer the model.
+/// The codex backend ignores it: its tools are set by the app-server spawn
+/// profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolScope {
+    /// Every alfred-mcp function tool + web search, long tool loop: prompts
+    /// that ask the model to call MCP tools.
+    McpTools,
+    /// Web search only (hosted, runs inside the response), one model
+    /// response: prompts that ask for a JSON answer the caller validates and
+    /// persists in Rust (native line analysis, native synthesis). Under the
+    /// ChatGPT plan (store:false) every extra round would resend the whole
+    /// conversation, so none is allowed.
+    WebSearchOnly,
+}
+
+impl ToolScope {
+    /// Model responses one call may chain (each function-tool round is one).
+    pub fn max_rounds(self) -> usize {
+        match self {
+            Self::McpTools => 30,
+            Self::WebSearchOnly => 1,
+        }
+    }
 }
 
 /// Token usage carried by a `tokens:` progress label:
@@ -118,8 +175,20 @@ pub fn run_prompt_narration(
 ///
 /// This is the single sanctioned entry point for analysis-class LLM calls.
 /// Run-narration must use `run_prompt_narration` instead (light model, no
-/// tool, never blocks behind in-flight line analysis).
+/// tool, never blocks behind in-flight line analysis). Native calls offer
+/// every MCP tool; callers that validate a JSON answer themselves use
+/// `run_prompt_scoped(…, ToolScope::WebSearchOnly)`.
 pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>) -> Result<Value> {
+    run_prompt_scoped(prompt, timeout_ms, on_progress, ToolScope::McpTools)
+}
+
+/// `run_prompt` with an explicit native tool scope.
+pub fn run_prompt_scoped(
+    prompt: &str,
+    timeout_ms: u64,
+    on_progress: Option<ProgressFn>,
+    scope: ToolScope,
+) -> Result<Value> {
     let backend = resolve_backend();
     let run_id = format!("llm-{}", crate::helpers::new_run_id());
     let started = Instant::now();
@@ -143,7 +212,7 @@ pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>
 
     let result = match backend.as_str() {
         "native" => {
-            crate::openai_client::run_prompt(prompt, timeout_ms, on_progress, Some(&artifacts))
+            crate::openai_client::run_prompt(prompt, timeout_ms, on_progress, Some(&artifacts), scope)
         }
         _ => {
             // Codex backend — analysis pool (existing path).
@@ -180,7 +249,16 @@ pub fn current_backend_name() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_from_env, TokenTelemetry};
+    use super::{backend_from_env, is_telemetry_label, parse_retry_label, retry_label, TokenTelemetry};
+
+    #[test]
+    fn retry_labels_are_telemetry_never_progress_text() {
+        let label = retry_label("status_429");
+        assert!(is_telemetry_label(&label));
+        assert_eq!(parse_retry_label(&label), Some("status_429"));
+        assert_eq!(parse_retry_label("retrying in 10s"), None);
+        assert!(!is_telemetry_label("retry 1/2\u{2026}"), "batch retry progress stays human text");
+    }
 
     #[test]
     fn token_label_round_trips_engine_fields() {

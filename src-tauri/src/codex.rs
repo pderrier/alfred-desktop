@@ -368,6 +368,9 @@ struct AppServerPool {
     /// analysis / synthesis via `with_app_server`. The narrator never touches
     /// these.
     slots: Vec<Mutex<Option<AppServerClient>>>,
+    /// Hands out the analysis slot indices: a caller that finds every slot
+    /// busy waits (FIFO) for whichever slot is released first.
+    gate: crate::slot_gate::SlotGate,
     /// Dedicated slot reserved exclusively for run-narration. NOT part of
     /// `slots`, so narration never contends with line analysis for an
     /// app-server process (root-cause fix for narration toast lag: previously
@@ -387,8 +390,11 @@ struct AppServerPool {
 
 static APP_SERVER_POOL: OnceLock<AppServerPool> = OnceLock::new();
 
+/// Upper bound on analysis app-server processes, whatever the setting.
+const MAX_ANALYSIS_APP_SERVERS: usize = 8;
+
 fn pool_size() -> usize {
-    crate::runtime_setting_integer_direct("line_analysis_concurrency", 2).clamp(1, 8) as usize
+    crate::llm_backend::line_analysis_concurrency().min(MAX_ANALYSIS_APP_SERVERS)
 }
 
 fn app_server_pool() -> &'static AppServerPool {
@@ -397,6 +403,7 @@ fn app_server_pool() -> &'static AppServerPool {
         let slots = (0..n).map(|_| Mutex::new(None)).collect();
         AppServerPool {
             slots,
+            gate: crate::slot_gate::SlotGate::new(n),
             narration_slot: Mutex::new(None),
             model_candidates: Mutex::new(None),
         }
@@ -808,33 +815,23 @@ pub fn stop_app_server() {
 }
 
 /// Execute a closure with a pooled app-server client.
-/// Picks the first available slot, starts it if needed.
-/// Multiple threads can use different slots concurrently.
+///
+/// Takes a slot from the pool's fair gate: the first free slot, or — when
+/// every slot is busy — the first one released, in arrival order. (The former
+/// "all busy → block on slot 0" fallback serialised every waiting line on
+/// slot 0 while the other slots sat idle.) The slot's app-server is started
+/// if needed.
 fn with_app_server<F, R>(f: F) -> Result<R>
 where
     F: FnOnce(&mut AppServerClient) -> Result<R>,
 {
     let pool = app_server_pool();
-
-    // Try to find a free slot (non-blocking trylock)
-    for (i, slot) in pool.slots.iter().enumerate() {
-        if let Ok(mut guard) = slot.try_lock() {
-            // Got a slot — ensure it's running
-            if guard.as_mut().map(|c| !c.is_alive()).unwrap_or(true) {
-                drop(guard);
-                ensure_slot(i)?;
-                guard = slot.lock().map_err(|e| anyhow!("codex_lock:{e}"))?;
-            }
-            let client = guard.as_mut().ok_or_else(|| anyhow!("codex_app_server_not_running"))?;
-            return f(client);
-        }
-    }
-
-    // All slots busy — wait for slot 0 (fallback, blocks)
-    ensure_slot(0)?;
-    let mut guard = pool.slots[0]
+    let lease = pool.gate.acquire();
+    let i = lease.index();
+    let mut guard = pool.slots[i]
         .lock()
         .map_err(|e| anyhow!("codex_app_server_lock_poisoned:{e}"))?;
+    ensure_client(&mut guard, &i.to_string(), ANALYSIS_PROFILE)?;
     let client = guard
         .as_mut()
         .ok_or_else(|| anyhow!("codex_app_server_not_running"))?;
@@ -2634,9 +2631,9 @@ mod tests {
     static POOL_TOPOLOGY_LOCK: Mutex<()> = Mutex::new(());
 
     /// Acquiring the narration slot must succeed immediately even when EVERY
-    /// analysis slot is held (saturated pool). On master the narrator routed
-    /// through `with_app_server`, whose all-slots-busy fallback BLOCKS on
-    /// `slots[0].lock()`; here it must not touch the analysis slots at all.
+    /// analysis slot is held (saturated pool). The narrator once routed
+    /// through `with_app_server`, which waits while every analysis slot is
+    /// busy; here it must not touch the analysis slots at all.
     #[test]
     fn narration_slot_acquires_while_analysis_pool_saturated() {
         let _topology = POOL_TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2671,39 +2668,31 @@ mod tests {
         drop(held_guards);
     }
 
-    /// Companion test that demonstrates the master failure mode the fix
-    /// removes: the analysis fallback (`slots[0].lock()`) DOES block when the
-    /// pool is saturated. This is the exact path the narrator used to hit, and
-    /// the reason narration toasts lagged behind line analysis.
+    /// A saturated analysis pool makes the next caller wait, and it gets the
+    /// FIRST slot released — whichever it is — not slot 0. (The former
+    /// fallback blocked on `slots[0]` only, serialising every waiting line on
+    /// one app-server while the other slots sat idle.)
     #[test]
-    fn analysis_fallback_blocks_when_pool_saturated() {
+    fn saturated_pool_waiter_takes_whichever_slot_is_released() {
         let _topology = POOL_TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pool = app_server_pool();
+        let mut leases: Vec<_> = (0..pool.slots.len()).map(|_| pool.gate.acquire()).collect();
 
-        let mut held_guards = Vec::new();
-        for slot in pool.slots.iter() {
-            held_guards.push(slot.lock().expect("analysis slot lock"));
-        }
-
-        // A thread that tries to take slot[0] (the with_app_server blocking
-        // fallback) must NOT complete while we hold the guards.
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<usize>();
         let handle = thread::spawn(move || {
-            let pool = app_server_pool();
-            let _guard = pool.slots[0].lock().expect("slot0 lock");
-            tx.send(()).ok();
+            let lease = app_server_pool().gate.acquire();
+            tx.send(lease.index()).ok();
         });
-
-        // It should time out — proving the fallback blocks on the busy pool.
         assert!(
             rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "analysis fallback unexpectedly proceeded while pool saturated"
+            "a caller proceeded while every analysis slot was busy"
         );
 
-        // Release so the worker can finish and the test doesn't leak a thread.
-        drop(held_guards);
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("worker should acquire slot0 once guards released");
+        let last = leases.pop().expect("pool has at least one slot");
+        let released = last.index();
+        drop(last);
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("waiter wakes on any released slot");
+        assert_eq!(got, released);
         handle.join().unwrap();
     }
 

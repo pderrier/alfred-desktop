@@ -8,6 +8,7 @@
 import { formatCurrency, escapeHtml, truncate } from "/desktop-shell/ui-display-utils.js";
 import { renderPositionsTable } from "/desktop-shell/shell-positions.js";
 import { openDeleteRunModal, buildDeleteRunButton } from "/desktop-shell/app-delete-run-modal.js";
+import { partitionSidebarAccounts, HIDDEN_REASON_LABELS } from "/desktop-shell/account-visibility-model.js";
 import {
   renderLivePositions,
   updateSingleLineProgress,
@@ -91,10 +92,11 @@ let onEditGuidelines = null;
 let onStopAnalysis = null;
 let onRetrySynthesis = null;
 let onDeleteRun = null;
+let onSetAccountHidden = null;
 
 // ── Public API ────────────────────────────────────────────────────
 
-export function initShellLayout({ openWizard, connectOpenai, syncFinary, stopAnalysis, retrySynthesis, selectRun, selectAccount, editGuidelines, deleteRun }) {
+export function initShellLayout({ openWizard, connectOpenai, syncFinary, stopAnalysis, retrySynthesis, selectRun, selectAccount, editGuidelines, deleteRun, setAccountHidden }) {
   onOpenWizard = openWizard;
   onConnectOpenai = connectOpenai;
   onSyncFinary = syncFinary;
@@ -104,6 +106,7 @@ export function initShellLayout({ openWizard, connectOpenai, syncFinary, stopAna
   onAccountSelected = selectAccount;
   onRunSelected = selectRun;
   onDeleteRun = deleteRun;
+  onSetAccountHidden = setAccountHidden;
 
   cmdRunAnalysis?.addEventListener("click", () => onOpenWizard?.());
   sidebarNewRunBtn?.addEventListener("click", () => onOpenWizard?.());
@@ -172,11 +175,16 @@ export function renderSidebar(dashboardPayload) {
 
   if (sidebarEmptyNode) sidebarEmptyNode.classList.add("hidden");
 
-  const accountFolders = buildAccountRunMap(accounts, runs);
+  // Hidden accounts (Finary archived-history + user-hidden, decided in Rust)
+  // leave the main list; their runs stay reachable under « Comptes masqués ».
+  const { visible, hidden } = partitionSidebarAccounts(buildAccountRunMap(accounts, runs), finaryMeta);
   if (sidebarAccountsNode) {
     sidebarAccountsNode.innerHTML = "";
-    for (const acct of accountFolders) {
+    for (const acct of visible) {
       sidebarAccountsNode.appendChild(renderAccountFolder(acct));
+    }
+    if (hidden.length > 0) {
+      sidebarAccountsNode.appendChild(renderHiddenAccountsSection(hidden));
     }
   }
 
@@ -825,10 +833,23 @@ function buildAccountRunMap(accounts, runs) {
   return Array.from(map.values());
 }
 
-function renderAccountFolder(acct) {
+function renderHiddenAccountsSection(hiddenAccounts) {
+  const section = document.createElement("details");
+  section.className = "hidden-accounts-section";
+  const summary = document.createElement("summary");
+  summary.textContent = `Comptes masqués (${hiddenAccounts.length})`;
+  summary.title = "Exclus de l'analyse, des totaux et du rapprochement des liquidités";
+  section.appendChild(summary);
+  for (const acct of hiddenAccounts) {
+    section.appendChild(renderAccountFolder(acct, { hidden: true }));
+  }
+  return section;
+}
+
+function renderAccountFolder(acct, { hidden = false } = {}) {
   const color = accountAccentColor(acct.name);
   const folder = document.createElement("div");
-  folder.className = "account-folder";
+  folder.className = hidden ? "account-folder is-hidden-account" : "account-folder";
   folder.style.borderLeftColor = color;
 
   const header = document.createElement("button");
@@ -836,15 +857,30 @@ function renderAccountFolder(acct) {
   header.type = "button";
   const valueStr = acct.total_value > 0 ? formatCurrency(acct.total_value) : "";
   const gainStr = acct.total_gain !== 0 ? ` (${acct.total_gain >= 0 ? "+" : ""}${formatCurrency(acct.total_gain)})` : "";
+  const keys = Array.isArray(acct.keys) ? acct.keys : [];
+  // Only Finary accounts (with a stable key) can be hidden / restored.
+  const visibilityBtn = keys.length === 0 ? "" : hidden
+    ? `<button class="account-visibility-btn is-restore" type="button" title="Réafficher ce compte">Réafficher</button>`
+    : `<button class="account-visibility-btn" type="button" title="Masquer ce compte" aria-label="Masquer ce compte">&#8856;</button>`;
+  const reasonBadge = hidden
+    ? `<span class="account-hidden-reason">${escapeHtml(HIDDEN_REASON_LABELS[acct.hidden_reason] || "")}</span>`
+    : "";
   header.innerHTML = `
     <span class="account-name">${escapeHtml(acct.name)}</span>
     <span class="account-summary">${escapeHtml(valueStr + gainStr)}</span>
-    <button class="account-guidelines-btn" type="button" title="Edit guidelines">&#9998;</button>
+    ${reasonBadge}
+    ${hidden ? "" : `<button class="account-guidelines-btn" type="button" title="Edit guidelines">&#9998;</button>`}
+    ${visibilityBtn}
   `;
   // Edit guidelines button
   header.querySelector(".account-guidelines-btn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     onEditGuidelines?.(acct.name);
+  });
+  header.querySelector(".account-visibility-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    e.currentTarget.disabled = true;
+    onSetAccountHidden?.({ name: acct.name, keys, hidden: !hidden });
   });
   // Click account header → select most recent run, or show account view if no runs
   header.addEventListener("click", () => {

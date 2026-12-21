@@ -2013,6 +2013,28 @@ initShellLayout({
     }
   },
   syncFinary: () => applyShellIntent("reconnect_finary"),
+  setAccountHidden: async ({ name, keys, hidden }) => {
+    // Rust persists `account_visibility` and re-projects the Finary snapshot
+    // (positions, totals, cash mapping) — the dashboard then re-renders it.
+    const tauriInv = window?.__TAURI__?.core?.invoke;
+    if (!tauriInv) return;
+    try {
+      await tauriInv("finary_set_accounts_hidden_local", { keys, hidden });
+      await refreshDashboard();
+      showToast(
+        hidden
+          ? `« ${name} » est masqué : il ne compte plus dans tes analyses ni tes totaux. Tu peux le réafficher depuis « Comptes masqués ».`
+          : `« ${name} » est réaffiché et compte de nouveau dans tes analyses.`,
+        "success",
+      );
+    } catch (error) {
+      await refreshDashboard();
+      showToast(
+        `Impossible de ${hidden ? "masquer" : "réafficher"} « ${name} » : ${formatBridgeError(error)}`,
+        "error",
+      );
+    }
+  },
   stopAnalysis: () => {
     runOperations.requestAbort();
     setStopAnalysisVisible(false);

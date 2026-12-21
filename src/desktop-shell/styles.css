@@ -266,9 +266,11 @@ body {
   cursor: pointer;
 }
 .llm-choice-option input[type="radio"] { margin-top: 0.2rem; accent-color: #2f8f5d; }
-.llm-choice-title { font-size: 0.82rem; color: var(--text-strong); }
-.llm-choice-note { grid-column: 2; margin: 0; font-size: 0.72rem; color: var(--sea-muted); }
-.llm-choice-fields { margin: 0.2rem 0 0.5rem 1.6rem; display: grid; gap: 0.4rem; }
+.llm-choice-title { font-size: 0.82rem; font-weight: 600; color: var(--text-strong); }
+.llm-choice-note { grid-column: 2; margin: 0; font-size: 0.72rem; font-weight: 400; color: var(--sea-muted); }
+.llm-choice-fields { margin: 0.2rem 0 0.5rem 1.6rem; display: grid; gap: 0.4rem; min-width: 0; }
+.llm-choice-fields input { width: 100%; box-sizing: border-box; }
+.llm-choice-fields .ghost-btn { justify-self: start; }
 .llm-choice-beta { margin-top: 0.6rem; }
 .llm-choice-beta > summary { cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-strong); }
 

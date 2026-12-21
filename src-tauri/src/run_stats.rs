@@ -121,12 +121,55 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
         },
         "token_usage": tokens.summary(token_updates, last_rate_limit_pct),
         "llm_engine": tokens.engine(),
+        "narration_tokens": tokens.narration.summary(),
         "signals": signals,
         "timing": {
             "first_event": first_event_ts,
             "last_event": last_event_ts,
         },
     })
+}
+
+// ── Telemetry events (writer) ──
+
+/// `mode` of run-narration token events (see `NarrationTally`).
+pub const NARRATION_MODE: &str = "narration";
+
+/// JSONL progress event for a telemetry label (`tokens:` / `rate_limit:`),
+/// read back by `aggregate_from_progress_file`. `mode` tells the aggregator
+/// how to total: `native` = one event per call (summed), `codex` =
+/// cumulative per app-server thread (`stream`; max per stream, summed across
+/// streams), `narration` = run-narration toasts (separate bucket).
+/// `auth_kind` / `model` record the engine that served it.
+pub fn telemetry_progress_event(label: &str, mode: &str) -> Value {
+    match crate::llm_backend::TokenTelemetry::parse(label) {
+        Some(t) => json!({
+            "type": "token_usage",
+            "mode": mode,
+            "total": t.total,
+            "input": t.input,
+            "output": t.output,
+            "stream": t.stream,
+            "auth_kind": t.auth_kind,
+            "model": t.model,
+        }),
+        None => json!({
+            "type": "rate_limit",
+            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
+        }),
+    }
+}
+
+/// Append a telemetry label of `run_id` to its progress JSONL
+/// (`<data_dir>/runtime-state/<run_id>_mcp_progress.jsonl`). Best-effort:
+/// statistics never fail a run.
+pub fn append_telemetry_event(data_dir: &std::path::Path, run_id: &str, label: &str, mode: &str) {
+    use std::io::Write;
+    let path = data_dir.join("runtime-state").join(format!("{run_id}_mcp_progress.jsonl"));
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let event = telemetry_progress_event(label, mode);
+        let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+    }
 }
 
 // ── Token accounting ──
@@ -163,18 +206,62 @@ impl Counts {
     }
 }
 
+/// Run-narration tokens (cosmetic toasts), kept OUT of the run's analysis
+/// totals and engine: one event per direct call (no stream → summed) or a
+/// codex thread's cumulative usage (stream → max per thread, summed).
+#[derive(Default)]
+struct NarrationTally {
+    direct: Counts,
+    direct_calls: u32,
+    by_stream: std::collections::BTreeMap<String, Counts>,
+    models: std::collections::BTreeSet<String>,
+}
+
+impl NarrationTally {
+    fn add(&mut self, counts: Counts, stream: String, model: String) {
+        if stream.is_empty() {
+            self.direct.add(counts);
+            self.direct_calls += 1;
+        } else {
+            self.by_stream.entry(stream).or_default().max(counts);
+        }
+        if !model.is_empty() {
+            self.models.insert(model);
+        }
+    }
+
+    fn summary(&self) -> Value {
+        let mut all = self.direct;
+        for c in self.by_stream.values() {
+            all.add(*c);
+        }
+        json!({
+            "total_tokens": all.total,
+            "input_tokens": all.input,
+            "output_tokens": all.output,
+            "calls": self.direct_calls as usize + self.by_stream.len(),
+            "models": self.models.iter().collect::<Vec<_>>(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct TokenTally {
     native: Counts,
     codex_by_stream: std::collections::BTreeMap<String, Counts>,
     auth_kinds: std::collections::BTreeSet<String>,
     models: std::collections::BTreeSet<String>,
+    narration: NarrationTally,
 }
 
 impl TokenTally {
     fn add(&mut self, event: &Value) {
         let counts = Counts::of(event);
         let text = |k: &str| event.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if text("mode") == NARRATION_MODE {
+            self.narration.add(counts, text("stream"), text("model"));
+            return;
+        }
         if text("mode") == "native" {
             self.native.add(counts);
         } else {

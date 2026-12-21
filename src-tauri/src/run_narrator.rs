@@ -1,8 +1,9 @@
 //! Run-narration LLM toast — periodic, short LLM-generated summaries of in-flight
-//! SSE events. Spawned at run start, stopped at run end. Each tick (10 s):
+//! SSE events. Spawned at run start, stopped at run end. Each tick (30 s):
 //!   1. Drain new SSE events since previous tick.
 //!   2. If non-empty, build a compact prompt (~120 tokens target).
-//!   3. Call `llm_backend::run_prompt` (8 s timeout, parity contract honored).
+//!   3. Call `llm_backend::run_prompt_narration` (light model, no tool; its
+//!      token usage is recorded as `narration_tokens` in run_statistics).
 //!   4. On success: `emit_event("alfred://run-narration", { run_id, message })`.
 //!   5. On failure: log + increment `consecutive_failures`. Three failures
 //!      degrade the narrator for the rest of the run (no further LLM calls).
@@ -20,7 +21,9 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 const RING_CAPACITY: usize = 200;
-const TICK_INTERVAL: Duration = Duration::from_secs(10);
+/// 30 s: a toast every 10 s cost ~60 narration turns a day for 25–45 words
+/// each (prod 2026-12-21); a tick without new events never calls the LLM.
+const TICK_INTERVAL: Duration = Duration::from_secs(30);
 /// First-tick LLM timeout — initial narration calls are heavier (model warmup
 /// + no continuity context to anchor on), so we give them 15s. P0-2 fix:
 /// the previous flat 8s timeout caused systematic timeouts on the first 1-2
@@ -210,17 +213,27 @@ pub fn stop(run_id: &str) {
     }
 }
 
-/// LLM call function — extracted so tests can inject a fake. Takes the prompt
-/// and the timeout-in-milliseconds the narrator picked for this tick (varies
-/// between first and subsequent ticks per P0-2 fix). Returns the narration
-/// text (non-empty) on success, or an error.
-pub type LlmCall = fn(&str, u64) -> Result<String>;
+/// LLM call function — extracted so tests can inject a fake. Takes the run
+/// id, the prompt and the timeout-in-milliseconds the narrator picked for
+/// this tick (varies between first and subsequent ticks per P0-2 fix).
+/// Returns the narration text (non-empty) on success, or an error.
+pub type LlmCall = fn(&str, &str, u64) -> Result<String>;
 
-fn llm_call_real(prompt: &str, timeout_ms: u64) -> Result<String> {
-    // Route through the narration-specific entry point so codex
-    // modes use the dedicated narration app-server slot and never block behind
-    // an in-flight line-analysis LLM call (root-cause fix for narration lag).
-    let value = crate::llm_backend::run_prompt_narration(prompt, timeout_ms, None)?;
+fn llm_call_real(run_id: &str, prompt: &str, timeout_ms: u64) -> Result<String> {
+    // The narration entry point picks the light model and a tool-less
+    // transport, and never blocks behind in-flight line analysis. Its token
+    // usage goes to the run's progress file as `narration` events.
+    let data_dir = crate::paths::resolve_runtime_state_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(crate::paths::default_data_dir);
+    let rid = run_id.to_string();
+    let on_progress: crate::llm_backend::ProgressFn = Box::new(move |_, _, label| {
+        if label.starts_with("tokens:") {
+            crate::run_stats::append_telemetry_event(&data_dir, &rid, label, crate::run_stats::NARRATION_MODE);
+        }
+    });
+    let value = crate::llm_backend::run_prompt_narration(prompt, timeout_ms, Some(on_progress))?;
     Ok(extract_text(&value))
 }
 
@@ -305,7 +318,7 @@ pub fn tick_once(run_id: &str, llm_call: &LlmCall) -> bool {
     };
 
     let prompt = build_narration_prompt(&events, last_narration.as_deref(), progress.as_ref());
-    match llm_call(&prompt, timeout_ms) {
+    match llm_call(run_id, &prompt, timeout_ms) {
         Ok(text) if !text.trim().is_empty() => {
             let cleaned = text.trim().to_string();
             on_success(run_id, &cleaned);
@@ -817,7 +830,7 @@ mod tests {
         install_state(run_id);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         CALLS.store(0, Ordering::SeqCst);
-        fn fake(_p: &str, _t: u64) -> Result<String> {
+        fn fake(_run_id: &str, _p: &str, _t: u64) -> Result<String> {
             CALLS.fetch_add(1, Ordering::SeqCst);
             Ok("nope".to_string())
         }
@@ -864,7 +877,7 @@ mod tests {
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         CALLS.store(0, Ordering::SeqCst);
-        fn fake(_p: &str, _t: u64) -> Result<String> {
+        fn fake(_run_id: &str, _p: &str, _t: u64) -> Result<String> {
             CALLS.fetch_add(1, Ordering::SeqCst);
             Ok("should not be called".to_string())
         }
@@ -895,7 +908,7 @@ mod tests {
         );
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         CALLS.store(0, Ordering::SeqCst);
-        fn fake(_p: &str, _t: u64) -> Result<String> {
+        fn fake(_run_id: &str, _p: &str, _t: u64) -> Result<String> {
             CALLS.fetch_add(1, Ordering::SeqCst);
             Ok("  Alfred vient de valider AAPL en BUY haute conviction.  ".to_string())
         }
@@ -925,7 +938,7 @@ mod tests {
             run_id,
             &make_event("line_done", json!({"ticker": "AAPL", "recommendation": {"signal": "BUY"}})),
         );
-        fn fake_first(_p: &str, _t: u64) -> Result<String> {
+        fn fake_first(_run_id: &str, _p: &str, _t: u64) -> Result<String> {
             Ok("Premi\u{00e8}re narration sur AAPL.".to_string())
         }
         assert!(tick_once(run_id, &(fake_first as LlmCall)));
@@ -937,7 +950,7 @@ mod tests {
             &make_event("line_done", json!({"ticker": "NVDA", "recommendation": {"signal": "HOLD"}})),
         );
         static SEEN_PROMPT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-        fn fake_second(p: &str, _t: u64) -> Result<String> {
+        fn fake_second(_run_id: &str, p: &str, _t: u64) -> Result<String> {
             *SEEN_PROMPT.lock().unwrap() = p.to_string();
             Ok("Deuxi\u{00e8}me narration.".to_string())
         }
@@ -960,6 +973,13 @@ mod tests {
     }
 
     #[test]
+    fn narration_ticks_every_30s_and_its_timeouts_fit_inside_a_tick() {
+        assert_eq!(TICK_INTERVAL, Duration::from_secs(30));
+        assert!(Duration::from_millis(LLM_TIMEOUT_FIRST_MS) < TICK_INTERVAL);
+        assert!(Duration::from_millis(LLM_TIMEOUT_SUBSEQUENT_MS) < TICK_INTERVAL);
+    }
+
+    #[test]
     fn test_failure_threshold_enters_degraded_at_configured_count() {
         // Renamed from `test_three_failures_enter_degraded` after P0-2 raised
         // the threshold from 3 to 10. The test now asserts the contract in
@@ -970,7 +990,7 @@ mod tests {
         install_state(run_id);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         CALLS.store(0, Ordering::SeqCst);
-        fn always_fail(_p: &str, _t: u64) -> Result<String> {
+        fn always_fail(_run_id: &str, _p: &str, _t: u64) -> Result<String> {
             CALLS.fetch_add(1, Ordering::SeqCst);
             Err(anyhow::anyhow!("simulated_llm_timeout"))
         }

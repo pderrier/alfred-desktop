@@ -5616,7 +5616,7 @@ use crate::storage::read_json_file;
     static NARRATOR_CALL_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    fn narrator_fake_capture_timeout(_prompt: &str, timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_capture_timeout(_run_id: &str, _prompt: &str, timeout_ms: u64) -> anyhow::Result<String> {
         let n = NARRATOR_CALL_COUNT.fetch_add(1, TestOrdering::SeqCst);
         if n == 0 {
             NARRATOR_TIMEOUT_FIRST.store(timeout_ms, TestOrdering::SeqCst);
@@ -5706,12 +5706,12 @@ use crate::storage::read_json_file;
     static NARRATOR_FAIL_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    fn narrator_fake_always_fail(_prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_always_fail(_run_id: &str, _prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
         NARRATOR_FAIL_COUNT.fetch_add(1, TestOrdering::SeqCst);
         Err(anyhow::anyhow!("simulated_llm_timeout"))
     }
 
-    fn narrator_fake_always_ok(_prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
+    fn narrator_fake_always_ok(_run_id: &str, _prompt: &str, _timeout_ms: u64) -> anyhow::Result<String> {
         Ok("Recovered narration.".to_string())
     }
 
@@ -6237,6 +6237,38 @@ use crate::storage::read_json_file;
         let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_legacy");
         assert!(stats["llm_engine"].is_null());
         assert!(stats["token_usage"]["model"].is_null());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn narration_tokens_are_recorded_apart_from_the_analysis() {
+        // Narration toasts must be measurable (to verify the light-model /
+        // no-tools saving) without inflating the run's analysis totals or
+        // its engine.
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_narration_{}", now_epoch_ms()));
+        let run_id = "run_narration_tokens";
+        std::fs::create_dir_all(tmp.join("runtime-state")).unwrap();
+        // The narrator's writer: codex narration threads (cumulative per
+        // thread) and one SIWC direct call (one event per call).
+        let label = |total: u64, stream: &str, auth: &str| crate::llm_backend::TokenTelemetry {
+            total, input: total - 10, output: 10,
+            stream: stream.into(), auth_kind: auth.into(), model: "gpt-6-luna".into(),
+        }.label();
+        for l in [label(900, "n1", "codex-oauth"), label(1200, "n1", "codex-oauth"), label(1100, "n2", "codex-oauth"), label(400, "", "siwc")] {
+            crate::run_stats::append_telemetry_event(&tmp, run_id, &l, crate::run_stats::NARRATION_MODE);
+        }
+        crate::run_stats::append_telemetry_event(&tmp, run_id, &crate::llm_backend::TokenTelemetry {
+            total: 5000, input: 4000, output: 1000, stream: "a1".into(),
+            auth_kind: "codex-oauth".into(), model: "gpt-6.3-astra".into(),
+        }.label(), "codex");
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), run_id);
+        assert_eq!(stats["token_usage"]["total_tokens"], json!(5000), "analysis only");
+        assert_eq!(stats["llm_engine"]["model"], json!("gpt-6.3-astra"));
+        let narration = &stats["narration_tokens"];
+        assert_eq!(narration["total_tokens"], json!(1200 + 1100 + 400));
+        assert_eq!(narration["calls"], json!(3));
+        assert_eq!(narration["models"], json!(["gpt-6-luna"]));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

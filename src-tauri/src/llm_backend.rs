@@ -96,39 +96,30 @@ fn backend_from_env(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Execute a prompt through the active backend.
-/// Drop-in replacement for `codex::run_codex_prompt_with_progress`.
-///
-/// This is the single sanctioned entry point for analysis-class LLM calls.
-/// Run-narration must use `run_prompt_narration` instead so it routes to the
-/// dedicated narration app-server slot (codex) and never blocks behind
-/// in-flight line analysis.
-pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>) -> Result<Value> {
-    run_prompt_inner(prompt, timeout_ms, on_progress, false)
-}
-
-/// Execute a run-narration prompt through the active backend.
-///
-/// Behaves exactly like `run_prompt` (same backend resolution, artifacts,
-/// timeout handling) except that for the app-server-backed `codex` mode it
-/// routes to the reserved narration slot via
-/// `codex::run_codex_prompt_narration` instead of the shared analysis pool.
-/// `native` mode (direct OpenAI HTTP) does not use the pool, so it is
-/// unaffected either way and shares the same code path.
+/// Execute a run-narration prompt (short cosmetic toast). Transport:
+/// - ChatGPT sign-in (SIWC) available — whatever the analysis backend — or
+///   the native backend: DIRECT Responses API call, no tool, light model;
+/// - otherwise codex, on the reserved narration app-server slot spawned
+///   without any MCP server or built-in tool (the codex OAuth token is only
+///   valid on codex's own backend, so it is never called directly).
 pub fn run_prompt_narration(
     prompt: &str,
     timeout_ms: u64,
     on_progress: Option<ProgressFn>,
 ) -> Result<Value> {
-    run_prompt_inner(prompt, timeout_ms, on_progress, true)
+    if crate::openai_client::siwc_narration_available() || resolve_backend() == "native" {
+        return crate::openai_client::run_narration_prompt(prompt, timeout_ms, on_progress);
+    }
+    crate::codex::run_codex_prompt_narration(prompt, timeout_ms, on_progress)
 }
 
-fn run_prompt_inner(
-    prompt: &str,
-    timeout_ms: u64,
-    on_progress: Option<ProgressFn>,
-    narration: bool,
-) -> Result<Value> {
+/// Execute a prompt through the active backend.
+/// Drop-in replacement for `codex::run_codex_prompt_with_progress`.
+///
+/// This is the single sanctioned entry point for analysis-class LLM calls.
+/// Run-narration must use `run_prompt_narration` instead (light model, no
+/// tool, never blocks behind in-flight line analysis).
+pub fn run_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<ProgressFn>) -> Result<Value> {
     let backend = resolve_backend();
     let run_id = format!("llm-{}", crate::helpers::new_run_id());
     let started = Instant::now();
@@ -152,14 +143,7 @@ fn run_prompt_inner(
 
     let result = match backend.as_str() {
         "native" => {
-            // Direct OpenAI HTTP — no app-server pool, so narration and
-            // analysis never contend here regardless of `narration`.
             crate::openai_client::run_prompt(prompt, timeout_ms, on_progress, Some(&artifacts))
-        }
-        _ if narration => {
-            // Codex backend, narration: dedicated narration slot.
-            crate::codex::ensure_mcp_config();
-            crate::codex::run_codex_prompt_narration(prompt, timeout_ms, on_progress)
         }
         _ => {
             // Codex backend — analysis pool (existing path).

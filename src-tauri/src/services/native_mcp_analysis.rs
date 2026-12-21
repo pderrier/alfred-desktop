@@ -107,30 +107,6 @@ where
 /// Test-only: clear the in-memory line-memory cache so the next access
 /// reloads from the (possibly freshly seeded) disk path. Keeps unit tests
 /// hermetic — without this, the singleton would bleed state across tests.
-/// JSONL progress event for a telemetry label (`tokens:` / `rate_limit:`),
-/// read back by `run_stats::aggregate_from_progress_file`. `mode` tells the
-/// aggregator how to total: `native` = one event per call (summed), `codex`
-/// = cumulative per app-server thread (`stream`; max per stream, summed
-/// across streams). `auth_kind` / `model` record the engine that served it.
-fn telemetry_progress_event(label: &str, mode: &str) -> Value {
-    match crate::llm_backend::TokenTelemetry::parse(label) {
-        Some(t) => json!({
-            "type": "token_usage",
-            "mode": mode,
-            "total": t.total,
-            "input": t.input,
-            "output": t.output,
-            "stream": t.stream,
-            "auth_kind": t.auth_kind,
-            "model": t.model,
-        }),
-        None => json!({
-            "type": "rate_limit",
-            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-        }),
-    }
-}
-
 #[cfg(test)]
 pub fn line_memory_reset_for_tests() {
     let mut guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -3120,12 +3096,7 @@ impl McpBatchDispatchQueue {
 
                         let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
                             if crate::llm_backend::is_telemetry_label(label) {
-                                let path = pdd2.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
-                                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                                    use std::io::Write;
-                                    let event = telemetry_progress_event(label, "native");
-                                    let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
-                                }
+                                crate::run_stats::append_telemetry_event(&pdd2, &prid, label, "native");
                                 return;
                             }
                             if !tk2.is_empty() && !is_batch_noise_label(label) {
@@ -3183,12 +3154,7 @@ impl McpBatchDispatchQueue {
 
                 let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
                     if crate::llm_backend::is_telemetry_label(label) {
-                        let path = pdd.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
-                        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                            use std::io::Write;
-                            let event = telemetry_progress_event(label, "codex");
-                            let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
-                        }
+                        crate::run_stats::append_telemetry_event(&pdd, &prid, label, "codex");
                         return;
                     }
 

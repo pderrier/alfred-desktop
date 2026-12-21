@@ -4773,19 +4773,26 @@ mod tests {
 
     #[test]
     fn lookup_historical_for_position_returns_most_recent_when_multiple() {
-        // We write two files; the second one wins because file ordering
-        // sorts by mtime desc. Sleep a tiny bit between writes so the
-        // mtime resolution doesn't collapse the two timestamps into one.
+        // Two runs; the most recent (mtime desc) wins. Set the mtimes
+        // explicitly an hour apart: a short sleep was flaky under parallel
+        // test load (both files could get the same mtime).
         let dir = tempfile::tempdir().expect("tempdir");
         write_runstate(dir.path(), "run_old.json", json!([
             { "nom": "OVH GROUPE", "ticker": "OVH_OLD", "isin": "FR0014005HJ9",
               "compte": "PEA" }
         ]));
-        std::thread::sleep(std::time::Duration::from_millis(10));
         write_runstate(dir.path(), "run_new.json", json!([
             { "nom": "OVH GROUPE", "ticker": "OVH_NEW", "isin": "FR0014005HJ9",
               "compte": "PEA" }
         ]));
+        let now = std::time::SystemTime::now();
+        for (name, age_secs) in [("run_old.json", 3600), ("run_new.json", 0)] {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))
+                .and_then(|f| f.set_modified(now - std::time::Duration::from_secs(age_secs)))
+                .expect("set mtime");
+        }
         let hit = lookup_historical_for_position("OVH GROUPE", Some("PEA"), dir.path())
             .expect("expected match");
         assert_eq!(hit.ticker, "OVH_NEW", "must pick most recent run");

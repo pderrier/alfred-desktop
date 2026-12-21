@@ -50,6 +50,10 @@ body {
   justify-content: center;
   overflow-y: auto;
   background: #000000;
+  --splash-fg: #f1f5f8;
+  --splash-muted: #b9c5d0;
+  --splash-faint: #9aa8b5;
+  color: var(--splash-fg);
   transition: opacity 0.5s ease-out;
 }
 
@@ -70,7 +74,7 @@ body {
   justify-content: center;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.35);
+  color: var(--splash-faint);
   font-size: 0.9rem;
   cursor: pointer;
   border-radius: 4px;
@@ -98,8 +102,36 @@ body {
 
 .splash-image {
   width: min(380px, 60vw);
+  max-height: 60vh;
+  object-fit: contain;
   height: auto;
   margin-bottom: -0.5rem;
+}
+
+/* Connect step: logo left, setup right — the window never scrolls and the
+   logo is never cut; only the setup column scrolls if it gets long (Bêta
+   open). The minimum window (1100×760) fits both columns. */
+.splash-content:has(#splash-connect:not(.hidden)) {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(1.5rem, 4vw, 3.5rem);
+  max-height: 100vh;
+  box-sizing: border-box;
+}
+.splash-content:has(#splash-connect:not(.hidden)) .splash-image {
+  width: auto;
+  max-width: 36vw;
+  max-height: min(72vh, 580px);
+  margin: 0;
+  flex: none;
+}
+.splash-content:has(#splash-connect:not(.hidden)) .splash-text {
+  align-items: stretch;
+  width: min(24rem, 44vw);
+  max-height: calc(100vh - 4rem);
+  overflow-y: auto;
+  padding-right: 0.25rem;
 }
 
 .splash-text {
@@ -134,7 +166,7 @@ body {
 .splash-status {
   margin: 0;
   font-size: 0.82rem;
-  color: rgba(255, 255, 255, 0.5);
+  color: var(--splash-muted);
 }
 
 .splash-setup {
@@ -164,13 +196,13 @@ body {
 .splash-connect-label {
   font-size: 0.82rem;
   font-weight: 600;
-  color: var(--text-strong);
+  color: var(--splash-fg);
   min-width: 4rem;
 }
 .splash-connect-status {
   flex: 1;
   font-size: 0.75rem;
-  color: var(--sea-muted);
+  color: var(--splash-muted);
 }
 .splash-connect-actions {
   display: flex;
@@ -187,7 +219,7 @@ body {
   margin: 0;
   font-size: 0.85rem;
   font-weight: 700;
-  color: var(--text-strong);
+  color: var(--splash-fg);
 }
 
 .splash-setup-hint {
@@ -220,7 +252,7 @@ body {
   align-items: center;
   gap: 0.3rem;
   font-size: 0.78rem;
-  color: rgba(255, 255, 255, 0.8);
+  color: var(--splash-fg);
   cursor: pointer;
 }
 .splash-backend-option input[type="radio"] {
@@ -230,17 +262,17 @@ body {
   margin: 0.2rem 0 0.25rem;
   font-size: 0.74rem;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.75);
+  color: var(--splash-fg);
 }
 .splash-llm-note {
   margin: 0.2rem 0 0.3rem;
-  font-size: 0.68rem;
-  color: rgba(255, 255, 255, 0.45);
+  font-size: 0.72rem;
+  color: var(--splash-faint);
 }
 .splash-llm-beta {
   margin-top: 0.45rem;
   font-size: 0.72rem;
-  color: rgba(255, 255, 255, 0.6);
+  color: var(--splash-muted);
 }
 .splash-llm-beta > summary { cursor: pointer; }
 

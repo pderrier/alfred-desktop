@@ -50,6 +50,7 @@ mod health;
 mod helpers;
 mod llm;
 mod llm_backend;
+mod llm_models;
 mod llm_parsing;
 mod llm_prompts;
 mod mcp_progress_relay;

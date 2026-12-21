@@ -9,7 +9,7 @@ use std::env;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -17,19 +17,16 @@ use serde_json::{json, Value};
 
 use crate::llm_backend::ProgressFn;
 
-/// Last-resort default if /v1/models is unreachable AND no override is set.
-/// gpt-5 is widely available on accounts with API access; gpt-4.1 was a
-/// poor fallback because it lags newer models on schema compliance.
-const DEFAULT_MODEL: &str = "gpt-5";
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
 const MAX_TOOL_ROUNDS: usize = 30;
 const MAX_RETRIES: usize = 4;
 const RETRY_BASE_MS: u64 = 500;
 const MODEL_DISCOVERY_TIMEOUT_SECS: u64 = 30;
 
-/// Process-lifetime cache for the auto-selected model. `/v1/models` is
-/// hit at most once per process, not once per line analysis.
-static AUTO_SELECTED_MODEL: OnceLock<String> = OnceLock::new();
+/// Process-lifetime cache of the ranked `/v1/models` catalog. `/v1/models`
+/// is hit once per process (not once per line analysis); a failed listing is
+/// not cached so the next call retries it.
+static RANKED_CATALOG: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 // ── Configuration ─────────────────────────────────────────────────
 
@@ -67,46 +64,59 @@ fn api_base() -> String {
     DEFAULT_API_BASE.to_string()
 }
 
-/// Resolve model: explicit override > user setting > auto-detect best available.
-///
-/// Auto-detection is cached for the process lifetime via `AUTO_SELECTED_MODEL`,
-/// so repeated calls (one per line analysis) don't re-hit `/v1/models`.
-fn model_name() -> String {
-    if let Ok(m) = env::var("ALFRED_MODEL") {
-        let t = m.trim().to_string();
-        if !t.is_empty() {
-            return t;
-        }
-    }
-    if let Ok(m) = crate::runtime_settings::string_direct("openai_model") {
-        let t = m.trim().to_string();
-        if !t.is_empty() {
-            return t;
-        }
-    }
-    // Auto-detect, cached for process lifetime. OnceLock::get_or_init blocks
-    // concurrent callers until the first resolution completes.
-    AUTO_SELECTED_MODEL
-        .get_or_init(|| match resolve_best_model() {
-            Ok(model) => model,
-            Err(err) => {
-                crate::debug_log(&format!(
-                    "openai_client: auto-select failed ({err}), falling back to {DEFAULT_MODEL}"
-                ));
-                DEFAULT_MODEL.to_string()
-            }
-        })
-        .clone()
+fn trimmed_nonempty(value: String) -> Option<String> {
+    let t = value.trim().to_string();
+    (!t.is_empty()).then_some(t)
 }
 
-/// Query /v1/models and pick the best available model.
-/// Same ranking logic as the Codex backend: gpt-5.x > o4 > o3 > gpt-4.x
+/// Ordered model candidates: env `ALFRED_MODEL` > setting `openai_model` >
+/// the `/v1/models` catalog ranked by `llm_models::rank_models`. When the
+/// catalog cannot be listed, `LAST_RESORT_API_MODEL` stands in for it.
+fn model_candidates() -> Vec<String> {
+    let explicit: Vec<String> = [
+        env::var("ALFRED_MODEL").ok(),
+        crate::runtime_settings::string_direct("openai_model").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(trimmed_nonempty)
+    .collect();
+
+    let mut cached = RANKED_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.is_none() {
+        match list_ranked_models() {
+            Ok(ranked) => *cached = Some(ranked),
+            Err(err) => crate::debug_log(&format!(
+                "openai_client: model listing failed ({err}), falling back to {}",
+                crate::llm_models::LAST_RESORT_API_MODEL
+            )),
+        }
+    }
+    let catalog = cached
+        .clone()
+        .unwrap_or_else(|| vec![crate::llm_models::LAST_RESORT_API_MODEL.to_string()]);
+    let prefs = crate::llm_models::ModelPreferences { explicit, ..Default::default() };
+    let entries: Vec<crate::llm_models::CatalogEntry> = catalog
+        .into_iter()
+        .map(|id| crate::llm_models::CatalogEntry { id, is_default: false, hidden: false, upgrade: None })
+        .collect();
+    crate::llm_models::order_candidates(&prefs, &entries)
+}
+
+/// The model the next request uses: the first candidate the provider has not
+/// refused. `Err(llm_model_unavailable:…)` once every candidate was refused.
+fn select_model() -> Result<Option<String>> {
+    crate::llm_models::select_model(&model_candidates())
+}
+
+/// Query /v1/models and rank the ids best-first (`llm_models::rank_models`,
+/// shared with the codex backend).
 ///
-/// Every failure path logs explicitly so silent fallback to the default
-/// model is observable in the debug log.
-fn resolve_best_model() -> Result<String> {
+/// Every failure path logs explicitly so a fallback is observable in the
+/// debug log.
+fn list_ranked_models() -> Result<Vec<String>> {
     let key = api_key().map_err(|e| {
-        crate::debug_log(&format!("openai_client: resolve_best_model api_key error: {e}"));
+        crate::debug_log(&format!("openai_client: model listing api_key error: {e}"));
         e
     })?;
     let base = api_base();
@@ -142,57 +152,13 @@ fn resolve_best_model() -> Result<String> {
         return Err(anyhow!("no_models_available"));
     }
 
-    let (selected, best_score) = pick_best_model(&models);
+    let ranked = crate::llm_models::rank_models(&models);
     crate::debug_log(&format!(
-        "openai_client: auto-selected model {selected} (score={best_score}, {} available)",
-        models.len()
+        "openai_client: ranked {} models, best = {}",
+        ranked.len(),
+        ranked[0]
     ));
-    Ok(selected)
-}
-
-/// Pick the highest-scoring model from a list. Pure, testable.
-/// Returns (selected_model, best_score). Falls back to the first model
-/// in the list if none score above 0.
-fn pick_best_model(models: &[String]) -> (String, i32) {
-    let mut best: Option<&str> = None;
-    let mut best_score: i32 = -1;
-    for model in models {
-        let score = model_score(model);
-        if score > best_score {
-            best_score = score;
-            best = Some(model);
-        }
-    }
-    (
-        best.unwrap_or_else(|| models[0].as_str()).to_string(),
-        best_score,
-    )
-}
-
-/// Score a model name for ranking. Higher is better.
-/// gpt-5.x ranks above gpt-4.x; minor versions (5.1, 5.2) outrank 5.0.
-fn model_score(name: &str) -> i32 {
-    if name.starts_with("gpt-5") {
-        // Parse version: "gpt-5" -> 5.0, "gpt-5.1" -> 5.1, "gpt-5.2-mini" -> 5.2
-        // Use the FIRST hyphen-separated token after "gpt-" as the version string,
-        // accepting decimals (e.g. "5.2"). Multiply by 10 to keep an int score.
-        let version_str = name
-            .strip_prefix("gpt-")
-            .and_then(|s| s.split('-').next())
-            .unwrap_or("5");
-        let version: f32 = version_str.parse().unwrap_or(5.0);
-        (version * 10.0) as i32
-    } else if name.starts_with("gpt-4.1") {
-        41
-    } else if name.starts_with("o4") {
-        40
-    } else if name.starts_with("o3") {
-        30
-    } else if name.starts_with("gpt-4") {
-        20
-    } else {
-        0
-    }
+    Ok(ranked)
 }
 
 /// Whether a model is a reasoning model (o-series) that doesn't support temperature.
@@ -235,9 +201,28 @@ pub fn run_prompt(
     on_progress: Option<ProgressFn>,
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
 ) -> Result<Value> {
+    // Same model fallback as the codex path: a refused model is marked
+    // unusable process-wide and the request is retried once with the next.
+    crate::llm_models::run_with_model_fallback(
+        &mut (),
+        |_| select_model(),
+        |_, model| {
+            let model = model.unwrap_or(crate::llm_models::LAST_RESORT_API_MODEL);
+            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model)
+        },
+    )
+}
+
+/// One full Responses-API tool loop with an explicit model.
+fn run_prompt_with_model(
+    prompt: &str,
+    timeout_ms: u64,
+    on_progress: &Option<ProgressFn>,
+    artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+    model: &str,
+) -> Result<Value> {
     let key = api_key()?;
     let base = api_base();
-    let model = model_name();
     if let Some(ctx) = artifacts {
         crate::agentos_artifacts::merge_runtime_data(ctx, json!({ "model": model }));
     }
@@ -280,7 +265,7 @@ pub fn run_prompt(
             "tools": tools,
             "stream": true,
         });
-        if is_reasoning_model(&model) {
+        if is_reasoning_model(model) {
             // Reasoning models (o-series): no temperature, use reasoning effort instead
             body["reasoning"] = json!({"effort": "medium"});
         } else {
@@ -292,7 +277,7 @@ pub fn run_prompt(
 
         // Call Responses API with streaming
         let (response_id, output_items, usage) =
-            call_responses_streamed(&base, &key, &body, &on_progress, deadline, artifacts)?;
+            call_responses_streamed(&base, &key, &body, on_progress, deadline, artifacts)?;
         if let Some(ctx) = artifacts {
             if !usage.is_null() {
                 crate::agentos_artifacts::merge_runtime_data(ctx, json!({ "token_usage": usage }));
@@ -466,7 +451,7 @@ pub fn validate_api_key() -> Result<Value> {
         "ok": true,
         "backend": "native",
         "models_available": model_count,
-        "model": model_name(),
+        "model": select_model().ok().flatten(),
     }))
 }
 
@@ -851,66 +836,4 @@ fn extract_json_result(text: &str) -> Result<Value> {
         return Ok(v);
     }
     Err(anyhow!("openai_client:no_json_in_response"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_score_orders_gpt5_minor_versions() {
-        assert!(model_score("gpt-5.2") > model_score("gpt-5.1"));
-        assert!(model_score("gpt-5.1") > model_score("gpt-5"));
-        assert!(model_score("gpt-5") > model_score("gpt-4.1"));
-        assert!(model_score("gpt-4.1") > model_score("o4-mini"));
-        assert!(model_score("o4-mini") > model_score("o3-mini"));
-        assert!(model_score("o3-mini") > model_score("gpt-4o"));
-        assert!(model_score("gpt-4o") > model_score("text-embedding-ada-002"));
-    }
-
-    #[test]
-    fn model_score_handles_suffixed_variants() {
-        // Suffixes like "-mini", "-turbo", "-preview" should not lower the score
-        // below the base family — the family prefix decides ranking.
-        assert_eq!(model_score("gpt-5.2-mini"), model_score("gpt-5.2"));
-        assert_eq!(model_score("gpt-5-turbo"), model_score("gpt-5"));
-    }
-
-    #[test]
-    fn pick_best_model_selects_highest_version() {
-        let models = vec![
-            "gpt-3.5-turbo".to_string(),
-            "gpt-4.1".to_string(),
-            "gpt-5".to_string(),
-            "gpt-5.1".to_string(),
-            "gpt-5.2".to_string(),
-            "o3-mini".to_string(),
-            "text-embedding-3-small".to_string(),
-        ];
-        let (selected, score) = pick_best_model(&models);
-        assert_eq!(selected, "gpt-5.2");
-        assert_eq!(score, model_score("gpt-5.2"));
-    }
-
-    #[test]
-    fn pick_best_model_handles_only_legacy_models() {
-        // No gpt-5 family available — should pick the highest of what's there.
-        let models = vec!["gpt-4o".to_string(), "gpt-4.1".to_string()];
-        let (selected, _score) = pick_best_model(&models);
-        assert_eq!(selected, "gpt-4.1");
-    }
-
-    #[test]
-    fn pick_best_model_falls_back_to_first_when_all_zero() {
-        // No recognized model families — should pick first to avoid panic.
-        let models = vec!["unknown-1".to_string(), "unknown-2".to_string()];
-        let (selected, _score) = pick_best_model(&models);
-        assert_eq!(selected, "unknown-1");
-    }
-
-    #[test]
-    fn default_model_is_gpt5() {
-        // Regression guard: the last-resort fallback must NOT be gpt-4.1 again.
-        assert_eq!(DEFAULT_MODEL, "gpt-5");
-    }
 }

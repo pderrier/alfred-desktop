@@ -18,17 +18,29 @@ use crate::run_state;
 
 // ── Cancellation registry ────────────────────────────────────────────────
 
-// Cancel flags keyed by operation_id
-static CANCEL_FLAGS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+/// A registered cancel flag and the run it belongs to. Carrying the run_id
+/// here (not only in `ops_store`) lets `is_any_operation_cancelled_for_run`
+/// answer without ever touching `ops_store` — so a cancel check can never
+/// deadlock behind (or contend with) an `ops_store` holder.
+struct CancelEntry {
+    run_id: String,
+    flag: Arc<AtomicBool>,
+}
 
-fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+// Cancel flags keyed by operation_id
+static CANCEL_FLAGS: OnceLock<Mutex<HashMap<String, CancelEntry>>> = OnceLock::new();
+
+fn cancel_registry() -> &'static Mutex<HashMap<String, CancelEntry>> {
     CANCEL_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_cancel_flag(operation_id: &str) -> Arc<AtomicBool> {
+fn register_cancel_flag(operation_id: &str, run_id: &str) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut store) = cancel_registry().lock() {
-        store.insert(operation_id.to_string(), Arc::clone(&flag));
+        store.insert(
+            operation_id.to_string(),
+            CancelEntry { run_id: run_id.to_string(), flag: Arc::clone(&flag) },
+        );
     }
     flag
 }
@@ -47,8 +59,8 @@ pub fn request_cancellation(operation_id: &str) -> Result<serde_json::Value> {
     }
     // Set the cancel flag
     let found = if let Ok(store) = cancel_registry().lock() {
-        if let Some(flag) = store.get(safe_id) {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(entry) = store.get(safe_id) {
+            entry.flag.store(true, Ordering::Relaxed);
             true
         } else {
             false
@@ -115,8 +127,8 @@ fn is_cancelled(flag: &AtomicBool) -> bool {
 /// real worker thread. Mirrors `register_cancel_flag` + `request_cancellation`'s
 /// flag-store write, minus the side effects (codex kill, run-state patch).
 #[cfg(test)]
-pub fn test_register_and_trip_cancel_flag(operation_id: &str) {
-    let flag = register_cancel_flag(operation_id);
+pub fn test_register_and_trip_cancel_flag(operation_id: &str, run_id: &str) {
+    let flag = register_cancel_flag(operation_id, run_id);
     flag.store(true, Ordering::Relaxed);
 }
 
@@ -128,21 +140,16 @@ pub fn test_clear_cancel_flag(operation_id: &str) {
 // ── Global cancel check (callable from worker threads by operation_id) ───
 
 /// Check if any running operation has been cancelled. Used by dispatch workers.
+/// Never locks `ops_store` (see `CancelEntry`).
 pub fn is_any_operation_cancelled_for_run(run_id: &str) -> bool {
-    if let Ok(ops) = ops_store().lock() {
-        for record in ops.values() {
-            if record.run_id.as_deref() == Some(run_id) {
-                if let Ok(flags) = cancel_registry().lock() {
-                    if let Some(flag) = flags.get(&record.operation_id) {
-                        if flag.load(Ordering::Relaxed) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    cancel_registry()
+        .lock()
+        .map(|flags| {
+            flags
+                .values()
+                .any(|e| e.run_id == run_id && e.flag.load(Ordering::Relaxed))
+        })
+        .unwrap_or(false)
 }
 
 // ── Watchlist confirmation gate (Watchlist Curation v2 — D2) ─────────────
@@ -364,217 +371,11 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
         );
     }
 
-    let cancel_flag = register_cancel_flag(&operation_id);
+    let cancel_flag = register_cancel_flag(&operation_id, &run_id);
     let operation_id_for_thread = operation_id.clone();
     let worker_options_for_thread = worker_options.clone();
-    let cancel_flag_for_thread = Arc::clone(&cancel_flag);
     thread::spawn(move || {
-        let llm_token = worker_options_for_thread
-            .get("llm_token")
-            .and_then(|value| value.as_str())
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        crate::debug_log(&format!("analysis: worker thread started for {}", operation_id_for_thread));
-        let outcome =
-            execute_native_local_analysis_workflow(Some(worker_options_for_thread), llm_token.as_deref());
-        let finished_at_ms = now_epoch_ms();
-        match &outcome {
-            Ok(_) => crate::debug_log(&format!("analysis: worker completed for {}", operation_id_for_thread)),
-            Err(e) => crate::debug_log(&format!("analysis: worker FAILED for {}: {}", operation_id_for_thread, e)),
-        }
-        // Cleanup: flush cache, unregister cancel flag
-        crate::run_state_cache::flush_to_disk();
-        unregister_cancel_flag(&operation_id_for_thread);
-        // v0.4.0 P0-11: release the run-session slot. A subsequent api_get
-        // outside of a run must NOT carry a stale X-Run-Session header
-        // (the server would 401 with `run_session_invalid` and confuse
-        // diagnostics). Idempotent — safe to call twice if cancellation
-        // already cleared it.
-        crate::alfred_api_client::clear_active_run_session();
-        if let Ok(ref payload) = outcome {
-            if let Some(rid) = payload.get("result").and_then(|v| v.get("run_id")).and_then(|v| v.as_str()) {
-                crate::run_state_cache::clear_run(rid);
-            }
-        }
-        // Stop the run-narration loop for this run (idempotent if never started).
-        if let Some(rid) = ops_store()
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&operation_id_for_thread).and_then(|r| r.run_id.clone()))
-        {
-            crate::run_narrator::stop(&rid);
-        }
-        // If cancelled, override outcome to aborted
-        let outcome = if is_cancelled(&cancel_flag_for_thread) {
-            crate::debug_log(&format!("analysis: worker cancelled for {}", operation_id_for_thread));
-            Err(anyhow!("run_aborted:analysis stopped by user"))
-        } else {
-            outcome
-        };
-        if let Ok(mut store) = ops_store().lock() {
-            if let Some(record) = store.get_mut(&operation_id_for_thread) {
-                match outcome {
-                    Ok(payload) => {
-                        let worker_result = payload
-                            .get("result")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        let run_id = worker_result
-                            .get("run_id")
-                            .and_then(|v| v.as_str())
-                            .map(|v| v.to_string());
-                        let final_payload_result = (|| -> Result<serde_json::Value> {
-                            if let Some(collection_state) = worker_result
-                                .get("collection")
-                                .and_then(|value| value.get("collection_state"))
-                            {
-                                if let Some(delegated_run_id) = run_id.clone() {
-                                    persist_native_collection_state(&delegated_run_id, collection_state)?;
-                                }
-                            }
-                            if worker_result
-                                .get("finalization_delegated")
-                                .and_then(|v| v.as_bool())
-                                == Some(true)
-                            {
-                                match run_id.clone() {
-                                    Some(delegated_run_id) => {
-                                        // catch_unwind: a panic in the synthesis (e.g. UTF-8 boundary)
-                                        // must not leave the run stuck in "running" forever
-                                        let synthesis_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            let data_dir = crate::resolve_runtime_state_dir()
-                                                .parent()
-                                                .map(|p| p.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| ".".to_string());
-                                            crate::native_mcp_analysis::run_synthesis_turn(&delegated_run_id, &data_dir)
-                                        }));
-                                        match synthesis_result {
-                                            Ok(inner) => inner,
-                                            Err(panic_info) => {
-                                                let msg = panic_info
-                                                    .downcast_ref::<String>()
-                                                    .map(|s| s.as_str())
-                                                    .or_else(|| panic_info.downcast_ref::<&str>().copied())
-                                                    .unwrap_or("unknown panic");
-                                                crate::debug_log(&format!("analysis: synthesis panicked: {msg}"));
-                                                Err(anyhow!("synthesis_panicked:{msg}"))
-                                            }
-                                        }
-                                    }.map(|finalized| {
-                                            let mut merged_result = worker_result.clone();
-                                            if let (Some(source), Some(target)) =
-                                                (finalized.as_object(), merged_result.as_object_mut())
-                                            {
-                                                for (key, value) in source {
-                                                    target.insert(key.clone(), value.clone());
-                                                }
-                                            }
-                                            json!({
-                                                "ok": true,
-                                                "action": "analysis:run-start-local",
-                                                "result": merged_result
-                                            })
-                                        }),
-                                    None => Err(anyhow!("analysis_run_start_local_failed:missing_run_id")),
-                                }
-                            } else {
-                                Ok(payload)
-                            }
-                        })();
-                        let final_payload = match final_payload_result {
-                            Ok(payload) => payload,
-                            Err(error) => {
-                                let message = error.to_string();
-                                let code = infer_error_code(&message);
-                                // Mark run_state on disk as failed (not just ops_store)
-                                if let Some(ref rid) = run_id {
-                                    let _ = crate::patch_run_state_direct_with(rid, |rs| {
-                                        if let Some(obj) = rs.as_object_mut() {
-                                            let orch = obj.entry("orchestration".to_string())
-                                                .or_insert_with(|| serde_json::json!({}));
-                                            if let Some(o) = orch.as_object_mut() {
-                                                o.insert("status".to_string(), serde_json::json!("failed"));
-                                                o.insert("stage".to_string(), serde_json::json!("failed"));
-                                                o.insert("finished_at".to_string(), serde_json::json!(crate::now_iso_string()));
-                                                o.insert("error_code".to_string(), serde_json::json!(&code));
-                                                o.insert("error_message".to_string(), serde_json::json!(&message));
-                                            }
-                                        }
-                                    });
-                                }
-                                // Collect stats even on failure (partial data is valuable)
-                                if let Some(ref rid) = run_id {
-                                    let data_dir = crate::resolve_runtime_state_dir()
-                                        .parent().map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| ".".to_string());
-                                    crate::run_stats::collect_and_persist(rid, &data_dir);
-                                }
-                                record.status = "failed".to_string();
-                                record.stage = "failed".to_string();
-                                record.run_id = run_id;
-                                record.result = None;
-                                record.finished_at_ms = Some(finished_at_ms);
-                                record.error_code = Some(code);
-                                record.error_message = Some(message);
-                                return;
-                            }
-                        };
-                        let final_stage = final_payload
-                            .get("result")
-                            .and_then(|v| v.get("orchestration_status"))
-                            .and_then(|v| v.as_str())
-                            .map(|status| {
-                                if status == "completed_degraded" {
-                                    "completed_degraded".to_string()
-                                } else {
-                                    "completed".to_string()
-                                }
-                            })
-                            .unwrap_or_else(|| "completed".to_string());
-                        // Collect and persist run statistics
-                        if let Some(ref rid) = run_id {
-                            let data_dir = crate::resolve_runtime_state_dir()
-                                .parent().map(|p| p.to_string_lossy().to_string())
-                                .unwrap_or_else(|| ".".to_string());
-                            crate::run_stats::collect_and_persist(rid, &data_dir);
-                        }
-                        record.status = "completed".to_string();
-                        record.stage = final_stage;
-                        record.run_id = run_id;
-                        record.result = Some(final_payload);
-                        record.finished_at_ms = Some(finished_at_ms);
-                        record.error_code = None;
-                        record.error_message = None;
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        let error_code = infer_error_code(&message);
-                        record.status = "failed".to_string();
-                        record.stage = "failed".to_string();
-                        record.result = None;
-                        record.finished_at_ms = Some(finished_at_ms);
-                        record.error_code = Some(error_code.clone());
-                        record.error_message = Some(message.clone());
-                        // Persist error to run state file for debugging
-                        if let Some(rid) = record.run_id.as_ref() {
-                            let err_code = error_code.clone();
-                            let err_msg = message.clone();
-                            let _ = run_state::patch_run_state_with(rid, move |state| {
-                                if let Some(obj) = state.as_object_mut() {
-                                    obj.insert("orchestration".to_string(), json!({
-                                        "status": "failed",
-                                        "stage": "failed",
-                                        "error_code": err_code,
-                                        "error_message": err_msg,
-                                        "updated_at": crate::helpers::now_iso_string()
-                                    }));
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        run_analysis_worker(&operation_id_for_thread, worker_options_for_thread, &cancel_flag);
     });
 
     Ok(json!({
@@ -588,6 +389,244 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
             "started_at_ms": started_at_ms
         }
     }))
+}
+
+/// Terminal state of an analysis operation. Computed by
+/// `finalize_worker_outcome` WITHOUT holding `ops_store`, then applied to the
+/// record in one short critical section.
+struct WorkerFinal {
+    status: &'static str,
+    stage: String,
+    /// `Some(id)` overwrites the record's run_id; `None` keeps it.
+    run_id: Option<Option<String>>,
+    result: Option<serde_json::Value>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+}
+
+impl WorkerFinal {
+    fn failed(run_id: Option<Option<String>>, message: String) -> Self {
+        Self {
+            status: "failed",
+            stage: "failed".to_string(),
+            run_id,
+            result: None,
+            error_code: Some(infer_error_code(&message)),
+            error_message: Some(message),
+        }
+    }
+
+    fn apply(self, record: &mut AnalysisOperationRecord, finished_at_ms: u64) {
+        record.status = self.status.to_string();
+        record.stage = self.stage;
+        if let Some(run_id) = self.run_id {
+            record.run_id = run_id;
+        }
+        record.result = self.result;
+        record.finished_at_ms = Some(finished_at_ms);
+        record.error_code = self.error_code;
+        record.error_message = self.error_message;
+    }
+}
+
+fn record_run_id(operation_id: &str) -> Option<String> {
+    ops_store()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(operation_id).and_then(|r| r.run_id.clone()))
+}
+
+fn runtime_data_dir() -> String {
+    crate::resolve_runtime_state_dir()
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// Body of the analysis worker thread spawned by `start_analysis`.
+///
+/// Invariant (run 01a297ab1294 hang): the delegated finalization — coverage
+/// reprise + synthesis, which can take minutes — runs WITHOUT holding
+/// `ops_store` (status polls, Stop and the reprise's own cancel checks all
+/// need it) and with the cancel flag still registered, so Stop keeps working
+/// until the operation reaches its terminal state.
+fn run_analysis_worker(operation_id: &str, worker_options: serde_json::Value, cancel_flag: &AtomicBool) {
+    let llm_token = worker_options
+        .get("llm_token")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    crate::debug_log(&format!("analysis: worker thread started for {operation_id}"));
+    let outcome = execute_native_local_analysis_workflow(Some(worker_options), llm_token.as_deref());
+    let finished_at_ms = now_epoch_ms();
+    match &outcome {
+        Ok(_) => crate::debug_log(&format!("analysis: worker completed for {operation_id}")),
+        Err(e) => crate::debug_log(&format!("analysis: worker FAILED for {operation_id}: {e}")),
+    }
+    crate::run_state_cache::flush_to_disk();
+    // v0.4.0 P0-11: release the run-session slot. A subsequent api_get
+    // outside of a run must NOT carry a stale X-Run-Session header
+    // (the server would 401 with `run_session_invalid` and confuse
+    // diagnostics). Idempotent — safe to call twice if cancellation
+    // already cleared it.
+    crate::alfred_api_client::clear_active_run_session();
+    if let Ok(ref payload) = outcome {
+        if let Some(rid) = payload.get("result").and_then(|v| v.get("run_id")).and_then(|v| v.as_str()) {
+            crate::run_state_cache::clear_run(rid);
+        }
+    }
+    let record_run = record_run_id(operation_id);
+    // Stop the run-narration loop for this run (idempotent if never started).
+    if let Some(rid) = record_run.as_deref() {
+        crate::run_narrator::stop(rid);
+    }
+    let outcome = if is_cancelled(cancel_flag) {
+        crate::debug_log(&format!("analysis: worker cancelled for {operation_id}"));
+        Err(anyhow!("run_aborted:analysis stopped by user"))
+    } else {
+        outcome
+    };
+
+    let final_state = finalize_worker_outcome(outcome, record_run);
+    unregister_cancel_flag(operation_id);
+    if let Ok(mut store) = ops_store().lock() {
+        if let Some(record) = store.get_mut(operation_id) {
+            final_state.apply(record, finished_at_ms);
+        }
+    }
+}
+
+/// Run the delegated finalization (if any) and compute the operation's
+/// terminal state, persisting failures to the run state on disk.
+fn finalize_worker_outcome(
+    outcome: Result<serde_json::Value>,
+    record_run_id: Option<String>,
+) -> WorkerFinal {
+    let payload = match outcome {
+        Ok(payload) => payload,
+        Err(error) => {
+            let final_state = WorkerFinal::failed(None, error.to_string());
+            // Persist error to run state file for debugging
+            if let Some(rid) = record_run_id.as_ref() {
+                let err_code = final_state.error_code.clone();
+                let err_msg = final_state.error_message.clone();
+                let _ = run_state::patch_run_state_with(rid, move |state| {
+                    if let Some(obj) = state.as_object_mut() {
+                        obj.insert("orchestration".to_string(), json!({
+                            "status": "failed",
+                            "stage": "failed",
+                            "error_code": err_code,
+                            "error_message": err_msg,
+                            "updated_at": crate::helpers::now_iso_string()
+                        }));
+                    }
+                });
+            }
+            return final_state;
+        }
+    };
+
+    let worker_result = payload.get("result").cloned().unwrap_or_else(|| json!({}));
+    let run_id = worker_result
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .map(|v| v.to_string());
+    let final_payload_result = (|| -> Result<serde_json::Value> {
+        if let Some(collection_state) = worker_result
+            .get("collection")
+            .and_then(|value| value.get("collection_state"))
+        {
+            if let Some(delegated_run_id) = run_id.clone() {
+                persist_native_collection_state(&delegated_run_id, collection_state)?;
+            }
+        }
+        if worker_result.get("finalization_delegated").and_then(|v| v.as_bool()) != Some(true) {
+            return Ok(payload);
+        }
+        let delegated_run_id = run_id
+            .clone()
+            .ok_or_else(|| anyhow!("analysis_run_start_local_failed:missing_run_id"))?;
+        // catch_unwind: a panic in the synthesis (e.g. UTF-8 boundary)
+        // must not leave the run stuck in "running" forever
+        let synthesis_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::native_mcp_analysis::run_synthesis_turn(&delegated_run_id, &runtime_data_dir())
+        }));
+        let finalized = match synthesis_result {
+            Ok(inner) => inner?,
+            Err(panic_info) => {
+                let msg = panic_info
+                    .downcast_ref::<String>()
+                    .map(|s| s.as_str())
+                    .or_else(|| panic_info.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                crate::debug_log(&format!("analysis: synthesis panicked: {msg}"));
+                return Err(anyhow!("synthesis_panicked:{msg}"));
+            }
+        };
+        let mut merged_result = worker_result.clone();
+        if let (Some(source), Some(target)) = (finalized.as_object(), merged_result.as_object_mut()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "action": "analysis:run-start-local",
+            "result": merged_result
+        }))
+    })();
+
+    let final_payload = match final_payload_result {
+        Ok(payload) => payload,
+        Err(error) => {
+            let final_state = WorkerFinal::failed(Some(run_id.clone()), error.to_string());
+            if let Some(ref rid) = run_id {
+                // Mark run_state on disk as failed (not just ops_store)
+                let code = final_state.error_code.clone();
+                let message = final_state.error_message.clone();
+                let _ = crate::patch_run_state_direct_with(rid, |rs| {
+                    if let Some(obj) = rs.as_object_mut() {
+                        let orch = obj.entry("orchestration".to_string())
+                            .or_insert_with(|| serde_json::json!({}));
+                        if let Some(o) = orch.as_object_mut() {
+                            o.insert("status".to_string(), serde_json::json!("failed"));
+                            o.insert("stage".to_string(), serde_json::json!("failed"));
+                            o.insert("finished_at".to_string(), serde_json::json!(crate::now_iso_string()));
+                            o.insert("error_code".to_string(), serde_json::json!(&code));
+                            o.insert("error_message".to_string(), serde_json::json!(&message));
+                        }
+                    }
+                });
+                // Collect stats even on failure (partial data is valuable)
+                crate::run_stats::collect_and_persist(rid, &runtime_data_dir());
+            }
+            return final_state;
+        }
+    };
+    let final_stage = final_payload
+        .get("result")
+        .and_then(|v| v.get("orchestration_status"))
+        .and_then(|v| v.as_str())
+        .map(|status| {
+            if status == "completed_degraded" {
+                "completed_degraded".to_string()
+            } else {
+                "completed".to_string()
+            }
+        })
+        .unwrap_or_else(|| "completed".to_string());
+    // Collect and persist run statistics
+    if let Some(ref rid) = run_id {
+        crate::run_stats::collect_and_persist(rid, &runtime_data_dir());
+    }
+    WorkerFinal {
+        status: "completed",
+        stage: final_stage,
+        run_id: Some(run_id),
+        result: Some(final_payload),
+        error_code: None,
+        error_message: None,
+    }
 }
 
 pub fn poll_analysis_status(operation_id: String) -> Result<serde_json::Value> {

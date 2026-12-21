@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.1
+
+**Required update.** Alfred is dark again by default.
+
+### Fixed
+
+- **Dark theme by default.** v0.5.0 opened in a light theme even when « Sombre » was selected: your saved theme was only applied after changing it in Settings. Alfred now starts in its dark theme like before; the light theme is used only if you choose « Clair » (or « Comme le système » on a light Windows theme).
+- **Desktop shortcut icon.** Installing or updating now refreshes existing Alfred shortcuts to the new icon.
+
 ## v0.5.0
 
 **Required update.** A redesigned app: clearer, more reliable, and cheaper on your ChatGPT usage.

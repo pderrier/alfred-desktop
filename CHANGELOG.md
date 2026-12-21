@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.16
+
+**Required update.** Fixes analyses failing with "model is not supported when using Codex with a ChatGPT account".
+
+### What's new
+
+- **Analyses work again with a ChatGPT sign-in.** The Codex runtime bundled with Alfred had become outdated: it offered a model that OpenAI now rejects for ChatGPT accounts, so every line of an analysis failed. This release ships an up-to-date Codex runtime.
+- **Recent trades from Finary.** Alfred now reads your securities orders from Finary's current endpoint (the previous one was retired). If it can't load them, it shows an empty list instead of failing.
+
+### Compatibility
+
+- **Required.** Earlier versions keep the outdated Codex runtime, so analyses fail for ChatGPT sign-ins.
+- Privacy and authentication unchanged — your sign-in token is never sent to the server.
+
 ## v0.4.15
 
 **Required update.** Restores the full portfolio synthesis in your report and fixes several analysis-quality issues.

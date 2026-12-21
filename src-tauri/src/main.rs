@@ -22,6 +22,9 @@ mod native_collection_dispatch;
 mod native_collection_helpers;
 #[path = "services/native_collection_modes.rs"]
 mod native_collection_modes;
+// Finary archived-history accounts / deleted positions / user-hidden accounts.
+#[path = "services/finary_account_visibility.rs"]
+mod finary_account_visibility;
 // P0-58 (2026-05-23) — re-analysis predicate (date / cold / drift / news).
 #[path = "services/force_reanalyse.rs"]
 mod force_reanalyse;
@@ -573,6 +576,21 @@ async fn finary_invalidate_snapshot_local() -> Result<serde_json::Value, String>
         .await
         .map_err(|e| format!("finary_invalidate_snapshot_failed:join:{e}"))?
         .map_err(|e| e.to_string())
+}
+
+/// Hide (`hidden = true`) or restore Finary accounts by their stable key
+/// (slug) — persists `account_visibility` and re-projects the latest snapshot.
+#[tauri::command]
+async fn finary_set_accounts_hidden_local(
+    keys: Vec<String>,
+    hidden: bool,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_collection::set_finary_accounts_hidden(&keys, hidden)
+    })
+    .await
+    .map_err(|e| format!("finary_set_accounts_hidden_failed:join:{e}"))?
+    .map_err(|e| e.to_string())
 }
 
 // ── CSV import preview ──────────────────────────────────────────────────
@@ -1253,6 +1271,7 @@ fn run_tauri_app() -> anyhow::Result<()> {
             check_api_auth_local,
             finary_sync_snapshot_local,
             finary_invalidate_snapshot_local,
+            finary_set_accounts_hidden_local,
             preview_csv_import_local,
             validate_isin_local,
             csv_import_apply_corrections_local,

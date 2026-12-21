@@ -257,6 +257,16 @@ pub(crate) fn diagnose_run_quality(
     })
 }
 
+/// Fields `build_finary_snapshot` adds next to the UI-contract fields that
+/// must survive `normalize_finary_snapshot` (whitelist — contract-tested).
+pub(crate) const FINARY_SNAPSHOT_PARALLEL_FIELDS: [&str; 5] = [
+    "holdings_accounts",
+    "portfolio_summary",
+    "cash_by_currency",
+    "hidden_accounts",
+    "account_keys",
+];
+
 pub(crate) fn normalize_finary_snapshot(snapshot: &Value) -> Value {
     let positions = as_array(snapshot.get("positions"))
         .iter()
@@ -296,8 +306,10 @@ pub(crate) fn normalize_finary_snapshot(snapshot: &Value) -> Value {
         }
     }
     // Preserve cross-account context fields (Phase 1) — never consumed by UI,
-    // only by the per-account synthesis prompt builders.
-    for key in ["holdings_accounts", "portfolio_summary", "cash_by_currency"] {
+    // only by the per-account synthesis prompt builders — and the account
+    // visibility fields (`hidden_accounts`, `account_keys`) read by the account
+    // list. Pinned by `normalize_finary_snapshot_preserves_parallel_fields`.
+    for key in FINARY_SNAPSHOT_PARALLEL_FIELDS {
         if let Some(value) = snapshot.get(key) {
             if let Some(obj) = result.as_object_mut() {
                 obj.insert(key.to_string(), value.clone());

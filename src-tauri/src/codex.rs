@@ -6,21 +6,25 @@
 //!
 //! Public API consumed by `llm.rs`:
 //! - `run_codex_prompt_with_progress()` — same signature as the legacy proxy
-//! - `kill_all_active()` — sends `turn/interrupt` instead of process kill
+//! - `interrupt_active_turns()` — Stop: `turn/interrupt` to every running
+//!   analysis turn without taking its slot (see `TurnControl`)
 //! - `ensure_codex_available()` — checks binary + app-server capability
 //! - `stop_app_server()` — clean shutdown on app exit
 
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+
+use crate::llm_backend::InterruptToken;
 
 // ── Windows: hide child process console windows ──────────────────────
 /// Apply CREATE_NO_WINDOW flag on Windows to prevent console flashing.
@@ -347,18 +351,242 @@ pub enum JsonRpcMessage {
 // ── AppServerClient ───────────────────────────────────────────────
 
 /// Long-lived client managing a `codex app-server` child process.
-/// Communicates via newline-delimited JSON-RPC 2.0 over stdio.
+/// Communicates via newline-delimited JSON-RPC 2.0 over stdio. Everything an
+/// interrupter needs (stdin, process, running turn) lives in `control`, so
+/// Stop reaches a turn while the turn loop holds the client.
 pub struct AppServerClient {
-    child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    control: Arc<TurnControl>,
+    stdout: BufReader<Box<dyn Read + Send>>,
     stderr: Option<ChildStderr>,
-    next_id: AtomicU64,
     initialized: bool,
-    /// Active thread ID (set after `thread/start`).
-    pub active_thread_id: Option<String>,
-    /// Active turn ID (set after `turn/started` notification).
-    pub active_turn_id: Option<String>,
+}
+
+// ── Turn interruption (Stop, batch timeout) ──────────────────────────
+//
+// A running turn holds its pool slot's mutex for the whole turn (the turn
+// loop blocks reading the app-server's stdout), so an interrupter can never
+// take the slot. It goes through the client's shared `TurnControl` instead:
+// the stdin writer (each message is written whole under its lock, never held
+// across a read), the running turn's ids and the call's `InterruptToken`.
+// `interrupt_active_turns` (via `llm_backend::interrupt_in_flight`) sends
+// `turn/interrupt` to every interrupted turn; a turn whose id is not known
+// yet is interrupted as soon as it is (`TurnControl::set_turn`); a call that
+// has not started its turn yet never starts it. A turn still running
+// `INTERRUPT_GRACE` after its interrupt gets its app-server killed (its
+// stdout closes, the turn loop ends; the slot respawns on next use).
+
+/// How long a turn may keep running after `turn/interrupt` before its
+/// app-server process is killed.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+
+/// The call currently holding a client, as seen by an interrupter.
+#[derive(Default)]
+struct TurnState {
+    /// Interrupt token of the holding call (`None`: idle, or a call that is
+    /// never interrupted — run narration).
+    token: Option<InterruptToken>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    /// `turn/interrupt` already sent for `turn_id`.
+    interrupt_sent: bool,
+}
+
+impl TurnState {
+    fn interrupted(&self) -> bool {
+        self.token.is_some_and(InterruptToken::is_interrupted)
+    }
+}
+
+/// The part of an app-server client shared with interrupters (see the
+/// section comment).
+struct TurnControl {
+    writer: Mutex<Box<dyn Write + Send>>,
+    /// `None` only for a client built on test streams.
+    child: Mutex<Option<Child>>,
+    next_id: AtomicU64,
+    turn: Mutex<TurnState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl TurnControl {
+    fn new(writer: Box<dyn Write + Send>, child: Option<Child>) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+            next_id: AtomicU64::new(0),
+            turn: Mutex::new(TurnState::default()),
+        }
+    }
+
+    fn write_message(&self, msg: &Value) -> Result<()> {
+        let mut serialized = serde_json::to_string(msg)
+            .map_err(|e| anyhow!("codex_app_server_serialize_failed:{e}"))?;
+        crate::debug_log(&format!("codex app-server TX: {}", truncate(&serialized, 200)));
+        serialized.push('\n');
+        let mut writer = lock(&self.writer);
+        writer
+            .write_all(serialized.as_bytes())
+            .map_err(|e| anyhow!("codex_app_server_write_failed:{e}"))?;
+        writer
+            .flush()
+            .map_err(|e| anyhow!("codex_app_server_flush_failed:{e}"))
+    }
+
+    fn send_request(&self, method: &str, params: Value) -> Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.write_message(&json!({"method": method, "id": id, "params": params}))?;
+        Ok(id)
+    }
+
+    /// A call takes the client; `token` interrupts it (`None`: never).
+    fn begin(&self, token: Option<InterruptToken>) {
+        *lock(&self.turn) = TurnState { token, ..TurnState::default() };
+    }
+
+    /// The call released the client.
+    fn end(&self) {
+        *lock(&self.turn) = TurnState::default();
+    }
+
+    fn is_interrupted(&self) -> bool {
+        lock(&self.turn).interrupted()
+    }
+
+    /// `Err` once the holding call is interrupted — checked before any
+    /// request that would start model work.
+    fn check_interrupted(&self) -> Result<()> {
+        if self.is_interrupted() {
+            Err(crate::llm_backend::interrupted_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_thread(&self, thread_id: &str) {
+        let mut turn = lock(&self.turn);
+        turn.thread_id = Some(thread_id.to_string());
+        turn.turn_id = None;
+        turn.interrupt_sent = false;
+    }
+
+    /// Record the running turn's id. When the call was interrupted before the
+    /// id was known, the interrupt is sent now; returns the interrupted turn.
+    fn set_turn(&self, turn_id: &str) -> Option<String> {
+        let mut turn = lock(&self.turn);
+        if turn.turn_id.as_deref() == Some(turn_id) {
+            return None;
+        }
+        turn.turn_id = Some(turn_id.to_string());
+        turn.interrupt_sent = false;
+        if turn.interrupted() {
+            self.send_interrupt(&mut turn)
+        } else {
+            None
+        }
+    }
+
+    fn clear_turn(&self) {
+        lock(&self.turn).turn_id = None;
+    }
+
+    /// Interrupt the running turn if its call is interrupted. Returns the
+    /// interrupted turn id (`None`: idle, not interrupted, id not known yet —
+    /// `set_turn` sends it then — or already sent).
+    fn interrupt(&self) -> Option<String> {
+        let mut turn = lock(&self.turn);
+        if !turn.interrupted() {
+            return None;
+        }
+        self.send_interrupt(&mut turn)
+    }
+
+    fn send_interrupt(&self, turn: &mut TurnState) -> Option<String> {
+        if turn.interrupt_sent {
+            return None;
+        }
+        let (Some(thread_id), Some(turn_id)) = (turn.thread_id.clone(), turn.turn_id.clone()) else {
+            return None;
+        };
+        crate::debug_log(&format!("codex app-server: interrupting turn {turn_id}"));
+        if let Err(e) = self.send_request("turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id})) {
+            crate::debug_log(&format!("codex app-server: turn/interrupt not sent: {e}"));
+        }
+        turn.interrupt_sent = true;
+        Some(turn_id)
+    }
+
+    /// Kill the app-server when `turn_id` is still running (the interrupt
+    /// was not honoured). Returns whether it was killed.
+    fn kill_if_still_running(&self, turn_id: &str) -> bool {
+        if lock(&self.turn).turn_id.as_deref() != Some(turn_id) {
+            return false;
+        }
+        crate::debug_log(&format!(
+            "codex app-server: turn {turn_id} still running {}s after its interrupt — killing the app-server",
+            INTERRUPT_GRACE.as_secs()
+        ));
+        if let Some(child) = lock(&self.child).as_mut() {
+            let _ = child.kill();
+        }
+        true
+    }
+
+    fn is_alive(&self) -> bool {
+        match lock(&self.child).as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => true,
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(child) = lock(&self.child).as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Every live interruptible app-server (analysis pool slots, synthesis
+/// clients). Weak: a dropped client leaves the registry by itself.
+static INTERRUPTIBLE: OnceLock<Mutex<Vec<Weak<TurnControl>>>> = OnceLock::new();
+
+fn interruptible_registry() -> MutexGuard<'static, Vec<Weak<TurnControl>>> {
+    let mut registry = lock(INTERRUPTIBLE.get_or_init(|| Mutex::new(Vec::new())));
+    registry.retain(|w| w.strong_count() > 0);
+    registry
+}
+
+fn register_interruptible(control: &Arc<TurnControl>) {
+    interruptible_registry().push(Arc::downgrade(control));
+}
+
+/// Kill `control`'s app-server if `turn_id` outlives `grace`.
+fn arm_kill_watchdog(control: Arc<TurnControl>, turn_id: String, grace: Duration) {
+    let spawned = std::thread::Builder::new()
+        .name("codex-interrupt-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            control.kill_if_still_running(&turn_id);
+        });
+    if let Err(e) = spawned {
+        crate::debug_log(&format!("codex app-server: interrupt watchdog not started: {e}"));
+    }
+}
+
+/// Send `turn/interrupt` to every running turn of an interrupted call on
+/// every interruptible app-server — without taking any slot mutex — and arm
+/// the kill watchdog for each. Called by `llm_backend::interrupt_in_flight`
+/// right after it moved the interrupt epoch.
+pub(crate) fn interrupt_active_turns() {
+    let controls: Vec<Arc<TurnControl>> = interruptible_registry().iter().filter_map(Weak::upgrade).collect();
+    for control in controls {
+        if let Some(turn_id) = control.interrupt() {
+            arm_kill_watchdog(control, turn_id, INTERRUPT_GRACE);
+        }
+    }
 }
 
 /// Pool of app-server processes for parallel line analysis.
@@ -429,9 +657,11 @@ struct SpawnProfile {
     /// Extra `-c key=value` overrides (validated by codex: an unknown key
     /// makes the app-server exit at spawn).
     config: &'static [&'static str],
+    /// Analysis work: Stop interrupts its turns (`interrupt_active_turns`).
+    interruptible: bool,
 }
 
-const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config: &[] };
+const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config: &[], interruptible: true };
 
 /// Run narration: no MCP server, no web search, no built-in tool, low
 /// reasoning effort. Every key verified against codex 0.179
@@ -439,6 +669,7 @@ const ANALYSIS_PROFILE: SpawnProfile = SpawnProfile { mcp: McpTools::All, config
 /// in a zero-token check (spawn + initialize + thread/start, no turn).
 const NARRATION_PROFILE: SpawnProfile = SpawnProfile {
     mcp: McpTools::None,
+    interruptible: false,
     config: &[
         "web_search=\"disabled\"",
         "model_reasoning_effort=\"low\"",
@@ -521,50 +752,72 @@ impl AppServerClient {
             .ok_or_else(|| anyhow!("codex_app_server_stdout_unavailable"))?;
         let stderr = child.stderr.take();
 
-        Ok(Self {
-            child,
-            stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
+        Ok(Self::assemble(
+            Box::new(stdout),
+            Box::new(BufWriter::new(stdin)),
             stderr,
-            next_id: AtomicU64::new(0),
-            initialized: false,
-            active_thread_id: None,
-            active_turn_id: None,
-        })
+            Some(child),
+            profile.interruptible,
+        ))
     }
 
-    fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+    /// Wire a client over the app-server's stdout / stdin (registered for
+    /// Stop when `interruptible`).
+    fn assemble(
+        stdout: Box<dyn Read + Send>,
+        stdin: Box<dyn Write + Send>,
+        stderr: Option<ChildStderr>,
+        child: Option<Child>,
+        interruptible: bool,
+    ) -> Self {
+        let control = Arc::new(TurnControl::new(stdin, child));
+        if interruptible {
+            register_interruptible(&control);
+        }
+        Self { control, stdout: BufReader::new(stdout), stderr, initialized: false }
     }
 
     /// Send a JSON-RPC request (has `id`, expects a response). Returns the request ID.
     pub fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
-        let id = self.next_id();
-        let msg = json!({"method": method, "id": id, "params": params});
-        self.write_message(&msg)?;
-        Ok(id)
+        self.control.send_request(method, params)
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
     pub fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
-        let msg = json!({"method": method, "params": params});
-        self.write_message(&msg)
+        self.control.write_message(&json!({"method": method, "params": params}))
+    }
+
+    /// Run one call on this client, interruptible by `token` (`None`: never).
+    /// An already-interrupted call does not start.
+    fn run_call<R>(&mut self, token: Option<InterruptToken>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        self.control.begin(token);
+        let result = self.control.check_interrupted().and_then(|()| f(self));
+        self.control.end();
+        result
+    }
+
+    /// Record the running turn's id; an interrupt that arrived before the id
+    /// was known is sent now (with its kill watchdog).
+    fn record_turn(&mut self, turn_id: &str) {
+        if let Some(interrupted) = self.control.set_turn(turn_id) {
+            arm_kill_watchdog(self.control.clone(), interrupted, INTERRUPT_GRACE);
+        }
+    }
+
+    /// The next message of the running turn. A read failure of an interrupted
+    /// call (its app-server killed by the watchdog) is the interruption.
+    fn recv_turn_message(&mut self) -> Result<JsonRpcMessage> {
+        self.recv().map_err(|e| {
+            if self.control.is_interrupted() {
+                crate::llm_backend::interrupted_error()
+            } else {
+                e
+            }
+        })
     }
 
     fn write_message(&mut self, msg: &Value) -> Result<()> {
-        let serialized = serde_json::to_string(msg)
-            .map_err(|e| anyhow!("codex_app_server_serialize_failed:{e}"))?;
-        crate::debug_log(&format!("codex app-server TX: {}", truncate(&serialized, 200)));
-        self.stdin
-            .write_all(serialized.as_bytes())
-            .map_err(|e| anyhow!("codex_app_server_write_failed:{e}"))?;
-        self.stdin
-            .write_all(b"\n")
-            .map_err(|e| anyhow!("codex_app_server_write_failed:{e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| anyhow!("codex_app_server_flush_failed:{e}"))?;
-        Ok(())
+        self.control.write_message(msg)
     }
 
     /// Read one JSON-RPC message from stdout (blocking).
@@ -697,14 +950,13 @@ impl AppServerClient {
 
     /// Check if the child process is still alive.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.control.is_alive()
     }
 
     /// Kill the child process.
     pub fn stop(&mut self) {
         crate::debug_log("codex app-server: stopping");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.control.stop();
     }
 }
 
@@ -825,6 +1077,9 @@ fn with_app_server<F, R>(f: F) -> Result<R>
 where
     F: FnOnce(&mut AppServerClient) -> Result<R>,
 {
+    // Issued now, before waiting for a slot: a Stop while queued means the
+    // turn never starts.
+    let token = InterruptToken::capture();
     let pool = app_server_pool();
     let lease = pool.gate.acquire();
     let i = lease.index();
@@ -835,7 +1090,7 @@ where
     let client = guard
         .as_mut()
         .ok_or_else(|| anyhow!("codex_app_server_not_running"))?;
-    f(client)
+    client.run_call(Some(token), f)
 }
 
 /// Execute a closure with the dedicated narration app-server client.
@@ -1080,7 +1335,7 @@ fn start_thread(client: &mut AppServerClient, model: Option<&str>, options: Thre
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("codex_app_server_no_thread_id"))?
         .to_string();
-    client.active_thread_id = Some(tid.clone());
+    client.control.set_thread(&tid);
     let reported_model = resp
         .get("model")
         .and_then(|v| v.as_str())
@@ -1202,7 +1457,8 @@ fn run_turn_with_model(
         let thread = start_thread(client, model, options)?;
         let thread_id = thread.id.clone();
 
-        // 2. Start a turn with the prompt
+        // 2. Start a turn with the prompt (unless interrupted meanwhile)
+        client.control.check_interrupted()?;
         let turn_req_id = client.send_request(
             "turn/start",
             json!({
@@ -1219,11 +1475,11 @@ fn run_turn_with_model(
         let mut search_count = 0u32;
 
         loop {
-            let msg = client.recv()?;
+            let msg = client.recv_turn_message()?;
             match msg {
                 JsonRpcMessage::Response { id, result, error } if id == turn_req_id => {
                     if let Some(err) = error {
-                        client.active_turn_id = None;
+                        client.control.clear_turn();
                         return Err(map_rpc_error(&err));
                     }
                     if let Some(tid) = result
@@ -1232,7 +1488,7 @@ fn run_turn_with_model(
                         .and_then(|t| t.get("id"))
                         .and_then(|v| v.as_str())
                     {
-                        client.active_turn_id = Some(tid.to_string());
+                        client.record_turn(tid);
                     }
                 }
                 JsonRpcMessage::Response { .. } => {}
@@ -1318,14 +1574,14 @@ fn run_turn_with_model(
                                 .and_then(|t| t.get("id"))
                                 .and_then(|v| v.as_str())
                             {
-                                client.active_turn_id = Some(tid.to_string());
+                                client.record_turn(tid);
                             }
                             if let Some(ref cb) = on_progress {
                                 cb(0, 0, "thinking\u{2026}");
                             }
                         }
                         "turn/completed" => {
-                            client.active_turn_id = None;
+                            client.control.clear_turn();
                             let status = params
                                 .get("turn")
                                 .and_then(|t| t.get("status"))
@@ -1341,7 +1597,7 @@ fn run_turn_with_model(
                                 return Err(map_rpc_error(&error_info));
                             }
                             if status == "interrupted" {
-                                return Err(anyhow!("codex_child_killed:process was cancelled"));
+                                return Err(crate::llm_backend::interrupted_error());
                             }
                             break;
                         }
@@ -1422,10 +1678,17 @@ pub fn run_synthesis_prompt(
     const SYNTHESIS_TOOLS: &[&str] = &[
         "get_run_context", "check_coverage", "validate_synthesis", "finalize_report",
     ];
-    let mut client = AppServerClient::spawn(SpawnProfile { mcp: McpTools::Only(SYNTHESIS_TOOLS), config: &[] })?;
+    let token = InterruptToken::capture();
+    let mut client = AppServerClient::spawn(SpawnProfile {
+        mcp: McpTools::Only(SYNTHESIS_TOOLS),
+        config: &[],
+        interruptible: true,
+    })?;
     client.initialize()?;
-    run_with_codex_model(&mut client, |client, model| {
-        run_synthesis_turn_with_model(client, model, prompt, &on_progress)
+    client.run_call(Some(token), |client| {
+        run_with_codex_model(client, |client, model| {
+            run_synthesis_turn_with_model(client, model, prompt, &on_progress)
+        })
     })
 }
 
@@ -1439,6 +1702,7 @@ fn run_synthesis_turn_with_model(
     let thread = start_thread(client, model, ThreadOptions::default())?;
     let thread_id = thread.id.clone();
 
+    client.control.check_interrupted()?;
     let turn_req_id = client.send_request("turn/start", json!({
         "threadId": thread_id,
         "input": [{"type": "text", "text": prompt}],
@@ -1447,11 +1711,14 @@ fn run_synthesis_turn_with_model(
     let mut agent_text = String::new();
     let mut bytes_received = 0usize;
     loop {
-        let msg = client.recv()?;
+        let msg = client.recv_turn_message()?;
         match msg {
-            JsonRpcMessage::Response { id, error, .. } if id == turn_req_id => {
+            JsonRpcMessage::Response { id, result, error } if id == turn_req_id => {
                 if let Some(err) = error {
                     return Err(map_rpc_error(&err));
+                }
+                if let Some(tid) = result.as_ref().and_then(|r| r.pointer("/turn/id")).and_then(|v| v.as_str()) {
+                    client.record_turn(tid);
                 }
             }
             JsonRpcMessage::Response { .. } => {}
@@ -1487,8 +1754,17 @@ fn run_synthesis_turn_with_model(
                             if !label.is_empty() { cb(bytes_received, 0, &label); }
                         }
                     }
+                    "turn/started" => {
+                        if let Some(tid) = params.pointer("/turn/id").and_then(|v| v.as_str()) {
+                            client.record_turn(tid);
+                        }
+                    }
                     "turn/completed" => {
+                        client.control.clear_turn();
                         let status = params.get("turn").and_then(|t| t.get("status")).and_then(|v| v.as_str()).unwrap_or("unknown");
+                        if status == "interrupted" {
+                            return Err(crate::llm_backend::interrupted_error());
+                        }
                         if status == "failed" {
                             let err = params.get("turn").and_then(|t| t.get("error")).cloned().unwrap_or(json!({"message": "synthesis turn failed"}));
                             return Err(map_rpc_error(&err));
@@ -1510,28 +1786,6 @@ fn run_synthesis_turn_with_model(
         Some(json) => Ok(json),
         None if agent_text.is_empty() => Ok(json!({"ok": true, "mcp_turn": true})),
         None => Ok(json!({"ok": true, "mcp_turn": true, "agent_text": agent_text})),
-    }
-}
-
-/// Interrupt all active turns across all pool slots.
-/// Called on analysis cancellation.
-pub fn kill_all_active() {
-    let pool = app_server_pool();
-    for (i, slot) in pool.slots.iter().enumerate() {
-        if let Ok(mut guard) = slot.try_lock() {
-            if let Some(ref mut client) = *guard {
-                let thread_id = client.active_thread_id.clone();
-                let turn_id = client.active_turn_id.clone();
-                if let (Some(tid), Some(tuid)) = (thread_id, turn_id) {
-                    crate::debug_log(&format!("codex app-server[{i}]: interrupting turn {tuid}"));
-                    let _ = client.send_request(
-                        "turn/interrupt",
-                        json!({"threadId": tid, "turnId": tuid}),
-                    );
-                    client.active_turn_id = None;
-                }
-            }
-        }
     }
 }
 
@@ -2727,7 +2981,7 @@ mod tests {
         assert!(analysis.contains(ALFRED_MCP_APPROVAL_OVERRIDE));
         assert!(!analysis.contains("web_search"));
         let synthesis = app_server_args(
-            SpawnProfile { mcp: McpTools::Only(&["check_coverage", "finalize_report"]), config: &[] },
+            SpawnProfile { mcp: McpTools::Only(&["check_coverage", "finalize_report"]), config: &[], interruptible: true },
             "alfred",
             "d",
         )
@@ -2790,5 +3044,220 @@ mod tests {
         );
         // Sanity: it is exactly the two sanctioned fields, nothing else.
         assert_eq!(verdict, "status=error failure_reason=none");
+    }
+
+    // ── Stop reaches running turns (2026-12) ─────────────────────────
+    //
+    // A fake app-server over in-memory pipes: the client under test is held
+    // in a `Mutex` for the whole turn — exactly like a busy pool slot — and
+    // Stop (`llm_backend::interrupt_in_flight`) must still interrupt it.
+
+    use std::sync::mpsc::{Receiver, Sender};
+
+    /// Client stdout fed from a channel.
+    struct ChannelReader {
+        rx: Receiver<Vec<u8>>,
+        pending: Vec<u8>,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pending.is_empty() {
+                match self.rx.recv() {
+                    Ok(bytes) => self.pending = bytes,
+                    Err(_) => return Ok(0), // fake server gone → EOF
+                }
+            }
+            let n = buf.len().min(self.pending.len());
+            buf[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// Client stdin forwarded to a channel.
+    struct ChannelWriter(Sender<Vec<u8>>);
+
+    impl Write for ChannelWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .send(buf.to_vec())
+                .map_err(|_| std::io::Error::other("fake app-server gone"))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the fake app-server does with `turn/start`.
+    #[derive(Clone, Copy)]
+    enum TurnStartReply {
+        /// Answer at once with the turn id (+ `turn/started`).
+        Immediately,
+        /// Answer only once the test says so (the turn id is unknown to the
+        /// client until then).
+        WhenReleased,
+    }
+
+    /// Spawn the fake app-server. Returns the client wired to it, a receiver
+    /// of every method it received, and the release switch for
+    /// `TurnStartReply::WhenReleased`.
+    fn fake_app_server(reply: TurnStartReply) -> (AppServerClient, Receiver<String>, Sender<()>) {
+        let (to_client, client_rx) = mpsc::channel::<Vec<u8>>();
+        let (client_tx, from_client) = mpsc::channel::<Vec<u8>>();
+        let (seen_tx, seen_rx) = mpsc::channel::<String>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let send = |v: Value| {
+                let _ = to_client.send(format!("{v}\n").into_bytes());
+            };
+            let mut buf = String::new();
+            while let Ok(bytes) = from_client.recv() {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = buf.find('\n') {
+                    let line: String = buf.drain(..=nl).collect();
+                    let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let id = msg["id"].clone();
+                    let _ = seen_tx.send(method.clone());
+                    match method.as_str() {
+                        "thread/start" => send(json!({"id": id, "result": {"thread": {"id": "th-1"}}})),
+                        "turn/start" => {
+                            if matches!(reply, TurnStartReply::WhenReleased) {
+                                let _ = release_rx.recv();
+                            }
+                            send(json!({"id": id, "result": {"turn": {"id": "tu-1"}}}));
+                            send(json!({"method": "turn/started", "params": {"turn": {"id": "tu-1"}}}));
+                            // …then the turn "thinks" until interrupted.
+                        }
+                        "turn/interrupt" => {
+                            assert_eq!(msg["params"], json!({"threadId": "th-1", "turnId": "tu-1"}));
+                            send(json!({"id": id, "result": {}}));
+                            send(json!({"method": "turn/completed", "params": {"turn": {"id": "tu-1", "status": "interrupted"}}}));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let client = AppServerClient::assemble(
+            Box::new(ChannelReader { rx: client_rx, pending: Vec::new() }),
+            Box::new(ChannelWriter(client_tx)),
+            None,
+            None,
+            true,
+        );
+        (client, seen_rx, release_tx)
+    }
+
+    /// Run one analysis turn on `slot` (held for the whole turn) with a token
+    /// captured now; returns the turn's result.
+    fn spawn_busy_slot_turn(slot: Arc<Mutex<AppServerClient>>) -> mpsc::Receiver<Result<Value>> {
+        let (done_tx, done_rx) = mpsc::channel();
+        let token = crate::llm_backend::InterruptToken::capture();
+        thread::spawn(move || {
+            let mut client = slot.lock().unwrap();
+            let result = client.run_call(Some(token), |c| {
+                run_turn_with_model(c, None, "prompt", &None, ThreadOptions::default())
+            });
+            done_tx.send(result).ok();
+        });
+        done_rx
+    }
+
+    fn wait_for(seen: &Receiver<String>, method: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match seen.recv_timeout(left) {
+                Ok(m) if m == method => return,
+                Ok(_) => {}
+                Err(_) => panic!("fake app-server never received {method}"),
+            }
+        }
+    }
+
+    fn assert_interrupted(done: &mpsc::Receiver<Result<Value>>) {
+        let result = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the busy turn was not interrupted within 5 s");
+        let err = result.expect_err("an interrupted turn fails").to_string();
+        assert!(err.starts_with(crate::llm_backend::LLM_INTERRUPTED), "{err}");
+        assert_eq!(
+            crate::llm_models::classify_llm_error(&err),
+            crate::llm_models::LlmErrorClass::Other,
+            "an interrupted call is neither retried nor run-fatal"
+        );
+    }
+
+    #[test]
+    fn stop_interrupts_a_turn_running_on_a_busy_slot() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let (client, seen, _release) = fake_app_server(TurnStartReply::Immediately);
+        let slot = Arc::new(Mutex::new(client));
+        let done = spawn_busy_slot_turn(slot.clone());
+        wait_for(&seen, "turn/start");
+        // Let the client read the turn id (turn/start response + turn/started).
+        thread::sleep(Duration::from_millis(100));
+        assert!(slot.try_lock().is_err(), "the slot is busy with the turn");
+
+        crate::llm_backend::interrupt_in_flight();
+
+        wait_for(&seen, "turn/interrupt");
+        assert_interrupted(&done);
+        assert!(slot.lock().unwrap().control.turn.lock().unwrap().token.is_none(), "slot released idle");
+    }
+
+    #[test]
+    fn stop_before_the_turn_id_is_known_interrupts_as_soon_as_it_is() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let (client, seen, release) = fake_app_server(TurnStartReply::WhenReleased);
+        let slot = Arc::new(Mutex::new(client));
+        let done = spawn_busy_slot_turn(slot.clone());
+        wait_for(&seen, "turn/start");
+
+        crate::llm_backend::interrupt_in_flight();
+        release.send(()).unwrap();
+
+        wait_for(&seen, "turn/interrupt");
+        assert_interrupted(&done);
+    }
+
+    #[test]
+    fn a_call_queued_before_stop_never_starts_its_turn() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let (mut client, seen, _release) = fake_app_server(TurnStartReply::Immediately);
+        let token = crate::llm_backend::InterruptToken::capture();
+        crate::llm_backend::interrupt_in_flight();
+        let result = client.run_call(Some(token), |c| {
+            run_turn_with_model(c, None, "prompt", &None, ThreadOptions::default())
+        });
+        assert!(result.unwrap_err().to_string().starts_with(crate::llm_backend::LLM_INTERRUPTED));
+        assert!(seen.recv_timeout(Duration::from_millis(200)).is_err(), "nothing was sent to the app-server");
+    }
+
+    #[test]
+    fn interrupt_watchdog_kills_only_a_turn_that_is_still_running() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let control = TurnControl::new(Box::new(std::io::sink()), None);
+        control.begin(Some(crate::llm_backend::InterruptToken::capture()));
+        control.set_thread("th-1");
+        control.set_turn("tu-1");
+        assert!(control.kill_if_still_running("tu-1"), "turn still running past the grace");
+        control.clear_turn();
+        assert!(!control.kill_if_still_running("tu-1"), "a finished turn is left alone");
+    }
+
+    #[test]
+    fn narration_clients_are_never_interrupted() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let control = TurnControl::new(Box::new(std::io::sink()), None);
+        control.begin(None);
+        control.set_thread("th-n");
+        crate::llm_backend::interrupt_in_flight();
+        assert_eq!(control.set_turn("tu-n"), None);
+        assert_eq!(control.interrupt(), None);
+        assert!(control.check_interrupted().is_ok());
     }
 }

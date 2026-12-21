@@ -7,6 +7,7 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Progress callback: `(bytes_received, line_count, latest_label)`.
@@ -49,6 +50,107 @@ pub fn retry_label(reason: &str) -> String {
 /// The reason carried by a `retry:` telemetry label.
 pub fn parse_retry_label(label: &str) -> Option<&str> {
     label.strip_prefix(RETRY_LABEL_PREFIX)
+}
+
+// ── Interrupting in-flight analysis calls (Stop, batch timeout) ─────────
+//
+// `interrupt_in_flight` bumps a process-wide epoch. Every analysis-class call
+// captures an `InterruptToken` when it is issued — before it waits for a
+// codex pool slot or the native line gate — and is interrupted once the epoch
+// has moved past it: a running codex turn gets `turn/interrupt` (its
+// app-server is killed if the turn does not end within a grace period), a
+// call still queued for a slot never starts its turn, and a native call stops
+// reading its response stream (dropping the HTTP connection) and starts no
+// further request or round. Run narration never captures a token.
+
+static INTERRUPT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Error code of an interrupted LLM call. Classified `Other` by
+/// `llm_models::classify_llm_error`: never retried, never run-fatal.
+pub const LLM_INTERRUPTED: &str = "llm_interrupted";
+
+/// Error returned by an interrupted call.
+pub fn interrupted_error() -> anyhow::Error {
+    anyhow::anyhow!("{LLM_INTERRUPTED}:the LLM call was interrupted (analysis stopped)")
+}
+
+/// Interrupt marker of one analysis-class LLM call (see the section comment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterruptToken(u64);
+
+impl InterruptToken {
+    /// Token for a call issued now.
+    pub fn capture() -> Self {
+        Self(INTERRUPT_EPOCH.load(Ordering::SeqCst))
+    }
+
+    /// An `interrupt_in_flight` happened since the call was issued.
+    pub fn is_interrupted(self) -> bool {
+        INTERRUPT_EPOCH.load(Ordering::SeqCst) != self.0
+    }
+
+    /// `Err(interrupted_error())` once interrupted.
+    pub fn check(self) -> Result<()> {
+        if self.is_interrupted() {
+            Err(interrupted_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Interrupt every analysis-class LLM call issued so far (user Stop, batch
+/// wait budget exhausted). Calls issued afterwards are unaffected.
+pub fn interrupt_in_flight() {
+    INTERRUPT_EPOCH.fetch_add(1, Ordering::SeqCst);
+    crate::codex::interrupt_active_turns();
+}
+
+/// Serializes the tests that move the process-wide interrupt epoch (or that
+/// need it to stay put while a call runs): a concurrent bump would interrupt
+/// another test's call at an arbitrary point.
+#[cfg(test)]
+pub fn interrupt_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A response body reader that fails as soon as `token` is interrupted, so a
+/// streaming HTTP read stops at its next chunk and the connection is dropped
+/// with the reader. The error kind is not `Interrupted` (which `BufRead`
+/// retries transparently).
+pub struct InterruptibleRead<R> {
+    inner: R,
+    token: InterruptToken,
+}
+
+impl<R> InterruptibleRead<R> {
+    pub fn new(inner: R, token: InterruptToken) -> Self {
+        Self { inner, token }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for InterruptibleRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.token.is_interrupted() {
+            return Err(std::io::Error::other(LLM_INTERRUPTED));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Sleep `d`, waking early (`Err(interrupted_error())`) once `token` is
+/// interrupted. Polls every 100 ms.
+pub fn sleep_unless_interrupted(d: std::time::Duration, token: InterruptToken) -> Result<()> {
+    let until = Instant::now() + d;
+    loop {
+        token.check()?;
+        let now = Instant::now();
+        if now >= until {
+            return Ok(());
+        }
+        std::thread::sleep((until - now).min(std::time::Duration::from_millis(100)));
+    }
 }
 
 /// Which tools a native-backend (Responses API) call may offer the model.

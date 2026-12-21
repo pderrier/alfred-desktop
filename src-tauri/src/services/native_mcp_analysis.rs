@@ -564,6 +564,11 @@ fn run_native_line_analysis(
     let mut best_rec: Option<Value> = None;
 
     for attempt in 0..=MAX_RETRIES {
+        // Stop: no further LLM call (a correction attempt issued after the
+        // interrupt would run to the end).
+        if crate::analysis_ops::is_any_operation_cancelled_for_run(run_id) {
+            return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+        }
         let retry_prompt = if attempt == 0 {
             prompt.clone()
         } else {
@@ -3006,7 +3011,7 @@ impl McpBatchDispatchQueue {
                     self.run_id,
                     self.in_flight.len()
                 ));
-                crate::codex::kill_all_active();
+                crate::llm_backend::interrupt_in_flight();
                 self.abandon_in_flight("batch_timeout:no result within the analysis time budget");
             }
         }
@@ -3239,7 +3244,7 @@ impl McpBatchDispatchQueue {
                 let mut progress_cb = progress_cb; // make mutable for .take()
                 let mut last_err = None;
                 for attempt in 0..=MAX_BATCH_RETRIES {
-                    if attempt > 0 && crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
+                    if crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
                         last_err = Some(anyhow::anyhow!("run_aborted:analysis stopped by user"));
                         break;
                     }
@@ -3676,6 +3681,11 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
     );
 
     for attempt in 0..=MAX_RETRIES {
+        // Stop: no further LLM call (a correction attempt issued after the
+        // interrupt would run to the end).
+        if crate::analysis_ops::is_any_operation_cancelled_for_run(run_id) {
+            return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+        }
         let retry_prompt = if attempt == 0 {
             prompt.clone()
         } else {
@@ -4412,5 +4422,20 @@ mod tests {
         assert!(mixed.contains("ENTRER | ACHAT_SUR_REPLI | SURVEILLER | ECARTER"));
         assert!(mixed.contains("ACHAT_FORT | ACHAT | RENFORCEMENT"));
         assert!(mixed.contains("verdict_validation: valide | a_surveiller | ecartee"));
+    }
+
+    // Stop (2026-12): once the run is cancelled, a native line issues no
+    // further LLM call — checked before every attempt, so the error is
+    // `run_aborted` (never an LLM / transport error).
+    #[test]
+    fn native_line_issues_no_llm_call_after_stop() {
+        let run_id = "run-native-stop-test";
+        let op_id = "op-native-stop-test";
+        crate::analysis_ops::test_register_and_trip_cancel_flag(op_id, run_id);
+        let dir = std::env::temp_dir().join("alfred-native-stop-test");
+        let line = run_native_line_analysis(run_id, "ACME", "Acme Corp", "position", &json!({}), &dir, None);
+        crate::analysis_ops::test_clear_cancel_flag(op_id);
+        let err = line.expect_err("a stopped run analyses no line").to_string();
+        assert!(err.starts_with("run_aborted"), "{err}");
     }
 }

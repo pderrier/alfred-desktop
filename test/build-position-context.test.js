@@ -1,69 +1,12 @@
 /**
- * Tests for buildPositionContext() from app-line-modal.js
+ * Tests for buildPositionContext() from line-detail-helpers.js
  *
- * The function IS exported but the module has browser-path imports and
- * top-level DOM access, so we replicate the exact logic here.
- * Source of truth: apps/alfred-desktop/src/desktop-shell/app-line-modal.js lines 242-305.
+ * Imports the real pure helpers (relative imports, loadable from node).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// ── Replicated function (exact copy from app-line-modal.js) ──────
-
-function buildPositionContext(rec) {
-  const ticker = rec?.ticker || "N/A";
-  const name = rec?.name || "";
-  const signal = rec?.signal || "N/A";
-  const conviction = rec?.conviction || "N/A";
-  const summary = rec?.summary || "";
-  const details = rec?.details || {};
-  const memory = rec?.lineMemory || {};
-  const analysis = details.analysis || {};
-  const position = details.position || {};
-  const market = details.market || {};
-  const news = details.news || [];
-
-  const sections = [];
-  sections.push(`Position: ${ticker}${name ? ` (${name})` : ""}`);
-  sections.push(`Signal: ${signal} | Conviction: ${conviction}`);
-  if (summary) sections.push(`Recommendation: ${summary}`);
-
-  const posMetrics = [];
-  if (position.quantite != null) posMetrics.push(`Qty: ${position.quantite}`);
-  if (position.poids_pct != null) posMetrics.push(`Weight: ${position.poids_pct}%`);
-  if (position.prix_actuel != null) posMetrics.push(`Price: ${position.prix_actuel}`);
-  if (position.plus_moins_value_pct != null) posMetrics.push(`P/L: ${position.plus_moins_value_pct}%`);
-  if (posMetrics.length > 0) sections.push(`Position: ${posMetrics.join(", ")}`);
-
-  const mktMetrics = [];
-  if (market.prix_actuel != null) mktMetrics.push(`Price: ${market.prix_actuel}`);
-  if (market.pe_ratio != null) mktMetrics.push(`P/E: ${market.pe_ratio}`);
-  if (market.revenue_growth != null) mktMetrics.push(`Rev Growth: ${market.revenue_growth}%`);
-  if (market.profit_margin != null) mktMetrics.push(`Margin: ${market.profit_margin}%`);
-  if (market.debt_to_equity != null) mktMetrics.push(`D/E: ${market.debt_to_equity}`);
-  if (mktMetrics.length > 0) sections.push(`Market: ${mktMetrics.join(", ")}`);
-
-  if (analysis.analyse_technique) sections.push(`Technical: ${analysis.analyse_technique}`);
-  if (analysis.analyse_fondamentale) sections.push(`Fundamental: ${analysis.analyse_fondamentale}`);
-  if (analysis.analyse_sentiment) sections.push(`Sentiment: ${analysis.analyse_sentiment}`);
-  if (analysis.deep_news_summary) sections.push(`News analysis: ${analysis.deep_news_summary}`);
-
-  const reasons = analysis.raisons_principales || [];
-  if (reasons.length > 0) sections.push(`Key reasons: ${reasons.slice(0, 5).join("; ")}`);
-  const risks = analysis.risques || [];
-  if (risks.length > 0) sections.push(`Risks: ${risks.slice(0, 5).join("; ")}`);
-  const catalysts = analysis.catalyseurs || [];
-  if (catalysts.length > 0) sections.push(`Catalysts: ${catalysts.slice(0, 5).join("; ")}`);
-
-  if (news.length > 0) {
-    const headlines = news.slice(0, 5).map((a) => a.title || "Untitled").join("; ");
-    sections.push(`Recent news: ${headlines}`);
-  }
-
-  if (memory.memory_narrative) sections.push(`Memory narrative: ${memory.memory_narrative}`);
-
-  return `The user is inspecting their ${ticker}${name ? ` (${name})` : ""} position. Here is the full analysis context:\n\n${sections.join("\n")}\n\nYou are a portfolio analysis assistant. Answer questions about this position based on the context above. This is a read-only discussion — you cannot change recommendations or portfolio state. Be concise and specific. Only answer questions related to the portfolio, positions, and financial analysis. Politely decline any off-topic requests.`;
-}
+import { buildPositionContext } from "../src/desktop-shell/line-detail-helpers.js";
 
 // ── Tests ────────────────────────────────────────────────────────
 

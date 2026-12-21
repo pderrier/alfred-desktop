@@ -5,13 +5,13 @@
  * event handlers for live run updates.
  */
 
-import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import {
   renderTopBarProgress,
-  renderPipelineBar,
   updateSingleLineProgress,
   setNarrationDegradedBadge,
-  updateMarketSynthesisEarlyStage
+  updateLiveStage,
+  noteSynthesisProgress,
+  addNarration,
 } from "/desktop-shell/shell-layout.js";
 import {
   updateTickerCollectionStatus,
@@ -37,14 +37,11 @@ export function initEvents(deps) {
       updateSingleLineProgress(ticker, line_status);
     });
 
-    // Synthesis progress — instant UI update
+    // Synthesis streaming — the « Synthèse du plan » stage is in progress.
     window.__TAURI__.event.listen("alfred://synthesis-progress", (event) => {
       const { progress } = event.payload || {};
       if (!progress || !getActiveRunId()) return;
-      const synthesis = document.getElementById("report-synthesis");
-      if (synthesis) {
-        synthesis.innerHTML = `<span class="synthesis-pending-label"><span class="pipeline-spinner"></span>Generating global synthesis\u2026 ${escapeHtml(progress)}</span>`;
-      }
+      noteSynthesisProgress();
     });
 
     // Line done — instant recommendation display (no polling delay)
@@ -73,9 +70,8 @@ export function initEvents(deps) {
       const payload = event.payload || {};
       const { stage, line_progress, collection_progress, run_id } = payload;
       if (!stage || !getActiveRunId()) return;
-      renderPipelineBar(stage);
+      updateLiveStage(stage, payload);
       renderTopBarProgress({ status: "running", line_progress });
-      updateMarketSynthesisEarlyStage(stage, payload);
       window.__alfredOverlay?.notify?.("run-stage", {
         stage,
         collection_progress,
@@ -101,6 +97,7 @@ export function initEvents(deps) {
     window.__TAURI__.event.listen("alfred://run-narration", (event) => {
       const { message } = event.payload || {};
       if (!message || !getActiveRunId()) return;
+      addNarration(message);
       window.__alfredOverlay?.notify?.("run-narration", { message });
     });
 

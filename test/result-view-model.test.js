@@ -11,6 +11,7 @@ import {
   buildBasedOnBadges,
   orderPositions,
   positionFigures,
+  isPriceUnavailable,
   buildLineKpis,
   buildLineFacts,
   previousSignals,
@@ -82,6 +83,10 @@ test("positions: held by value desc, watchlist last; row figures", () => {
   assert.deepEqual(orderPositions(recs).map((r) => r.ticker), ["B", "S", "W"]);
   assert.deepEqual(positionFigures(recs[1]), { value: "100 €", pv: "−2,5 %", tone: "neg" });
   assert.deepEqual(positionFigures({}), { value: "—", pv: "—", tone: "" });
+  // no-price sentinel on a real holding; watchlist (0 shares) unaffected
+  assert.deepEqual(positionFigures({ details: { position: { quantite: 4, prix_actuel: 0, valorisation: 0, plus_moins_value_pct: -100 } } }), { value: "—", pv: "cours indisponible", tone: "" });
+  assert.equal(isPriceUnavailable({ quantite: 0, prix_actuel: 0 }), false);
+  assert.equal(isPriceUnavailable({ quantite: 2, prix_actuel: 12 }), false);
 });
 
 test("line KPIs prefer the collected price, derive value when missing", () => {

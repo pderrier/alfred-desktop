@@ -269,9 +269,20 @@ test("Rust command parser finds the registered commands", () => {
 
 test("invoke site scanner sees the frontend call sites", () => {
   const seen = new Set(SITES.map((s) => s.command));
-  for (const c of ["watchlist_confirm_local", "save_user_preferences_local", "run_by_id_local", "validate_isin_local"]) {
+  for (const c of [
+    "watchlist_confirm_local", "save_user_preferences_local", "run_by_id_local", "validate_isin_local",
+    // v0.5.0 workspace: orders CSV export, live line names, line accuracy scorecard
+    "export_orders_csv_local", "account_positions_local", "get_signal_scorecard_local",
+  ]) {
     assert.ok(seen.has(c), `scanner missed invoke site for ${c}`);
   }
+});
+
+test("export_orders_csv_local takes the account and the CSV text", () => {
+  assert.deepEqual(COMMANDS.get("export_orders_csv_local").params.map((p) => p.key), ["account", "csv"]);
+  const site = SITES.find((s) => s.command === "export_orders_csv_local");
+  assert.ok(site, "the result view must invoke export_orders_csv_local");
+  assert.deepEqual(checkSite(site), []);
 });
 
 test("every frontend invoke passes exactly the Rust command's camelCase args", () => {

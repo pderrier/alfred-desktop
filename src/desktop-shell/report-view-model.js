@@ -64,6 +64,8 @@ function normalizeLineMemory(raw = {}, fallback = {}) {
         ? base.signal_history
         : [],
     memory_narrative: asText(nested?.memory_narrative || nested?.key_reasoning || base?.memory_narrative || base?.key_reasoning),
+    // Personal note saved from a discussion (« Enregistrer dans la mémoire »).
+    user_note: asText(nested?.user_note || base?.user_note),
     price_tracking: (nested?.price_tracking && typeof nested.price_tracking === "object")
       ? nested.price_tracking
       : (base?.price_tracking && typeof base.price_tracking === "object")
@@ -688,6 +690,12 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
       primaryPayload.synthese_marche || currentRunPayload.synthese_marche || fallbackSynthesis,
       "No synthesis yet."
     ),
+    // The plan synthesis the model wrote ("" when none) + the FR status
+    // shown in its place (« Résultat » view).
+    synthesisText: asText(primaryPayload.synthese_marche || currentRunPayload.synthese_marche),
+    synthesisPlaceholder: effectiveRecommendations.length > 0
+      ? "La synthèse du plan n'a pas été produite pour cette analyse : les lignes analysées restent consultables ci-dessous."
+      : "Pas encore de synthèse pour cette analyse.",
     watchlistSummary: asText(
       primaryPayload.opportunites_watchlist || currentRunPayload.opportunites_watchlist,
       ""

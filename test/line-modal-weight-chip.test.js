@@ -1,48 +1,12 @@
 /**
- * P1-61 — tests for renderWeightDeltaChip() from app-line-modal.js.
+ * P1-61 — tests for renderWeightDeltaChip() from line-detail-helpers.js.
  *
- * The module has browser-path imports (Tauri runtime), so we replicate the
- * pure helper here. Same convention as venue-hint.test.js and
- * render-collection-quality.test.js. Source of truth:
- * apps/alfred-desktop/src/desktop-shell/app-line-modal.js — keep both in sync.
+ * Imports the real pure helpers (relative imports, loadable from node).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// ── Local escapeHtml clone (matches ui-display-utils.js) ─────────
-
-function escapeHtml(input) {
-  if (input === null || input === undefined) return "";
-  return String(input)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// ── Replicated helper (verbatim copy from app-line-modal.js) ─────
-
-function renderWeightDeltaChip(targetWeightPct, currentWeightPct, weightDeltaPct) {
-  const targetNum = Number.isFinite(targetWeightPct) ? targetWeightPct : null;
-  const currentNum = Number.isFinite(currentWeightPct) ? currentWeightPct : null;
-  if (targetNum === null) return "";
-  let delta = Number.isFinite(weightDeltaPct)
-    ? weightDeltaPct
-    : (currentNum !== null ? Math.round((targetNum - currentNum) * 10) / 10 : null);
-  if (delta === null) return "";
-  if (Object.is(delta, -0)) delta = 0;
-  let tone;
-  if (delta > 0) tone = "positive";
-  else if (delta < 0) tone = "negative";
-  else tone = "neutral";
-  const sign = delta > 0 ? "+" : "";
-  const label = `${sign}${delta.toFixed(1)} pp`;
-  const tooltipParts = [`cible ${targetNum.toFixed(1)} %`];
-  if (currentNum !== null) tooltipParts.push(`actuel ${currentNum.toFixed(1)} %`);
-  const tooltip = tooltipParts.join(" · ");
-  return `<span class="chip chip-weight chip-weight-${tone}" title="${escapeHtml(tooltip)}">${escapeHtml(label)}</span>`;
-}
+import { renderWeightDeltaChip } from "../src/desktop-shell/line-detail-helpers.js";
 
 // ── Tests ────────────────────────────────────────────────────────
 

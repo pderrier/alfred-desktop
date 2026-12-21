@@ -131,9 +131,23 @@ export function orderPositions(recommendations) {
   return recs.sort((a, b) => Number(isWatch(a)) - Number(isWatch(b)) || value(b) - value(a));
 }
 
+/**
+ * No-price sentinel: every market provider failed, so the row carries
+ * `prix_actuel = 0` on a real holding — show « — », never « 0 € / −100 % ».
+ * Watchlist lines legitimately hold 0 shares and are not concerned.
+ */
+export function isPriceUnavailable(position) {
+  if (!position || typeof position !== "object") return false;
+  const qty = Number(position.quantite);
+  if (!Number.isFinite(qty) || qty <= 0) return false;
+  const price = Number(position.prix_actuel);
+  return !Number.isFinite(price) || price === 0;
+}
+
 /** Row figures of a position (value, unrealised %). */
 export function positionFigures(rec) {
   const pos = rec?.details?.position || {};
+  if (isPriceUnavailable(pos)) return { value: "—", pv: "cours indisponible", tone: "" };
   const value = Number.isFinite(pos.valorisation) ? pos.valorisation : null;
   const pv = Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
   return { value: value === null ? "—" : eur(value, 0), pv: pct(pv), tone: toneOf(pv) };

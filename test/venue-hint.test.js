@@ -1,70 +1,13 @@
 /**
- * Tests for venueLabelFromSymbol() and renderVenueHint() from app-line-modal.js
+ * Tests for venueLabelFromSymbol() and renderVenueHint() from line-detail-helpers.js
  * (v0.3 #23 — UI venue display).
  *
- * The module has browser-path imports so we replicate the pure helpers here,
- * same pattern as render-collection-quality.test.js. Source of truth:
- * apps/alfred-desktop/src/desktop-shell/app-line-modal.js.
+ * Imports the real pure helpers (relative imports, loadable from node).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// ── Local escapeHtml clone (matches ui-display-utils.js) ─────────
-
-function escapeHtml(input) {
-  if (input === null || input === undefined) return "";
-  return String(input)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// ── Replicated helpers (exact copy from app-line-modal.js) ───────
-
-const YAHOO_VENUE_BY_SUFFIX = {
-  ".PA": "Paris",
-  ".AS": "Amsterdam",
-  ".DE": "Frankfurt",
-  ".L":  "London",
-  ".MI": "Milan",
-  ".MC": "Madrid",
-  ".BR": "Brussels",
-  ".LS": "Lisbon",
-  ".SW": "Swiss",
-  ".HE": "Helsinki",
-  ".ST": "Stockholm",
-  ".CO": "Copenhagen",
-  ".OL": "Oslo",
-  ".VI": "Vienna",
-  ".T":  "Tokyo",
-  ".HK": "Hong Kong",
-  ".SA": "São Paulo",
-  ".AX": "Sydney",
-  ".NS": "Mumbai",
-  ".SS": "Shanghai",
-  ".SZ": "Shenzhen"
-};
-
-function venueLabelFromSymbol(symbol) {
-  const s = String(symbol || "").trim();
-  if (!s) return "";
-  const dot = s.lastIndexOf(".");
-  if (dot < 0 || dot === s.length - 1) return "";
-  const suffix = s.slice(dot);
-  return YAHOO_VENUE_BY_SUFFIX[suffix] || "";
-}
-
-function renderVenueHint(resolvedSymbol, ticker) {
-  const resolved = String(resolvedSymbol || "").trim();
-  const bare = String(ticker || "").trim();
-  if (!resolved) return "";
-  if (resolved.toUpperCase() === bare.toUpperCase()) return "";
-  const venue = venueLabelFromSymbol(resolved);
-  const tail = venue ? ` · ${escapeHtml(venue)}` : "";
-  return `<span class="collection-venue-hint" title="Canonical Yahoo symbol resolved from ISIN">${escapeHtml(resolved)}${tail}</span>`;
-}
+import { venueLabelFromSymbol, renderVenueHint } from "../src/desktop-shell/line-detail-helpers.js";
 
 // ── venueLabelFromSymbol ─────────────────────────────────────────
 
@@ -193,84 +136,4 @@ test("renderVenueHint: pre-v0.3 details (no resolvedSymbol) renders byte-identic
   const header = `<div class="collection-source-badge">boursorama</div>`;
   const venueHint = renderVenueHint(undefined, "AAPL"); // pre-v0.3 details
   assert.equal(venueHint + header, header, "venue hint must not mutate legacy header bytes");
-});
-
-// ── renderCollectionDetail composition contract ────────────────
-//
-// renderCollectionDetail() requires DOM nodes (panel, grid) which aren't
-// available under node:test. Instead, we test the HTML composition contract
-// directly: the grid innerHTML is `venueHint + header + body...`. So a test
-// with details.resolvedSymbol = "STMPA.PA" and details.ticker = "STMPA" must
-// emit "Paris" *before* the rest of the grid; a test with no resolution
-// must produce HTML identical to a pre-v0.3 build.
-
-test("renderCollectionDetail composition: resolvedSymbol prepends venue hint to grid", () => {
-  const details = {
-    ticker: "STMPA",
-    resolvedSymbol: "STMPA.PA",
-    market: {},
-    quality: {},
-    collectionQuality: null,
-    technicalSnapshot: null,
-    marketSource: "boursorama:spot"
-  };
-  // Mirror the renderCollectionDetail body (header-fallback branch + venue
-  // hint) byte-for-byte. Source of truth: app-line-modal.js.
-  const venueHint = renderVenueHint(details.resolvedSymbol, details.ticker);
-  const source = details.marketSource;
-  const sourceParts = source.split(":");
-  const sourceProvider = sourceParts[0] || "unknown";
-  const sourceType = sourceParts[1] || "";
-  const header = `<div class="collection-source-badge">${escapeHtml(sourceProvider)}${sourceType ? ` <span class="source-type">${escapeHtml(sourceType)}</span>` : ""}</div>`;
-  const gridHtml = venueHint + header;
-
-  assert.ok(gridHtml.includes("Paris"), `expected 'Paris' in grid HTML:\n${gridHtml}`);
-  assert.ok(gridHtml.includes("STMPA.PA"), `expected canonical symbol in grid HTML:\n${gridHtml}`);
-  // Venue hint must come BEFORE the header div (precedes it in the string).
-  const venueIdx = gridHtml.indexOf("collection-venue-hint");
-  const headerIdx = gridHtml.indexOf("collection-source-badge");
-  assert.ok(venueIdx >= 0 && headerIdx >= 0);
-  assert.ok(venueIdx < headerIdx, "venue hint must precede source badge in DOM order");
-});
-
-test("renderCollectionDetail composition: no resolution → grid HTML byte-equal to pre-v0.3", () => {
-  // Snapshot UI contract: a payload without `resolvedSymbol` must produce the
-  // exact same grid HTML as before the v0.3 change.
-  const pre = {
-    ticker: "AAPL",
-    market: {},
-    quality: {},
-    collectionQuality: null,
-    technicalSnapshot: null,
-    marketSource: "alphavantage:fundamentals"
-  };
-  const v03 = { ...pre, resolvedSymbol: null };
-  const composeGrid = (details) => {
-    const venueHint = renderVenueHint(details.resolvedSymbol, details.ticker);
-    const source = details.marketSource;
-    const parts = source.split(":");
-    const header = `<div class="collection-source-badge">${escapeHtml(parts[0] || "unknown")}${parts[1] ? ` <span class="source-type">${escapeHtml(parts[1])}</span>` : ""}</div>`;
-    return venueHint + header;
-  };
-  assert.equal(
-    composeGrid(v03),
-    composeGrid(pre),
-    "v0.3 payload without resolution must produce identical grid HTML to pre-v0.3"
-  );
-});
-
-test("renderCollectionDetail composition: resolved equals ticker → no venue hint", () => {
-  // US ticker AAPL whose resolution returned AAPL — no useful "venue" to
-  // surface. Grid HTML must be byte-equal to the pre-v0.3 shape.
-  const details = {
-    ticker: "AAPL",
-    resolvedSymbol: "AAPL",
-    market: {},
-    quality: {},
-    collectionQuality: null,
-    technicalSnapshot: null,
-    marketSource: "alphavantage:fundamentals"
-  };
-  const venueHint = renderVenueHint(details.resolvedSymbol, details.ticker);
-  assert.equal(venueHint, "", "resolved = ticker must produce empty hint");
 });

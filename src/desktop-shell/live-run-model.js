@@ -232,7 +232,7 @@ export function buildStageStrip({ stage, lines, collection, collectionMs = null,
       key: "collect", source: "data", title: "Collecte", status: status(0),
       count: total ? `${collected}/${total}` : "",
       pct: idx > 0 ? 100 : pct(collected, total),
-      note: ["Cours, fondamentaux, technique, news", idx > 0 && collectionMs ? formatDuration(collectionMs) : ""].filter(Boolean).join(" · "),
+      note: ["Cours, fondamentaux, technique, news", idx > 0 && collectionMs >= 1000 ? formatDuration(collectionMs) : ""].filter(Boolean).join(" · "),
     },
     {
       key: "analyze", source: "ai", title: "Analyse des lignes", status: status(1),

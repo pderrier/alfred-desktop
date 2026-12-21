@@ -946,6 +946,7 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         &cot_data,
         &line_memory,
     );
+    crate::line_provenance::record_received(data_dir, &run_id, &ticker, &collection_quality);
 
     Ok(json!({
         "line_id": line_id,
@@ -1296,6 +1297,7 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
         ));
     }
 
+    crate::line_provenance::attach(data_dir, &run_id, &mut rec);
     // Valid — write to sidecar file (main process merges after each batch)
     append_mcp_result(data_dir, &run_id, &json!({
         "type": "recommendation",

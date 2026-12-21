@@ -1346,6 +1346,9 @@ fn run_turn_with_model(
                             break;
                         }
                         "item/completed" => {
+                            if let (Some(cb), Some(label)) = (on_progress, crate::line_provenance::codex_web_search_label(params)) {
+                                cb(bytes_received, 0, &label);
+                            }
                             if let Some("agentMessage") =
                                 params.get("item").and_then(|i| i.get("type")).and_then(|v| v.as_str())
                             {

@@ -90,13 +90,15 @@ pub fn prune_old_runs(keep: usize) -> Result<Value> {
             removed += 1;
             freed_bytes += size;
 
-            // Also remove associated MCP progress file
+            // Also remove the run's sidecars (MCP progress, line provenance)
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let progress_path = state_dir.join(format!("{stem}_mcp_progress.jsonl"));
-            if progress_path.exists() {
-                let psize = fs::metadata(&progress_path).map(|m| m.len()).unwrap_or(0);
-                let _ = fs::remove_file(&progress_path);
-                freed_bytes += psize;
+            for sidecar in [format!("{stem}_mcp_progress.jsonl"), crate::line_provenance::sidecar_file_name(stem)] {
+                let sidecar_path = state_dir.join(sidecar);
+                if sidecar_path.exists() {
+                    let size = fs::metadata(&sidecar_path).map(|m| m.len()).unwrap_or(0);
+                    let _ = fs::remove_file(&sidecar_path);
+                    freed_bytes += size;
+                }
             }
         }
     }

@@ -2817,6 +2817,9 @@ fn native_progress_callback(
 ) -> crate::llm_backend::SharedProgressFn {
     let (data_dir, run_id, line) = (data_dir.to_path_buf(), run_id.to_string(), line.to_string());
     std::sync::Arc::new(move |_bytes, _lines, label| {
+        if crate::line_provenance::record_web_search_label(&data_dir, &run_id, std::slice::from_ref(&line), label) {
+            return;
+        }
         if crate::llm_backend::is_telemetry_label(label) {
             crate::run_stats::append_line_telemetry_event(&data_dir, &run_id, &line, label, "native");
             return;
@@ -3221,7 +3224,9 @@ impl McpBatchDispatchQueue {
                 let prid = progress_run_id.clone();
                 let pdd = std::path::PathBuf::from(&progress_data_dir);
 
+                let batch_lines = progress_tickers.clone();
                 let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                    if crate::line_provenance::record_web_search_label(&pdd, &prid, &batch_lines, label) { return; }
                     if crate::llm_backend::is_telemetry_label(label) {
                         crate::run_stats::append_telemetry_event(&pdd, &prid, label, "codex");
                         return;

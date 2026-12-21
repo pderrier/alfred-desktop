@@ -8,7 +8,7 @@
  * (pinned on the Rust side by
  * `signal_sets_are_identical_across_prompts_and_validator_per_line_kind`).
  * This test parses those arrays from the Rust source and checks that the UI
- * tone mapping (`signalToneClass`) gives every signal of each kind its
+ * tone mapping (`signalTone` in signal-view.js) gives every signal of each kind its
  * intended tone — so a signal added in Rust without a UI decision fails here.
  */
 import test from "node:test";
@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { signalToneClass } from "../src/desktop-shell/ui-display-utils.js";
+import { signalTone, isKnownSignal } from "../src/desktop-shell/signal-view.js";
 
 const RUST_PROMPTS = fileURLToPath(new URL("../src-tauri/src/llm_prompts.rs", import.meta.url));
 
@@ -29,19 +29,19 @@ function rustSignalArray(source, name) {
 // Intended UI tone per signal, per line kind.
 const EXPECTED_TONES = {
   HELD_SIGNALS: {
-    ACHAT_FORT: "tone-buy",
-    ACHAT: "tone-buy",
-    RENFORCEMENT: "tone-buy",
-    CONSERVER: "tone-neutral",
-    ALLEGEMENT: "tone-sell",
-    VENTE: "tone-sell",
-    SURVEILLANCE: "tone-neutral",
+    ACHAT_FORT: "buy",
+    ACHAT: "buy",
+    RENFORCEMENT: "buy",
+    CONSERVER: "hold",
+    ALLEGEMENT: "trim",
+    VENTE: "sell",
+    SURVEILLANCE: "watch",
   },
   WATCHLIST_SIGNALS: {
-    ENTRER: "tone-entry",
-    ACHAT_SUR_REPLI: "tone-entry",
-    SURVEILLER: "tone-neutral",
-    ECARTER: "tone-discard",
+    ENTRER: "buy",
+    ACHAT_SUR_REPLI: "buy",
+    SURVEILLER: "watch",
+    ECARTER: "hold",
   },
 };
 
@@ -54,7 +54,8 @@ for (const [kind, tones] of Object.entries(EXPECTED_TONES)) {
 
   test(`${kind}: every signal renders with its intended tone`, () => {
     for (const [signal, tone] of Object.entries(tones)) {
-      assert.equal(signalToneClass(signal), tone, signal);
+      assert.ok(isKnownSignal(signal), `${signal} has no UI label`);
+      assert.equal(signalTone(signal), tone, signal);
     }
   });
 }

@@ -158,6 +158,18 @@ pub fn load_run_by_id(run_id: &str) -> Result<serde_json::Value> {
     read_json_file(&path)
 }
 
+/// A run as shown to the user. Applies the idempotent `actions_immediates`
+/// backfill (limit price, quantity, amount from the rationale) to the composed
+/// payload so runs persisted before a backfill rule existed render — and
+/// export — the same order fields as new runs. Never written back to disk.
+pub fn load_run_for_view(run_id: &str) -> Result<serde_json::Value> {
+    let mut run = load_run_by_id(run_id)?;
+    if let Some(actions) = run.get_mut("composed_payload").and_then(|p| p.get_mut("actions_immediates")) {
+        crate::llm_post_processing::backfill_actions_immediates(actions);
+    }
+    Ok(run)
+}
+
 /// Mark any orphaned "running" runs as "aborted". Called once at app startup.
 ///
 /// Uses the in-memory run index to identify orphans (instant), then only reads
@@ -604,7 +616,7 @@ pub fn load_dashboard_details(runs_limit: usize) -> Result<serde_json::Value> {
         if run_id.is_empty() {
             None
         } else {
-            load_run_by_id(&run_id).ok()
+            load_run_for_view(&run_id).ok()
         }
     } else {
         None
@@ -698,7 +710,7 @@ pub fn load_dashboard_snapshot(runs_limit: usize, audit_limit: usize) -> Result<
     let latest_run = runs.first()
         .and_then(|r| r.get("run_id"))
         .and_then(|v| v.as_str())
-        .and_then(|rid| load_run_by_id(rid).ok());
+        .and_then(|rid| load_run_for_view(rid).ok());
 
     let latest_run_summary = latest_run.as_ref()
         .and_then(|r| build_run_summary(r, None))

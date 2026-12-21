@@ -288,8 +288,7 @@ export function registerDefaultTriggers(overlay) {
             {
               label: "View positions",
               callback: () => {
-                const table = document.querySelector(".positions-card") ||
-                              document.getElementById("positions-tbody");
+                const table = document.getElementById("positions-panel");
                 if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
               }
             },
@@ -332,8 +331,7 @@ export function registerDefaultTriggers(overlay) {
             {
               label: "Review positions",
               callback: () => {
-                const table = document.querySelector(".positions-card") ||
-                              document.getElementById("positions-tbody");
+                const table = document.getElementById("positions-panel");
                 if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
               }
             },
@@ -354,8 +352,7 @@ export function registerDefaultTriggers(overlay) {
           {
             label: "Review positions",
             callback: () => {
-              const table = document.querySelector(".positions-card") ||
-                            document.getElementById("positions-tbody");
+              const table = document.getElementById("positions-panel");
               if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
             }
           },

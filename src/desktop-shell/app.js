@@ -9,7 +9,8 @@ import {
 import { resolveShellIntentRoute } from "/desktop-shell/shell-intent-router.js";
 import { buildDeleteRunToast } from "/desktop-shell/app-delete-run-modal.js";
 import { initWizard } from "/desktop-shell/app-wizard.js";
-import { initLineModal, buildPositionContext, showSaveToMemoryPanel, synthesizeChatForMemoryWithUI } from "/desktop-shell/app-line-modal.js";
+import { showSaveToMemoryPanel, synthesizeChatForMemoryWithUI } from "/desktop-shell/line-chat.js";
+import { renderResultView, resetResultView, selectLine, showSynthesisStatus, setOrdersEmail } from "/desktop-shell/result-view.js";
 import {
   initBootstrap,
   getPendingOauthProposal,
@@ -57,9 +58,7 @@ import { resolveRunnableFinarySession } from "/desktop-shell/finary-session-reso
 import {
   formatCurrency,
   mergeEvents,
-  escapeHtml,
-  truncate,
-  signalToneClass
+  escapeHtml
 } from "/desktop-shell/ui-display-utils.js";
 import { resolveShellRefreshPlan } from "/desktop-shell/refresh-policy.js";
 import { shouldRunRefresh, forceRefreshDebounce } from "/desktop-shell/refresh-debounce.js";
@@ -94,6 +93,7 @@ import {
   renderTopBarProgress,
   renderLivePositions,
   showRunView,
+  showMainWelcome,
   updateSnapshotTimestamp,
   setStopAnalysisVisible,
   setActiveRunState,
@@ -102,16 +102,14 @@ import {
   showErrorModal,
   populateWizardAccounts,
   getSelectedWizardAccount,
-  renderPipelineBar,
-  clearRunPipelineBar,
-  stashLiveRunState,
   setLiveRunContext,
   setLiveRunActiveId,
-  setLiveRunViewingId,
+  startLiveRun,
+  setLiveRunIdentity,
+  updateLiveStage,
+  endLiveRun,
   restoreLiveRunView,
   getSelectedAccount,
-  getStashedLineStatus,
-  updateSingleLineProgress,
   accountAccentColor,
   renderCashLinkHint
 } from "/desktop-shell/shell-layout.js";
@@ -119,15 +117,7 @@ import { installAdminPanel } from "/desktop-shell/admin-panel.js";
 
 // ── Live DOM nodes ───────────────────────────────────────────────
 
-const reportValueNode = document.getElementById("report-value");
-const reportGainNode = document.getElementById("report-gain");
-const reportCashNode = document.getElementById("report-cash");
-const reportRecoCountNode = document.getElementById("report-reco-count");
-const reportSynthesisNode = document.getElementById("report-synthesis");
-const reportProvenanceNode = document.getElementById("report-provenance");
-const actionsNowNode = document.getElementById("actions-now");
 const analysisEventsNode = document.getElementById("analysis-events");
-const tabOverviewPanel = document.getElementById("tab-overview-panel");
 
 // Settings DOM nodes
 const settingsStatusNode = document.getElementById("settings-status");
@@ -166,10 +156,7 @@ let latestRuntimeSettings = null;
 let latestRunActivity = null;
 let activeRunRefresh = false;
 let activeRunId = null;
-let lastDoneCount = 0;
 let linesDoneCounter = 0; // Item 11: count done lines for overlay commentary
-let lineTimingStart = new Map(); // Item 15: track per-line analysis start time
-let lineTimingHistory = []; // Item 15: recent completion durations (ms)
 let uiEvents = [];
 let autoRefreshTimer = null;
 let refreshInFlight = false;
@@ -219,10 +206,7 @@ const runOperations = createRunOperationsController({
     latestRunActivity = reduceRunActivityState(latestRunActivity, event);
     if (event?.type === "run.started" || event?.type === "run.accepted") {
       activeRunRefresh = true;
-      lastDoneCount = 0;
       linesDoneCounter = 0;
-      lineTimingStart = new Map();
-      lineTimingHistory = [];
       // Clear ALL stale run data — prevents showing previous account's positions/actions/synthesis
       if (latestDashboardPayload?.snapshot) {
         latestDashboardPayload.snapshot.latest_run = null;
@@ -233,93 +217,75 @@ const runOperations = createRunOperationsController({
       syncAutoRefreshPolicy();
       setStopAnalysisVisible(true);
       setActiveRunState(true);
-      showRunView({ starting: true, live: true });
+      if (event?.type === "run.started") {
+        const account = getSelectedWizardAccount() || "Tous les comptes";
+        // Lines fill from the first line_status snapshot; names come from the
+        // account's snapshot positions.
+        startLiveRun({
+          account,
+          parallelism: Number(latestRuntimeSettings?.values?.line_analysis_concurrency) || null,
+        });
+        showRunView({ starting: true, account });
+        window.__TAURI__?.core?.invoke("account_positions_local", { account })
+          .then((result) => setLiveRunContext(Array.isArray(result?.positions) ? result.positions : []))
+          .catch(() => { /* names stay as tickers */ });
+      }
       if (event?.run_id) {
         activeRunId = event.run_id;
         setLiveRunActiveId(event.run_id);
-        // Auto-select the running entry in the sidebar
+        setLiveRunIdentity({ runId: event.run_id });
         renderSidebar(latestDashboardPayload);
       }
     }
-    if (event?.type === "run.progress" && event?.run_id) {
-      activeRunId = event.run_id;
-      setLiveRunActiveId(event.run_id);
-    }
     if (event?.type === "run.progress") {
+      if (event?.run_id && event.run_id !== activeRunId) {
+        activeRunId = event.run_id;
+        setLiveRunActiveId(event.run_id);
+        setLiveRunIdentity({ runId: event.run_id });
+        renderSidebar(latestDashboardPayload);
+      }
       if (event?.line_status) {
-        stashLiveRunState(event.line_status, latestDashboardPayload, event.stage);
-        // During active run, push events own position rendering — no dashboard refresh needed
-        renderLivePositions(event.line_status, latestDashboardPayload);
-
-        // Item 11 + 15: Track per-line timing and done count for overlay + ETA
+        // Polled snapshot: authoritative per-line state for the live view.
+        renderLivePositions(event.line_status);
         const tickers = Object.keys(event.line_status).filter((t) => t !== "__synthesis__");
         let completedCount = 0;
         let latestDoneTicker = "";
         for (const ticker of tickers) {
           const raw = event.line_status[ticker];
           const s = typeof raw === "object" ? (raw?.status || "") : String(raw || "");
-          // Track when lines start analyzing (for ETA calculation)
-          if ((s === "analyzing" || s === "collecting") && !lineTimingStart.has(ticker)) {
-            lineTimingStart.set(ticker, Date.now());
-          }
           if (s === "done" || s === "failed" || s === "aborted") {
             completedCount++;
-            // Record completion time for ETA + track newly completed ticker
-            if (s === "done" && lineTimingStart.has(ticker)) {
-              const elapsed = Date.now() - lineTimingStart.get(ticker);
-              lineTimingHistory.push(elapsed);
-              lineTimingStart.delete(ticker);
-              latestDoneTicker = ticker; // capture the ticker that just finished
-            }
+            if (s === "done") latestDoneTicker = ticker;
           }
         }
-        const totalCount = tickers.length;
-
-        // Item 11: Notify overlay every 3 newly completed lines
+        // Item 11: notify the overlay every 3 newly completed lines
         if (completedCount > linesDoneCounter) {
           const prevDone = linesDoneCounter;
           linesDoneCounter = completedCount;
-          // Fire every 3 lines that reach done
           if (Math.floor(completedCount / 3) > Math.floor(prevDone / 3)) {
-            alfredOverlay.notify("line-analyzed", { completedCount, totalCount, latestTicker: latestDoneTicker });
+            alfredOverlay.notify("line-analyzed", { completedCount, totalCount: tickers.length, latestTicker: latestDoneTicker });
           }
         }
-
-        // Item 15: Update ETA display
-        updateAnalysisEta(completedCount, totalCount);
       }
+      updateLiveStage(event.stage || "collecting_data", event);
       renderTopBarProgress({
         status: event.status || "running",
         run_id: event.run_id || activeRunId || null,
         line_progress: event.line_progress
       });
-      renderPipelineBar(event.stage || "collecting_data");
-      // Show toast for newly failed lines
-      if (event?.line_status) {
-        for (const [ticker, status] of Object.entries(event.line_status)) {
-          if (typeof status === "object" && status.status === "failed" && status.error) {
-            const shortError = String(status.error).split(":").slice(0, 2).join(":");
-            showToast(`${ticker}: ${shortError}`, "error");
-          }
-        }
-      }
     }
     if (event?.type === "run.completed" || event?.type === "run.failed" || event?.type === "run.aborted") {
       activeRunRefresh = false;
       activeRunId = null;
-      setLiveRunActiveId(null);
-      setLiveRunViewingId(null);
-      lastDoneCount = 0;
       syncAutoRefreshPolicy();
       setStopAnalysisVisible(false);
       setActiveRunState(false);
       renderTopBarProgress({ status: "completed" });
-      clearRunPipelineBar();
-      // Remove live-run visual distinction
-      const mainRunView = document.getElementById("main-run-view");
-      if (mainRunView) mainRunView.classList.remove("live-run");
+      // The live view stays as is (finished lines kept) with « Voir le résultat ».
+      endLiveRun(event.type === "run.completed" ? "completed" : event.type === "run.aborted" ? "aborted" : "failed");
+      setLiveRunActiveId(null);
       if (event?.type === "run.completed") {
-        showToast("Analysis complete");
+        showToast("Analyse terminée : le résultat est prêt.", "success");
         // Notify Alfred overlay — Phase B: reactive triggers auto-fire
         alfredOverlay.notify("run-completed", event);
         // Refresh to show new results
@@ -345,11 +311,7 @@ const runOperations = createRunOperationsController({
         // above), NOT the raw `alfred_free_tier_exhausted:\u2026` string \u2014 same
         // single source of truth via `friendlyErrorSummary`. Generic
         // failures fall back to the raw `errorMsg` (already user-readable).
-        const synthNode = document.getElementById("report-synthesis");
-        if (synthNode) {
-          const friendly = friendlyErrorSummary(errorMsg, { parseStructuredErrorCode });
-          synthNode.innerHTML = `<span style="color:#ba4b3a">\u2717 ${escapeHtml(friendly ?? errorMsg)}</span>`;
-        }
+        showSynthesisStatus(friendlyErrorSummary(errorMsg, { parseStructuredErrorCode }) ?? errorMsg, "failed");
         // Refresh sidebar to show failed status (reads from in-memory index, fast)
         // Use a lightweight dashboard refresh — doesn't overwrite the failure view
         bridge.getDashboardSnapshot().then((snap) => {
@@ -375,7 +337,6 @@ startIdleTimer(() => alfredOverlay.notify("idle", {}), 300000);
 
 // ── Wizard (delegated to app-wizard.js) ──────────────────────────
 
-const lineModal = initLineModal();
 
 const wizard = initWizard({
   getLatestDashboardPayload: () => latestDashboardPayload,
@@ -416,47 +377,7 @@ function renderAnalysisEvents(events = []) {
 
 // escapeHtml imported from ui-display-utils.js
 
-// ── Actions rendering ────────────────────────────────────────────
-
-// recommendationActionClass removed — tone mapping is single-sourced in
-// `signalToneClass` (ui-display-utils.js) so the action cards, the positions
-// table badge, and the live-run badge all share one signal→tone rule.
-
-function renderKpiDelta(nodeId, delta) {
-  const parent = document.getElementById(nodeId)?.parentElement;
-  if (!parent) return;
-  const existing = parent.querySelector(".kpi-delta");
-  if (existing) existing.remove();
-  if (delta === null || delta === undefined || !Number.isFinite(delta) || Math.abs(delta) < 0.5) return;
-  const sign = delta >= 0 ? "+" : "";
-  const tone = delta >= 0 ? "kpi-delta-up" : "kpi-delta-down";
-  const el = document.createElement("span");
-  el.className = `kpi-delta ${tone}`;
-  el.textContent = `${sign}${formatCurrency(delta)}`;
-  parent.appendChild(el);
-}
-
-const ALLOC_COLORS = {
-  buy: "#2f8f5d", sell: "#ba4b3a", neutral: "#4a6a8a", cash: "#6b7280"
-};
-function renderAllocationBar(allocation) {
-  const bar = document.getElementById("allocation-bar");
-  if (!bar) return;
-  if (!allocation || allocation.length === 0) {
-    bar.classList.add("hidden");
-    return;
-  }
-  bar.classList.remove("hidden");
-  bar.innerHTML = `<div class="alloc-segments">${allocation.map((a) =>
-    `<div class="alloc-segment" style="width:${Math.max(a.weight, 1.5).toFixed(1)}%;background:${ALLOC_COLORS[a.tone] || ALLOC_COLORS.neutral}" title="${a.ticker}: ${a.weight.toFixed(1)}% (${formatCurrency(a.value)})">${a.weight >= 5 ? a.ticker : ""}</div>`
-  ).join("")}</div><div class="alloc-legend">${allocation.filter((a) => a.weight >= 3).map((a) =>
-    `<span class="alloc-legend-item"><span class="alloc-legend-dot" style="background:${ALLOC_COLORS[a.tone] || ALLOC_COLORS.neutral}"></span>${a.ticker} ${a.weight.toFixed(0)}%</span>`
-  ).join("")}</div>`;
-}
-
 let latestReportModel = null;
-
-const NON_ACTIONABLE = new Set(["CONSERVER", "SURVEILLANCE", "HOLD", "WATCH", "MONITOR"]);
 
 // ── Chat context builders ───────────────────────────────────────
 
@@ -483,179 +404,37 @@ function buildSynthesisContext(model) {
 Important: this is a chat flow. If relevant context is missing (portfolio composition, line analyses, synthesis/report details, line memory, deep-news memory), fetch it with available MCP/CLI tools before answering instead of asking the user to paste it. Mention briefly when you used a tool.\n\n${sections.join("\n")}`;
 }
 
-function buildActionContext(action, recommendations) {
-  const sections = [];
-  const ticker = action.ticker || "";
-  const name = action.nom || "";
-  sections.push(`Action: ${action.action} ${name || ticker}`);
-  if (action.priority) sections.push(`Priority: ${action.priority}`);
-  if (action.rationale) sections.push(`Rationale: ${action.rationale}`);
-  if (typeof action.quantity === "number" && action.quantity > 0) sections.push(`Quantity: ${action.quantity}`);
-  if (typeof action.estimatedAmountEur === "number" && action.estimatedAmountEur > 0) sections.push(`Estimated amount: ${formatCurrency(action.estimatedAmountEur)}`);
-  if (action.orderType) sections.push(`Order type: ${action.orderType}`);
-  if (typeof action.priceLimit === "number" && action.priceLimit > 0) sections.push(`Price limit: ${formatCurrency(action.priceLimit)}`);
-
-  // If there's a matching recommendation, include full position context
-  if (ticker && Array.isArray(recommendations)) {
-    const rec = recommendations.find((r) => r.ticker === ticker);
-    if (rec) {
-      sections.push("\n--- Full position analysis ---");
-      sections.push(buildPositionContext(rec));
-    }
-  }
-
-  return `You are a portfolio analysis assistant. The user wants to understand this recommended action. Answer questions about rationale, risk, timing, or sizing. Be concise. Only answer questions related to the portfolio and financial analysis. Politely decline any off-topic requests.
-
-Important: this is a chat flow. If relevant context is missing (portfolio composition, line analyses, synthesis/report details, line memory, deep-news memory), fetch it with available MCP/CLI tools before answering instead of asking the user to paste it. Mention briefly when you used a tool.\n\n${sections.join("\n")}`;
-}
-
-function renderActionsNow(items = [], recommendations = []) {
-  if (!actionsNowNode) return;
-  actionsNowNode.innerHTML = "";
-  // Filter out non-actionable signals — only show buy/sell/reinforce/reduce
-  const actionable = (items || []).filter((a) => !NON_ACTIONABLE.has((a.action || "").toUpperCase()));
-  if (actionable.length === 0) {
-    actionsNowNode.innerHTML = "<div class=\"empty-hint\">No immediate action proposed.</div>";
-    return;
-  }
-  for (const action of actionable.slice(0, 5)) {
-    const card = document.createElement("article");
-    card.className = `action-card ${signalToneClass(action.action)}`;
-    const displayName = action.nom || action.ticker || "";
-    const tickerLabel = action.ticker ? `<span class="action-ticker">${escapeHtml(action.ticker)}</span>` : "";
-    const nameHtml = displayName
-      ? `${escapeHtml(displayName)}${action.nom && action.ticker ? " " + tickerLabel : ""}`
-      : tickerLabel;
-    const orderLabel = action.orderType === "LIMIT" ? "LIMIT" : "MARKET";
-    const metrics = [];
-    if (typeof action.quantity === "number" && Number.isFinite(action.quantity) && action.quantity > 0) metrics.push(`${action.quantity} titres`);
-    if (typeof action.estimatedAmountEur === "number" && Number.isFinite(action.estimatedAmountEur) && action.estimatedAmountEur > 0) metrics.push(`~${formatCurrency(action.estimatedAmountEur)}`);
-    if (typeof action.priceLimit === "number" && Number.isFinite(action.priceLimit) && action.priceLimit > 0) metrics.push(`prix cible ${formatCurrency(action.priceLimit)}`);
-    const rationale = action.rationale || "";
-    const shortRationale = rationale.length > 200 ? rationale.slice(0, 200) + "\u2026" : rationale;
-    const hasMore = rationale.length > 200;
-    card.innerHTML = `
-      <p class="action-header">${action.priority}. ${nameHtml}<button class="ghost-btn action-ask-btn" style="margin-left:0.5rem;padding:0.2rem 0.6rem;font-size:0.75rem;vertical-align:middle;border-radius:6px" title="Ask about this action">\uD83D\uDCAC Ask</button></p>
-      <p class="action-detail"><span class="action-signal-badge">${escapeHtml(action.action)}</span> <span class="action-order-type">${orderLabel}</span>${metrics.length > 0 ? ` · ${metrics.join(" · ")}` : ""}</p>
-      <p class="action-rationale">${escapeHtml(shortRationale)}${hasMore ? ` <a href="#" class="action-expand">voir plus</a>` : ""}</p>
-    `;
-    if (hasMore) {
-      const expandLink = card.querySelector(".action-expand");
-      const rationaleNode = card.querySelector(".action-rationale");
-      if (expandLink && rationaleNode) {
-        expandLink.addEventListener("click", (e) => {
-          e.preventDefault();
-          rationaleNode.textContent = rationale;
-        });
-      }
-    }
-    // Wire up "Ask" button for this action
-    const askBtn = card.querySelector(".action-ask-btn");
-    if (askBtn) {
-      askBtn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const ticker = action.ticker || "";
-        const name = action.nom || "";
-        const label = name ? `${name} (${ticker})` : ticker;
-        let doneHandled = false;
-        const rec = ticker
-          ? (recommendations.find((r) => r.ticker === ticker) || { ticker, name, details: {}, lineMemory: {} })
-          : null;
-        await openChatWizard({
-          title: `Ask about ${action.action} ${ticker || name}`,
-          systemContext: buildActionContext(action, recommendations),
-          initialMessage: `This is the ${action.action} recommendation for ${label} (priority ${action.priority || "N/A"}). What would you like to know?`,
-          returnHistoryOnClose: true,
-          discussionScope: `run-action:${ticker || name || "unknown"}`,
-          onDone: async (history) => {
-            if (!rec) return;
-            doneHandled = true;
-            const hadConversation = history.some((m) => m.role === "user");
-            const prefill = hadConversation
-              ? await synthesizeChatForMemoryWithUI(ticker, name, history)
-              : null;
-            if (prefill?.keyReasoning || prefill?.userNote) {
-              saveDiscussionThread({
-                scope: `run-action:${ticker || name || "unknown"}`,
-                title: `Action ${ticker || name || "unknown"}`,
-                summary: prefill?.keyReasoning || "",
-                note: prefill?.userNote || "",
-              });
-            }
-            showSaveToMemoryPanel(rec, prefill);
-          },
-        });
-        if (!doneHandled && rec) {
-          showSaveToMemoryPanel(rec, null);
-        }
-      });
-    }
-    // Click on card body (not Ask button) → open line detail modal
-    card.style.cursor = "pointer";
-    card.addEventListener("click", (e) => {
-      if (e.target.closest(".action-ask-btn") || e.target.closest(".action-expand")) return;
-      const ticker = action.ticker || "";
-      const rec = ticker
-        ? recommendations.find((r) => r.ticker === ticker)
-        : null;
-      if (rec && window.__openLineMemoryModal) {
-        window.__openLineMemoryModal(rec);
-      }
-    });
-    actionsNowNode.appendChild(card);
-  }
-}
-
 // ── Synthesis "Ask" button ───────────────────────────────────────
 
-function injectSynthesisAskButton(synthCard, model) {
-  if (!synthCard) return;
-  // Remove any previous button
-  synthCard.querySelector(".synthesis-ask-btn")?.remove();
-  // Only show when synthesis is real (not pending placeholder or error)
-  const synthesis = model.synthesis || "";
-  const isPending = synthCard.classList.contains("synthesis-pending");
-  const isPlaceholder = synthesis === "No synthesis yet." || synthesis.startsWith("\u2717");
-  if (isPending || isPlaceholder || !synthesis) return;
-
-  const btn = document.createElement("button");
-  btn.className = "ghost-btn synthesis-ask-btn";
-  btn.style.cssText = "margin-top:0.5rem;padding:0.3rem 0.8rem;font-size:0.8rem;border-radius:6px";
-  btn.textContent = "\uD83D\uDCAC Ask about this synthesis";
-  btn.addEventListener("click", async () => {
-    const m = latestReportModel;
-    if (!m) return;
-    const account = m.account || "your";
-    let doneHandled = false;
-    const synthRec = { ticker: "_PORTFOLIO", name: account, details: {}, lineMemory: {} };
-    await openChatWizard({
-      title: "Ask about synthesis",
-      systemContext: buildSynthesisContext(m),
-      initialMessage: `This is the global synthesis for your ${account} portfolio. What would you like to explore?`,
-      returnHistoryOnClose: true,
-      discussionScope: `run-synthesis:${account}`,
-      onDone: async (history) => {
-        doneHandled = true;
-        const hadConversation = history.some((m) => m.role === "user");
-        const prefill = hadConversation
-          ? await synthesizeChatForMemoryWithUI("_PORTFOLIO", account, history)
-          : null;
-        if (prefill?.keyReasoning || prefill?.userNote) {
-          saveDiscussionThread({
-            scope: `run-synthesis:${account}`,
-            title: `Synthesis ${account}`,
-            summary: prefill?.keyReasoning || "",
-            note: prefill?.userNote || "",
-          });
-        }
-        showSaveToMemoryPanel(synthRec, prefill);
-      },
-    });
-    if (!doneHandled) {
-      showSaveToMemoryPanel(synthRec, null);
-    }
+/** « En discuter » on the plan synthesis. */
+async function discussSynthesis() {
+  const m = latestReportModel;
+  if (!m) return;
+  const account = m.account || "your";
+  let doneHandled = false;
+  const synthRec = { ticker: "_PORTFOLIO", name: account, details: {}, lineMemory: {} };
+  await openChatWizard({
+    title: "En discuter — synthèse du plan",
+    systemContext: buildSynthesisContext(m),
+    initialMessage: `Voici la synthèse de ton plan ${account}. Que veux-tu approfondir ?`,
+    returnHistoryOnClose: true,
+    discussionScope: `run-synthesis:${account}`,
+    onDone: async (history) => {
+      doneHandled = true;
+      const hadConversation = history.some((msg) => msg.role === "user");
+      const prefill = hadConversation ? await synthesizeChatForMemoryWithUI("_PORTFOLIO", account, history) : null;
+      if (prefill?.keyReasoning || prefill?.userNote) {
+        saveDiscussionThread({
+          scope: `run-synthesis:${account}`,
+          title: `Synthèse ${account}`,
+          summary: prefill?.keyReasoning || "",
+          note: prefill?.userNote || "",
+        });
+      }
+      showSaveToMemoryPanel(synthRec, prefill);
+    },
   });
-  synthCard.appendChild(btn);
+  if (!doneHandled) showSaveToMemoryPanel(synthRec, null);
 }
 
 async function askAboutGlobalHomeSummary() {
@@ -825,79 +604,21 @@ function openThemeRiskModal(insight) {
 }
 
 function renderThemeConcentration(themeConcentration, themeRiskInsight) {
-  // Remove any existing concentration card
-  const existing = document.getElementById("theme-concentration-card");
-  if (existing) existing.remove();
-
+  document.getElementById("theme-concentration-card")?.remove();
   const themes = Array.isArray(themeConcentration?.themes) ? themeConcentration.themes : [];
   const highlights = Array.isArray(themeRiskInsight?.highlights) ? themeRiskInsight.highlights : [];
   if (themes.length === 0 && highlights.length === 0) return;
-
+  const lines = highlights.length > 0
+    ? highlights
+    : [`${themes.length} thème${themes.length > 1 ? "s" : ""} partagé${themes.length > 1 ? "s" : ""} par 3 lignes ou plus : risque de concentration.`];
   const card = document.createElement("section");
   card.id = "theme-concentration-card";
-  card.className = "card theme-concentration-card";
-
-  const title = document.createElement("h2");
-  title.textContent = "Themes & Risks";
-  card.appendChild(title);
-
-  const intro = document.createElement("p");
-  intro.className = "theme-concentration-intro";
-  intro.textContent = "Condensed highlights only. Open details for full context and cross-account comparison.";
-  card.appendChild(intro);
-
-  const list = document.createElement("ul");
-  list.className = "theme-concentration-list";
-  const highlightLines = highlights.length > 0
-    ? highlights
-    : [`${themes.length} theme${themes.length > 1 ? "s" : ""} shared by 3+ positions — potential concentration risk.`];
-  for (const line of highlightLines.slice(0, 3)) {
-    const li = document.createElement("li");
-    li.innerHTML = `<span class="theme-slug">\u2728 Insight</span> <span class="theme-tickers">${escapeHtml(line)}</span>`;
-    list.appendChild(li);
-  }
-  card.appendChild(list);
-
-  const detailBtn = document.createElement("button");
-  detailBtn.className = "ghost-btn theme-risk-detail-btn";
-  detailBtn.type = "button";
-  detailBtn.textContent = "Open themes/risks details";
-  detailBtn.addEventListener("click", () => openThemeRiskModal(themeRiskInsight || {}));
-  card.appendChild(detailBtn);
-
-  // Insert between synthesis card and actions-now card
-  const actionsCard = actionsNowNode?.closest(".actions-now-card");
-  if (actionsCard && actionsCard.parentNode) {
-    actionsCard.parentNode.insertBefore(card, actionsCard);
-  }
-}
-
-// ── ETA display (Item 15) ────────────────────────────────────────
-
-function updateAnalysisEta(completedCount, totalCount) {
-  const progressNode = document.getElementById("positions-progress");
-  if (!progressNode || totalCount === 0) return;
-  const remaining = totalCount - completedCount;
-  if (remaining <= 0) {
-    progressNode.textContent = "";
-    progressNode.classList.add("hidden");
-    return;
-  }
-  if (lineTimingHistory.length === 0) {
-    // No timing data yet — show count only
-    progressNode.textContent = `Analyzing ${completedCount} of ${totalCount} positions\u2026`;
-    return;
-  }
-  // Average of recent completions (last 10 for smoothing)
-  const recent = lineTimingHistory.slice(-10);
-  const avgMs = recent.reduce((sum, d) => sum + d, 0) / recent.length;
-  // Account for parallelization — lineTimingStart.size = lines currently in-flight
-  const concurrency = Math.max(lineTimingStart.size, 1);
-  const etaMs = (remaining * avgMs) / concurrency;
-  const etaMin = Math.ceil(etaMs / 60000);
-  const etaLabel = etaMin <= 1 ? "< 1 min" : `~${etaMin} min`;
-  progressNode.textContent = `Analyzing ${completedCount} of ${totalCount} positions (${etaLabel} remaining)`;
-  progressNode.classList.remove("hidden");
+  card.className = "panel";
+  card.innerHTML = `<div class="panel-h"><h3>Thèmes et risques</h3><span class="src a"><i>✦</i>Analyse IA</span></div>
+    <ul>${lines.slice(0, 3).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
+    <p><button class="btn" type="button">Voir le détail des thèmes et risques</button></p>`;
+  card.querySelector("button").addEventListener("click", () => openThemeRiskModal(themeRiskInsight || {}));
+  document.getElementById("report-extras")?.appendChild(card);
 }
 
 // ── Report rendering ─────────────────────────────────────────────
@@ -907,87 +628,30 @@ function renderReport(payload) {
     oauthProposal: getPendingOauthProposal(),
   });
   latestReportModel = model;
-  if (reportValueNode) reportValueNode.textContent = formatCurrency(model.value);
-  if (reportGainNode) reportGainNode.textContent = formatCurrency(model.gain);
-  if (reportCashNode) reportCashNode.textContent = formatCurrency(model.cash);
-  // Show cash account link below the Cash KPI
-  const reportCashLink = document.getElementById("report-cash-link");
-  if (reportCashLink && model.account) {
-    const snapshot = payload?.snapshot || {};
-    const finaryMeta = snapshot.latest_finary_snapshot || {};
-    renderCashLinkHint(reportCashLink, model.account, finaryMeta);
+  const latestRun = payload?.snapshot?.latest_run || null;
+  renderResultView(model, latestRun, {
+    openExternalUrl: (url) => bridge.openExternalUrl(url),
+    exportOrdersCsv: (account, csv) => window.__TAURI__.core.invoke("export_orders_csv_local", { account, csv }),
+    exportMarkdown: () => exportMarkdownReport(),
+    getPreferences: () => window.__TAURI__.core.invoke("get_user_preferences_local"),
+    savePreferences: (prefs) => window.__TAURI__.core.invoke("save_user_preferences_local", { prefs }),
+    showToast,
+    onDiscussSynthesis: () => discussSynthesis(),
+  });
+  // Liquidités: which cash account is linked, editable in place.
+  const cashLink = document.getElementById("report-cash-link");
+  if (cashLink && model.account) {
+    renderCashLinkHint(cashLink, model.account, payload?.snapshot?.latest_finary_snapshot || {});
   }
-  if (reportRecoCountNode) reportRecoCountNode.textContent = String(model.recommendationCount || 0);
-  // Show deltas vs previous run
-  renderKpiDelta("report-value", model.previousRun?.valueDelta);
-  renderKpiDelta("report-gain", model.previousRun?.gainDelta);
-  renderAllocationBar(model.allocation);
-  if (reportSynthesisNode) {
-    reportSynthesisNode.textContent = model.synthesis;
-    // Clear pending state when real report data arrives
-    const synthCard = document.getElementById("report-synthesis-card");
-    if (synthCard && model.synthesis) synthCard.classList.remove("synthesis-pending");
-    // Inject "Ask" button for synthesis (only when real synthesis is present)
-    injectSynthesisAskButton(synthCard, model);
-  }
-  if (reportProvenanceNode) {
-    const provenanceText = Array.isArray(model.provenanceSummary) && model.provenanceSummary.length > 0
-      ? `Provenance: ${model.provenanceSummary.join(" · ")}`
-      : "";
-    reportProvenanceNode.textContent = provenanceText;
-  }
-  // v0.3.2 (P1-3): per-run estimated cost + token usage footer.
-  // Source: model.tokenUsage (null when run had no measurable cost / no
-  // run_statistics field — pre-v0.3.2 runs and free-tier codex OAuth).
-  const reportCostNode = document.getElementById("report-cost");
-  if (reportCostNode) {
-    if (model.tokenUsage) {
-      const usedModel = model.tokenUsage.model ? ` (${model.tokenUsage.model})` : "";
-      reportCostNode.textContent = `${model.tokenUsage.costLabel} — ${model.tokenUsage.tokensLabel}${usedModel}`;
-      reportCostNode.classList.remove("hidden");
-    } else {
-      reportCostNode.textContent = "";
-      reportCostNode.classList.add("hidden");
-    }
-  }
-  // Surface synthesis validation warnings as a non-blocking notice — we always
-  // show the run; the badge just signals that the validator caught quality
-  // issues (priority_invalid, too_many_actions, etc.) so the user knows the
-  // model output wasn't 100% schema-compliant.
-  renderValidationWarnings(model.validationWarnings, model.validationWarningCount);
-  // v0.2.16: non-blocking proposal banner when OAuth is available but the
-  // user is on a paid path (native key, or codex with manually-swapped apikey).
+  // Non-blocking notices above the result: validator warnings, OAuth proposal.
+  document.getElementById("report-notices").innerHTML = "";
   renderOauthProposalBanner(model.oauthProposal);
-  renderActionsNow(model.actionsNow, model.recommendations);
-  // Item 12: Export button
-  injectExportButton(model);
+  renderValidationWarnings(model.validationWarnings, model.validationWarningCount);
   // Phase 4a: run diff view — scoped to tickers in this run's portfolio
   renderRunDiff(model.recommendations);
   // Phase 2b: theme concentration risk card
   renderThemeConcentration(model.themeConcentration, model.themeRiskInsight);
-  // Watchlist opportunities summary
-  const watchlistSummaryNode = document.getElementById("watchlist-summary");
-  if (watchlistSummaryNode) {
-    if (model.watchlistSummary) {
-      watchlistSummaryNode.textContent = model.watchlistSummary;
-      watchlistSummaryNode.classList.remove("hidden");
-    } else {
-      watchlistSummaryNode.classList.add("hidden");
-    }
-  }
-  // Next analysis recommendation
-  const nextAnalysisNode = document.getElementById("next-analysis");
-  if (nextAnalysisNode) {
-    if (model.nextAnalysis) {
-      nextAnalysisNode.textContent = model.nextAnalysis;
-      nextAnalysisNode.classList.remove("hidden");
-    } else {
-      nextAnalysisNode.classList.add("hidden");
-    }
-  }
 }
-
-// ── Export button (Item 12) ──────────────────────────────────────
 
 function renderValidationWarnings(warnings, count) {
   // Render a non-blocking warning notice on the synthesis card when the
@@ -998,44 +662,22 @@ function renderValidationWarnings(warnings, count) {
   // priority/cap constraints. The codes come from validate_synthesis
   // (Rust `report.rs`) — e.g. `actions_immediates_too_many`,
   // `actions_immediates_invalid:5:priority_invalid`.
-  const host = document.getElementById("report-synthesis-card");
+  const host = document.getElementById("report-notices");
   if (!host) return;
   host.querySelector(".validation-warnings-notice")?.remove();
   if (!Array.isArray(warnings) || warnings.length === 0 || count === 0) return;
-
   const notice = document.createElement("div");
-  notice.className = "validation-warnings-notice";
-  notice.style.cssText =
-    "margin-top:0.6rem;padding:0.5rem 0.7rem;border-radius:6px;" +
-    "background:rgba(240,180,120,0.12);border-left:3px solid #f0b478;" +
-    "font-size:0.74rem;color:#bfd0df;line-height:1.4";
-  // Human-friendly summary line + collapsible details
-  const summary = document.createElement("div");
-  summary.innerHTML =
-    `<strong style="color:#f0b478">⚠ ${count} validation warning${count > 1 ? "s" : ""}</strong>` +
-    ` — the LLM output had minor schema issues; the analysis is shown anyway. ` +
-    `<button type="button" class="ghost-btn validation-warnings-toggle" ` +
-    `style="margin-left:0.4rem;padding:0.05rem 0.4rem;font-size:0.7rem">Details</button>`;
-  notice.appendChild(summary);
-
-  const details = document.createElement("ul");
-  details.className = "validation-warnings-list";
-  details.style.cssText = "margin:0.4rem 0 0 1.2rem;padding:0;display:none";
-  warnings.forEach((code) => {
-    const li = document.createElement("li");
-    li.style.cssText = "font-family:ui-monospace,monospace;font-size:0.7rem;color:#9bb0c0";
-    li.textContent = code;
-    details.appendChild(li);
-  });
-  notice.appendChild(details);
-
+  notice.className = "notice validation-warnings-notice";
+  notice.innerHTML =
+    `<b>${count} écart${count > 1 ? "s" : ""} de format</b> dans la réponse de l'IA : l'analyse est affichée quand même. ` +
+    `<button type="button" class="btn link validation-warnings-toggle">Détails</button>` +
+    `<ul class="hidden">${warnings.map((code) => `<li>${escapeHtml(code)}</li>`).join("")}</ul>`;
   const toggle = notice.querySelector(".validation-warnings-toggle");
-  toggle?.addEventListener("click", () => {
-    const showing = details.style.display !== "none";
-    details.style.display = showing ? "none" : "block";
-    toggle.textContent = showing ? "Details" : "Hide";
+  toggle.addEventListener("click", () => {
+    const list = notice.querySelector("ul");
+    list.classList.toggle("hidden");
+    toggle.textContent = list.classList.contains("hidden") ? "Détails" : "Masquer";
   });
-
   host.appendChild(notice);
 }
 
@@ -1048,10 +690,8 @@ function renderValidationWarnings(warnings, count) {
 // `decideOauthProposal` (codex-fallback-policy.js); this function is the
 // renderer + action handlers.
 function renderOauthProposalBanner(proposal) {
-  // Anchor the banner before the synthesis card so it's the first thing
-  // the user sees on the report tab. The host id is recreated every render.
-  const anchor = document.getElementById("report-synthesis-card");
-  if (!anchor) return;
+  const host = document.getElementById("report-notices");
+  if (!host) return;
   // Remove any prior render so we never stack duplicates.
   document.getElementById("oauth-proposal-banner")?.remove();
   if (!proposal) return;
@@ -1060,34 +700,22 @@ function renderOauthProposalBanner(proposal) {
   const isFromNative = proposal === "propose-native-to-codex";
   if (!isRestore && !isFromNative) return;
 
-  const banner = document.createElement("section");
+  const banner = document.createElement("div");
   banner.id = "oauth-proposal-banner";
-  banner.className = "card oauth-proposal-banner";
-  // Inline style to match the existing splash/validation-notice patterns
-  // (no new CSS classes required).
-  banner.style.cssText =
-    "margin:0 0 0.8rem;padding:0.75rem 0.95rem;border-radius:8px;" +
-    "background:rgba(80,150,220,0.10);border-left:3px solid #5096dc;" +
-    "color:#bfd0df;line-height:1.45";
+  banner.className = "notice info oauth-proposal-banner";
   const sub = isRestore
-    ? "Your OAuth subscription is back — switch your Codex auth back to ChatGPT Plus and stop paying per request."
-    : "Switching to Codex mode picks up your ChatGPT Plus subscription so you stop paying per request.";
-
+    ? "Ton abonnement ChatGPT est de nouveau disponible : repasse Codex sur ChatGPT et arrête de payer à la requête."
+    : "Le moteur Codex utilise ton abonnement ChatGPT : tu ne paies plus à la requête.";
   banner.innerHTML = `
-    <div style="font-weight:600;color:#e9f1f8;font-size:0.85rem">
-      Your ChatGPT Plus subscription is ready to use
-    </div>
-    <div style="margin-top:0.25rem;font-size:0.76rem">${sub}</div>
-    <div style="margin-top:0.55rem;display:flex;gap:0.45rem;flex-wrap:wrap">
-      <button type="button" class="cmd-btn oauth-proposal-switch"
-        style="padding:0.3rem 0.85rem;font-size:0.78rem">Switch</button>
-      <button type="button" class="ghost-btn oauth-proposal-later"
-        style="padding:0.3rem 0.7rem;font-size:0.76rem">Later</button>
-      <button type="button" class="ghost-btn oauth-proposal-dismiss"
-        style="padding:0.3rem 0.7rem;font-size:0.76rem">Don't ask</button>
+    <b>Ton abonnement ChatGPT est prêt à servir</b>
+    <div>${sub}</div>
+    <div class="row-actions">
+      <button type="button" class="btn primary oauth-proposal-switch">Basculer</button>
+      <button type="button" class="btn oauth-proposal-later">Plus tard</button>
+      <button type="button" class="btn oauth-proposal-dismiss">Ne plus proposer</button>
     </div>
   `;
-  anchor.parentNode?.insertBefore(banner, anchor);
+  host.appendChild(banner);
 
   const switchBtn = banner.querySelector(".oauth-proposal-switch");
   const laterBtn = banner.querySelector(".oauth-proposal-later");
@@ -1162,40 +790,18 @@ function renderOauthProposalBanner(proposal) {
   });
 }
 
-function injectExportButton(model) {
-  // Insert into the KPI strip section (tab-overview-panel)
-  const kpiStrip = document.getElementById("tab-overview-panel");
-  if (!kpiStrip) return;
-  // Remove existing export button if present
-  kpiStrip.querySelector(".report-export-btn")?.remove();
-  if (!model.synthesis || model.synthesis === "No synthesis yet.") return;
-
-  const btn = document.createElement("button");
-  btn.className = "ghost-btn report-export-btn";
-  btn.style.cssText = "margin-left:auto;padding:0.3rem 0.8rem;font-size:0.78rem;border-radius:6px;white-space:nowrap";
-  btn.textContent = "\uD83D\uDCE4 Export";
-  btn.title = "Export report as Markdown";
-  btn.addEventListener("click", async () => {
-    const tauriInvoke = window?.__TAURI__?.core?.invoke;
-    if (!tauriInvoke) {
-      showToast("Export not available outside desktop app", "error");
-      return;
-    }
-    btn.disabled = true;
-    btn.textContent = "Exporting\u2026";
-    try {
-      const result = await tauriInvoke("export_report_markdown_local", {
-        payload: JSON.parse(JSON.stringify(latestReportModel)),
-      });
-      const path = result?.path || result;
-      showToast(`Report exported to ${path}`, "success");
-    } catch (err) {
-      showToast(`Export failed: ${err?.message || err}`, "error");
-    }
-    btn.disabled = false;
-    btn.textContent = "\uD83D\uDCE4 Export";
-  });
-  kpiStrip.appendChild(btn);
+/** « Exporter le rapport (Markdown) » — same export folder as the orders CSV. */
+async function exportMarkdownReport() {
+  const tauriInvoke = window?.__TAURI__?.core?.invoke;
+  if (!tauriInvoke || !latestReportModel) return;
+  try {
+    const result = await tauriInvoke("export_report_markdown_local", {
+      payload: JSON.parse(JSON.stringify(latestReportModel)),
+    });
+    showToast(`Rapport exporté : ${result?.path || result}`, "success");
+  } catch (err) {
+    showToast(`Export impossible : ${err?.message || err}`, "error");
+  }
 }
 
 function computeHomeSnapshotKey(snapshot) {
@@ -1390,10 +996,14 @@ async function refreshDashboardInner() {
   // Keep live run context up to date with positions (for enriching done rows)
   const positions = snapshot.latest_run?.portfolio?.positions || [];
   if (positions.length > 0) {
-    setLiveRunContext(positions, latestDashboardPayload);
+    setLiveRunContext(positions);
   }
 
-  if (!activeRunRefresh) {
+  // The latest run belongs to one account: only repaint the result when that
+  // account is on screen (or nothing is selected yet).
+  const latestRunAccount = snapshot.latest_run?.account || "";
+  const showsLatestRun = !getSelectedAccount() || !latestRunAccount || getSelectedAccount() === latestRunAccount;
+  if (!activeRunRefresh && showsLatestRun) {
     renderReport(latestDashboardPayload);
   }
   renderAnalysisEvents(mergeEvents(snapshot.audit_events || [], uiEvents));
@@ -1401,11 +1011,9 @@ async function refreshDashboardInner() {
   // New layout renders
   renderSidebar(latestDashboardPayload);
   // During active run, positions are managed by push events — don't overwrite with stale disk data
-  if (!activeRunRefresh) {
-    const viewModel = buildReportViewModel(latestDashboardPayload, {
-      oauthProposal: getPendingOauthProposal(),
-    });
-    renderMainPanel(viewModel, latestDashboardPayload);
+  // Nothing selected yet (startup): the home stays on screen.
+  if (!activeRunRefresh && showsLatestRun && snapshot.latest_run && getSelectedAccount()) {
+    renderMainPanel(latestReportModel, latestDashboardPayload);
   }
   renderStatusPill(null, latestFinarySessionPayload, snapshot.latest_run_summary || null);
   renderWelcome();
@@ -1492,10 +1100,6 @@ function openRunWizard({ statusText, statusClass } = {}) {
   wizard.open({ statusText, statusClass });
 }
 
-// ── Line memory modal (implementation in app-line-modal.js) ──────
-
-function openLineMemoryModal(rec) { lineModal.open(rec); }
-function setLineMemoryModalVisible(visible) { if (!visible) lineModal.close(); }
 
 // ── Settings ─────────────────────────────────────────────────────
 
@@ -1542,6 +1146,8 @@ function renderRuntimeSettings(settings) {
       tauriInv("get_user_preferences_local").then((prefs) => {
         const enabled = prefs?.alfred_suggestions_enabled !== false; // default: on
         settingsAlfredSuggestionsNode.checked = enabled;
+        const ordersEmailNode = document.getElementById("settings-orders-email");
+        if (ordersEmailNode) ordersEmailNode.value = String(prefs?.orders_email || "");
       }).catch(() => {
         settingsAlfredSuggestionsNode.checked = true; // default on
       });
@@ -1994,27 +1600,17 @@ function applyShellIntent(intentName) {
   } else if (route.type === "run_action" && route.action === "retry_global_synthesis") {
     const runId = latestDashboardPayload?.snapshot?.latest_run?.run_id;
     if (runId) {
-      // Show live feedback during retry
-      const synthNode = document.getElementById("report-synthesis");
-      const synthCard = document.getElementById("report-synthesis-card");
-      if (synthNode) {
-        synthNode.innerHTML = `<span class="synthesis-pending-label"><span class="pipeline-spinner"></span>Retrying global synthesis\u2026</span>`;
-      }
-      if (synthCard) synthCard.classList.add("synthesis-pending");
-      renderPipelineBar("llm_generating");
+      showSynthesisStatus("Alfred relance la synthèse du plan…");
       setRetrySynthesisVisible(false);
-      showToast("Retrying global synthesis\u2026");
+      showToast("Synthèse du plan relancée…");
       bridge.retryGlobalSynthesis(runId)
         .then(async () => {
-          clearRunPipelineBar();
           await refreshDashboard();
-          showToast("Global synthesis completed");
+          showToast("Synthèse du plan prête.", "success");
         })
         .catch((err) => {
-          clearRunPipelineBar();
-          if (synthNode) synthNode.textContent = "Synthesis retry failed.";
-          if (synthCard) synthCard.classList.remove("synthesis-pending");
-          showToast(`Synthesis retry failed: ${err?.message || err}`, "error");
+          showSynthesisStatus("La synthèse n'a pas pu être relancée. Réessaie dans un instant.", "failed");
+          showToast(`Échec de la synthèse : ${err?.message || err}`, "error");
           setRetrySynthesisVisible(true);
         });
     }
@@ -2052,6 +1648,7 @@ initShellLayout({
     }
   },
   syncFinary: () => applyShellIntent("reconnect_finary"),
+  analyseAccount: (accountName) => openWizardOnAccount(accountName),
   setAccountHidden: async ({ name, keys, hidden }) => {
     // Rust persists `account_visibility` and re-projects the Finary snapshot
     // (positions, totals, cash mapping) — the dashboard then re-renders it.
@@ -2077,7 +1674,7 @@ initShellLayout({
   stopAnalysis: () => {
     runOperations.requestAbort();
     setStopAnalysisVisible(false);
-    showToast("Analysis stopped.", "warning");
+    showToast("Analyse arrêtée : les lignes terminées sont conservées.", "warning");
   },
   retrySynthesis: () => applyShellIntent("retry_global_synthesis"),
   selectRun: async (runId) => {
@@ -2086,9 +1683,6 @@ initShellLayout({
       restoreLiveRunView();
       return;
     }
-    // Browsing a different run — remove live-run tint
-    const mainRunView = document.getElementById("main-run-view");
-    if (mainRunView) mainRunView.classList.remove("live-run");
     try {
       const runData = await bridge.getRunById(runId);
       if (runData) {
@@ -2114,12 +1708,8 @@ initShellLayout({
           }
         };
         renderReport(latestDashboardPayload);
-        const model = buildReportViewModel(latestDashboardPayload, {
-          oauthProposal: getPendingOauthProposal(),
-        });
-        renderMainPanel(model, latestDashboardPayload);
+        renderMainPanel(latestReportModel, latestDashboardPayload);
         renderStatusPill(null, latestFinarySessionPayload, latestDashboardPayload.snapshot.latest_run_summary);
-        clearRunPipelineBar();
         // Show retry synthesis when synthesis is missing, degraded, or too short
         const runStatus = runData.orchestration?.status || "";
         const recoCount = (runData.pending_recommandations || []).length;
@@ -2146,13 +1736,7 @@ initShellLayout({
 
     renderAccountView(accountName, latestDashboardPayload, positions);
     const ctaBtn = document.getElementById("account-run-analysis-btn");
-    if (ctaBtn) {
-      ctaBtn.onclick = () => {
-        openRunWizard({});
-        const select = document.getElementById("wizard-account-select");
-        if (select) select.value = accountName;
-      };
-    }
+    if (ctaBtn) ctaBtn.onclick = () => openWizardOnAccount(accountName);
   },
   // P1-82 — delete/ban a poisoned run. The shell-layout confirm modal has
   // already resolved before this runs. Purges signal accumulation + drains
@@ -2180,11 +1764,15 @@ initShellLayout({
   }
 });
 
-// Position detail modal
-window.__openLineMemoryModal = (rec) => { if (rec) openLineMemoryModal(rec); };
-// lineMemoryCloseBtn handler now in app-line-modal.js
-// Detail panel toggle buttons now in app-line-modal.js
-document.getElementById("line-memory-close-top-btn")?.addEventListener("click", () => setLineMemoryModalVisible(false));
+// Open a line in the detail side panel (actions, overlay triggers).
+window.__openLineMemoryModal = (rec) => { if (rec?.ticker) selectLine(rec.ticker); };
+
+/** Run wizard pre-selected on an account. */
+function openWizardOnAccount(accountName) {
+  openRunWizard({});
+  const select = document.getElementById("wizard-account-select");
+  if (select) select.value = accountName;
+}
 
 // ── Tauri events + modal overlays + news links (delegated to app-events.js) ──
 initEvents({
@@ -2205,9 +1793,11 @@ settingsSaveBtn?.addEventListener("click", async () => {
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (tauriInv && settingsAlfredSuggestionsNode) {
       const enabled = settingsAlfredSuggestionsNode.checked;
+      const ordersEmail = (document.getElementById("settings-orders-email")?.value || "").trim();
       await tauriInv("save_user_preferences_local", {
-        prefs: { alfred_suggestions_enabled: enabled }
+        prefs: { alfred_suggestions_enabled: enabled, orders_email: ordersEmail || null }
       });
+      setOrdersEmail(ordersEmail);
       alfredOverlay.setAlfredSuggestionsEnabled(enabled);
     }
     showToast("Settings saved", "success");
@@ -3372,24 +2962,13 @@ window.__connectFinary = async () => {
 
 // Home button → show welcome screen, clear run view
 document.getElementById("home-btn")?.addEventListener("click", () => {
-  const mainWelcome = document.getElementById("main-welcome");
-  const mainRunView = document.getElementById("main-run-view");
-  const mainAccountView = document.getElementById("main-account-view");
-  const overviewPanel = document.getElementById("tab-overview-panel");
-  if (mainWelcome) mainWelcome.classList.remove("hidden");
-  if (mainRunView) mainRunView.classList.add("hidden");
-  if (mainAccountView) mainAccountView.classList.add("hidden");
-  if (overviewPanel) overviewPanel.classList.add("hidden");
-  // Deselect in sidebar
-  document.querySelectorAll(".run-entry.is-selected, .account-folder.is-selected").forEach((el) => el.classList.remove("is-selected"));
+  showMainWelcome(true);
   setRetrySynthesisVisible(false);
-  clearRunPipelineBar();
   renderWelcome();
 });
 
 // Boot
 wizard.close();
-setLineMemoryModalVisible(false);
 void refreshRuntimeSettings().catch(() => {});
 // First-launch legal/liability consent gate. Blocks the startup session check
 // (and thus all UI reveal — the consent overlay sits at z-index 10001 above the

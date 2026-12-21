@@ -1,0 +1,2379 @@
+{
+ "account": "PEA Exemple",
+ "run": {
+  "run_id": "0a1b2c3d4e5f",
+  "account": "PEA Exemple",
+  "created_at": "2026-12-14T09:38:00.000Z",
+  "updated_at": "2026-12-14T09:50:00.000Z",
+  "orchestration": {
+   "status": "completed",
+   "stage": "completed"
+  },
+  "portfolio": {
+   "positions": [
+    {
+     "ticker": "ALP",
+     "nom": "Alpha Logiciels",
+     "quantite": 12,
+     "prix_revient": 16.4,
+     "prix_actuel": 21.3,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 255.6,
+     "plus_moins_value": 58.8,
+     "plus_moins_value_pct": 29.88,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 20 €."
+     }
+    },
+    {
+     "ticker": "BTI",
+     "nom": "Beta Industrie",
+     "quantite": 14,
+     "prix_revient": 35,
+     "prix_actuel": 44.6,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 624.4,
+     "plus_moins_value": 134.4,
+     "plus_moins_value_pct": 27.43,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 42 €."
+     }
+    },
+    {
+     "ticker": "GMS",
+     "nom": "Gamma Services",
+     "quantite": 25,
+     "prix_revient": 30.2,
+     "prix_actuel": 29.7,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 742.5,
+     "plus_moins_value": -12.5,
+     "plus_moins_value_pct": -1.66,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 28 €."
+     }
+    },
+    {
+     "ticker": "DLS",
+     "nom": "Delta Santé",
+     "quantite": 3,
+     "prix_revient": 77,
+     "prix_actuel": 88.4,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 265.2,
+     "plus_moins_value": 34.2,
+     "plus_moins_value_pct": 14.81,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 84 €."
+     }
+    },
+    {
+     "ticker": "EPS",
+     "nom": "Epsilon Énergie",
+     "quantite": 40,
+     "prix_revient": 15.9,
+     "prix_actuel": 16.5,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 660,
+     "plus_moins_value": 24,
+     "plus_moins_value_pct": 3.77,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 16 €."
+     }
+    },
+    {
+     "ticker": "ZTM",
+     "nom": "Zeta Matériaux",
+     "quantite": 4,
+     "prix_revient": 21,
+     "prix_actuel": 21.9,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 87.6,
+     "plus_moins_value": 3.6,
+     "plus_moins_value_pct": 4.29,
+     "memoire_ligne": {
+      "signal_history": [],
+      "memory_narrative": ""
+     }
+    },
+    {
+     "ticker": "ETD",
+     "nom": "Eta Distribution",
+     "quantite": 7,
+     "prix_revient": 70.3,
+     "prix_actuel": 65.9,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 461.3,
+     "plus_moins_value": -30.8,
+     "plus_moins_value_pct": -6.26,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 63 €."
+     }
+    },
+    {
+     "ticker": "THR",
+     "nom": "Theta Robotique",
+     "quantite": 16,
+     "prix_revient": 22.6,
+     "prix_actuel": 28.4,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 454.4,
+     "plus_moins_value": 92.8,
+     "plus_moins_value_pct": 25.66,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 27 €."
+     }
+    },
+    {
+     "ticker": "IOA",
+     "nom": "Iota Agro",
+     "quantite": 1,
+     "prix_revient": 114.5,
+     "prix_actuel": 103.2,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 103.2,
+     "plus_moins_value": -11.3,
+     "plus_moins_value_pct": -9.87,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 98 €."
+     }
+    },
+    {
+     "ticker": "KPC",
+     "nom": "Kappa Conseil",
+     "quantite": 3,
+     "prix_revient": 81.6,
+     "prix_actuel": 76.8,
+     "compte": "PEA Exemple",
+     "valeur_actuelle": 230.4,
+     "plus_moins_value": -14.4,
+     "plus_moins_value_pct": -5.88,
+     "memoire_ligne": {
+      "signal_history": [
+       {
+        "date": "2026-05-27",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 10,
+        "run_id": "r1"
+       },
+       {
+        "date": "2026-07-22",
+        "signal": "CONSERVER",
+        "conviction": "moderee",
+        "price_at_signal": 11,
+        "run_id": "r2"
+       }
+      ],
+      "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 73 €."
+     }
+    }
+   ],
+   "valeur_totale": 3884.6,
+   "plus_value_totale": 278.8,
+   "liquidites": 0,
+   "liquidites_known": false
+  },
+  "watchlist": {
+   "items": [
+    {
+     "ticker": "LMD",
+     "nom": "Lambda Data"
+    }
+   ]
+  },
+  "market": {
+   "ALP": {
+    "prix_actuel": 21.3,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "BTI": {
+    "prix_actuel": 44.6,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "GMS": {
+    "prix_actuel": 29.7,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": null,
+    "profit_margin": null,
+    "debt_to_equity": 0.4
+   },
+   "DLS": {
+    "prix_actuel": 88.4,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "EPS": {
+    "prix_actuel": 16.5,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": null,
+    "profit_margin": null,
+    "debt_to_equity": 0.4
+   },
+   "ZTM": {
+    "prix_actuel": 21.9,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": null,
+    "profit_margin": null,
+    "debt_to_equity": 0.4
+   },
+   "ETD": {
+    "prix_actuel": 65.9,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "THR": {
+    "prix_actuel": 28.4,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "IOA": {
+    "prix_actuel": 103.2,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": 3.5,
+    "profit_margin": 8.1,
+    "debt_to_equity": 0.4
+   },
+   "KPC": {
+    "prix_actuel": 76.8,
+    "source": "boursorama:spot",
+    "pe_ratio": 14.2,
+    "revenue_growth": null,
+    "profit_margin": null,
+    "debt_to_equity": 0.4
+   }
+  },
+  "technicals": {
+   "ALP": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "BTI": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "GMS": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "DLS": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "EPS": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "ZTM": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "ETD": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "THR": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "IOA": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   },
+   "KPC": {
+    "as_of": "2026-12-14",
+    "samples": 250,
+    "quality": "fresh",
+    "source": "yahoo:chart",
+    "indicators": {
+     "rsi_14": 58.2,
+     "current_vs_sma_200_pct": 6.4,
+     "trend_signal": "up"
+    }
+   }
+  },
+  "news": {
+   "ALP": {
+    "articles": [
+     {
+      "title": "Alpha Logiciels : point d'activité du trimestre",
+      "url": "https://example.org/news/alp-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Alpha Logiciels relève ses objectifs",
+      "url": "https://example.org/news/alp-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "BTI": {
+    "articles": [
+     {
+      "title": "Beta Industrie : point d'activité du trimestre",
+      "url": "https://example.org/news/bti-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Beta Industrie relève ses objectifs",
+      "url": "https://example.org/news/bti-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "GMS": {
+    "articles": [
+     {
+      "title": "Gamma Services : point d'activité du trimestre",
+      "url": "https://example.org/news/gms-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Gamma Services relève ses objectifs",
+      "url": "https://example.org/news/gms-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "DLS": {
+    "articles": [
+     {
+      "title": "Delta Santé : point d'activité du trimestre",
+      "url": "https://example.org/news/dls-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Delta Santé relève ses objectifs",
+      "url": "https://example.org/news/dls-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "EPS": {
+    "articles": [
+     {
+      "title": "Epsilon Énergie : point d'activité du trimestre",
+      "url": "https://example.org/news/eps-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Epsilon Énergie relève ses objectifs",
+      "url": "https://example.org/news/eps-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "ZTM": {
+    "articles": [
+     {
+      "title": "Zeta Matériaux : point d'activité du trimestre",
+      "url": "https://example.org/news/ztm-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Zeta Matériaux relève ses objectifs",
+      "url": "https://example.org/news/ztm-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "ETD": {
+    "articles": [
+     {
+      "title": "Eta Distribution : point d'activité du trimestre",
+      "url": "https://example.org/news/etd-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Eta Distribution relève ses objectifs",
+      "url": "https://example.org/news/etd-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "THR": {
+    "articles": [
+     {
+      "title": "Theta Robotique : point d'activité du trimestre",
+      "url": "https://example.org/news/thr-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Theta Robotique relève ses objectifs",
+      "url": "https://example.org/news/thr-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "IOA": {
+    "articles": [
+     {
+      "title": "Iota Agro : point d'activité du trimestre",
+      "url": "https://example.org/news/ioa-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Iota Agro relève ses objectifs",
+      "url": "https://example.org/news/ioa-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   },
+   "KPC": {
+    "articles": [
+     {
+      "title": "Kappa Conseil : point d'activité du trimestre",
+      "url": "https://example.org/news/kpc-1",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-10"
+     },
+     {
+      "title": "Kappa Conseil relève ses objectifs",
+      "url": "https://example.org/news/kpc-2",
+      "source": "searxng:exemple",
+      "published_at": "2026-12-02"
+     }
+    ]
+   }
+  },
+  "cross_account_context": {
+   "other_accounts": [
+    {
+     "name": "Compte exemple",
+     "kind": "cash_only"
+    }
+   ]
+  },
+  "pending_recommandations": [
+   {
+    "line_id": "position:ALP",
+    "ticker": "ALP",
+    "nom": "Alpha Logiciels",
+    "type": "position",
+    "signal": "ALLEGEMENT",
+    "conviction": "moderee",
+    "synthese": "La ligne a bien progressé depuis l'achat. Je prendrais une partie du gain maintenant et garderais le reste tant que la tendance tient.",
+    "action_recommandee": "Vendre 4 titres à cours limité de 21,30 € minimum.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 2,
+      "queries": [
+       "ALP résultats annuels"
+      ],
+      "sources": [
+       {
+        "url": "https://example.org/alp-1",
+        "title": "Exemple : actualité 1 de ALP"
+       },
+       {
+        "url": "https://example.org/alp-2",
+        "title": "Exemple : actualité 2 de ALP"
+       }
+      ]
+     }
+    }
+   },
+   {
+    "line_id": "position:BTI",
+    "ticker": "BTI",
+    "nom": "Beta Industrie",
+    "type": "position",
+    "signal": "ALLEGEMENT",
+    "conviction": "moderee",
+    "synthese": "La ligne a bien progressé depuis l'achat. Je prendrais une partie du gain maintenant et garderais le reste tant que la tendance tient.",
+    "action_recommandee": "Vendre 5 titres à cours limité de 44,60 € minimum.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    }
+   },
+   {
+    "line_id": "position:GMS",
+    "ticker": "GMS",
+    "nom": "Gamma Services",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "partial",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    }
+   },
+   {
+    "line_id": "position:DLS",
+    "ticker": "DLS",
+    "nom": "Delta Santé",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 1,
+      "queries": [
+       "DLS résultats annuels"
+      ],
+      "sources": [
+       {
+        "url": "https://example.org/dls-1",
+        "title": "Exemple : actualité 1 de DLS"
+       }
+      ]
+     }
+    }
+   },
+   {
+    "line_id": "position:EPS",
+    "ticker": "EPS",
+    "nom": "Epsilon Énergie",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "partial",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "partial",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 1
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    }
+   },
+   {
+    "line_id": "position:ZTM",
+    "ticker": "ZTM",
+    "nom": "Zeta Matériaux",
+    "type": "position",
+    "signal": "SURVEILLANCE",
+    "conviction": "faible",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "partial",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "absent",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 0
+      },
+      "memory": {
+       "state": "absent",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    },
+    "data_quality": "fundamentals_missing"
+   },
+   {
+    "line_id": "position:ETD",
+    "ticker": "ETD",
+    "nom": "Eta Distribution",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    }
+   },
+   {
+    "line_id": "position:THR",
+    "ticker": "THR",
+    "nom": "Theta Robotique",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 3,
+      "queries": [
+       "THR résultats annuels"
+      ],
+      "sources": [
+       {
+        "url": "https://example.org/thr-1",
+        "title": "Exemple : actualité 1 de THR"
+       },
+       {
+        "url": "https://example.org/thr-2",
+        "title": "Exemple : actualité 2 de THR"
+       },
+       {
+        "url": "https://example.org/thr-3",
+        "title": "Exemple : actualité 3 de THR"
+       }
+      ]
+     }
+    }
+   },
+   {
+    "line_id": "position:IOA",
+    "ticker": "IOA",
+    "nom": "Iota Agro",
+    "type": "position",
+    "signal": "CONSERVER",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "ok",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 0,
+      "queries": [],
+      "sources": []
+     }
+    }
+   },
+   {
+    "line_id": "position:KPC",
+    "ticker": "KPC",
+    "nom": "Kappa Conseil",
+    "type": "position",
+    "signal": "SURVEILLANCE",
+    "conviction": "moderee",
+    "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+    "action_recommandee": "Conserver la ligne en l'état.",
+    "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+    "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+    "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+    "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+    "raisons_principales": [
+     "Seuil de prise de bénéfices atteint",
+     "Tendance encore solide"
+    ],
+    "risques": [
+     "Ralentissement des commandes"
+    ],
+    "catalyseurs": [
+     "Résultats annuels en février"
+    ],
+    "reanalyse_after": "2026-12-28",
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications."
+   },
+   {
+    "line_id": "watchlist:LMD",
+    "ticker": "LMD",
+    "nom": "Lambda Data",
+    "type": "watchlist",
+    "signal": "ACHAT",
+    "conviction": "faible",
+    "synthese": "Belle croissance des abonnements, mais le prix demande de la patience : une entrée progressive a du sens sous conditions.",
+    "action_recommandee": "Acheter 1 titre à cours limité de 150,00 € si le cours se stabilise.",
+    "line_provenance": {
+     "version": 1,
+     "context_loaded": true,
+     "received_at": "2026-12-14T09:41:00.000Z",
+     "blocks": {
+      "price": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "fundamentals": {
+       "state": "ok",
+       "source": "boursorama:spot",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "technical": {
+       "state": "ok",
+       "source": "yahoo:chart",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "samples": 250
+      },
+      "news": {
+       "state": "ok",
+       "source": "searxng",
+       "as_of": "2026-12-14T09:38:00.000Z",
+       "count": 4
+      },
+      "memory": {
+       "state": "absent",
+       "source": "local",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "insights": {
+       "state": "ok",
+       "source": "shared",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      },
+      "sector": {
+       "state": "partial",
+       "source": "cached",
+       "as_of": "2026-12-14T09:38:00.000Z"
+      }
+     },
+     "web_searches": {
+      "count": 1,
+      "queries": [
+       "LMD résultats annuels"
+      ],
+      "sources": [
+       {
+        "url": "https://example.org/lmd-1",
+        "title": "Exemple : actualité 1 de LMD"
+       }
+      ]
+     }
+    }
+   }
+  ],
+  "composed_payload": {
+   "date": "2026-12-14T09:50:00.000Z",
+   "valeur_portefeuille": 3884.6,
+   "plus_value_totale": 278.8,
+   "liquidites": 0,
+   "synthese_marche": "Depuis la dernière analyse, le plan a progressé grâce à ses lignes de croissance. La stratégie de long terme reste cohérente avec tes consignes.\n\nLe risque commun se trouve dans les budgets d'investissement des entreprises : si elles reportent leurs dépenses, plusieurs lignes industrielles et de services pourraient ralentir ensemble. Les lignes santé et agroalimentaire apportent un contrepoids.\n\nDeux prises de bénéfices partielles sont proposées sur les lignes qui ont franchi leur seuil. Un achat sur la liste de suivi n'a de sens que si le cours se stabilise.\n\nLes liquidités du plan ne sont pas connues : rattache le compte espèces pour que les montants d'achat tiennent compte du solde disponible.",
+   "actions_immediates": [
+    {
+     "priority": 1,
+     "action": "ALLEGEMENT",
+     "ticker": "ALP",
+     "nom": "Alpha Logiciels",
+     "order_type": "LIMIT",
+     "limit_price": 21.3,
+     "quantity": 4,
+     "rationale": "Vendre 4 titres à cours limité de 21,30 € minimum pour sécuriser une partie du gain ; garder 8 titres."
+    },
+    {
+     "priority": 2,
+     "action": "ALLEGEMENT",
+     "ticker": "BTI",
+     "nom": "Beta Industrie",
+     "order_type": "LIMIT",
+     "limit_price": 44.6,
+     "quantity": 4,
+     "rationale": "Vendre 4 titres à cours limité de 44,60 € minimum ; conserver 10 titres."
+    },
+    {
+     "priority": 3,
+     "action": "ACHAT",
+     "ticker": "LMD",
+     "nom": "Lambda Data",
+     "order_type": "LIMIT",
+     "limit_price": 150,
+     "quantity": 1,
+     "rationale": "Après stabilisation autour de 150 € et une croissance des abonnements supérieure à 8 %, acheter 1 titre à 150 € maximum."
+    }
+   ],
+   "recommandations": [
+    {
+     "line_id": "position:ALP",
+     "ticker": "ALP",
+     "nom": "Alpha Logiciels",
+     "type": "position",
+     "signal": "ALLEGEMENT",
+     "conviction": "moderee",
+     "synthese": "La ligne a bien progressé depuis l'achat. Je prendrais une partie du gain maintenant et garderais le reste tant que la tendance tient.",
+     "action_recommandee": "Vendre 4 titres à cours limité de 21,30 € minimum.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 2,
+       "queries": [
+        "ALP résultats annuels"
+       ],
+       "sources": [
+        {
+         "url": "https://example.org/alp-1",
+         "title": "Exemple : actualité 1 de ALP"
+        },
+        {
+         "url": "https://example.org/alp-2",
+         "title": "Exemple : actualité 2 de ALP"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "line_id": "position:BTI",
+     "ticker": "BTI",
+     "nom": "Beta Industrie",
+     "type": "position",
+     "signal": "ALLEGEMENT",
+     "conviction": "moderee",
+     "synthese": "La ligne a bien progressé depuis l'achat. Je prendrais une partie du gain maintenant et garderais le reste tant que la tendance tient.",
+     "action_recommandee": "Vendre 5 titres à cours limité de 44,60 € minimum.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     }
+    },
+    {
+     "line_id": "position:GMS",
+     "ticker": "GMS",
+     "nom": "Gamma Services",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "partial",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     }
+    },
+    {
+     "line_id": "position:DLS",
+     "ticker": "DLS",
+     "nom": "Delta Santé",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 1,
+       "queries": [
+        "DLS résultats annuels"
+       ],
+       "sources": [
+        {
+         "url": "https://example.org/dls-1",
+         "title": "Exemple : actualité 1 de DLS"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "line_id": "position:EPS",
+     "ticker": "EPS",
+     "nom": "Epsilon Énergie",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "partial",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "partial",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 1
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     }
+    },
+    {
+     "line_id": "position:ZTM",
+     "ticker": "ZTM",
+     "nom": "Zeta Matériaux",
+     "type": "position",
+     "signal": "SURVEILLANCE",
+     "conviction": "faible",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "partial",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "absent",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 0
+       },
+       "memory": {
+        "state": "absent",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     },
+     "data_quality": "fundamentals_missing"
+    },
+    {
+     "line_id": "position:ETD",
+     "ticker": "ETD",
+     "nom": "Eta Distribution",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     }
+    },
+    {
+     "line_id": "position:THR",
+     "ticker": "THR",
+     "nom": "Theta Robotique",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 3,
+       "queries": [
+        "THR résultats annuels"
+       ],
+       "sources": [
+        {
+         "url": "https://example.org/thr-1",
+         "title": "Exemple : actualité 1 de THR"
+        },
+        {
+         "url": "https://example.org/thr-2",
+         "title": "Exemple : actualité 2 de THR"
+        },
+        {
+         "url": "https://example.org/thr-3",
+         "title": "Exemple : actualité 3 de THR"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "line_id": "position:IOA",
+     "ticker": "IOA",
+     "nom": "Iota Agro",
+     "type": "position",
+     "signal": "CONSERVER",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "ok",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 0,
+       "queries": [],
+       "sources": []
+      }
+     }
+    },
+    {
+     "line_id": "position:KPC",
+     "ticker": "KPC",
+     "nom": "Kappa Conseil",
+     "type": "position",
+     "signal": "SURVEILLANCE",
+     "conviction": "moderee",
+     "synthese": "Rien ne justifie de bouger : la ligne garde son rôle dans le plan et ses chiffres restent cohérents avec la thèse de départ.",
+     "action_recommandee": "Conserver la ligne en l'état.",
+     "analyse_technique": "Cours au-dessus des moyennes 20 et 50 jours ; RSI proche de 58, la tendance reste haussière.",
+     "analyse_fondamentale": "Valorisation raisonnable pour une croissance modérée ; la marge reste stable.",
+     "analyse_sentiment": "Peu de nouvelles marquantes ; le ton des derniers articles est neutre.",
+     "deep_news_summary": "Le dernier point d'activité confirme la trajectoire annoncée en début d'année.",
+     "raisons_principales": [
+      "Seuil de prise de bénéfices atteint",
+      "Tendance encore solide"
+     ],
+     "risques": [
+      "Ralentissement des commandes"
+     ],
+     "catalyseurs": [
+      "Résultats annuels en février"
+     ],
+     "reanalyse_after": "2026-12-28",
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications."
+    },
+    {
+     "line_id": "watchlist:LMD",
+     "ticker": "LMD",
+     "nom": "Lambda Data",
+     "type": "watchlist",
+     "signal": "ACHAT",
+     "conviction": "faible",
+     "synthese": "Belle croissance des abonnements, mais le prix demande de la patience : une entrée progressive a du sens sous conditions.",
+     "action_recommandee": "Acheter 1 titre à cours limité de 150,00 € si le cours se stabilise.",
+     "line_provenance": {
+      "version": 1,
+      "context_loaded": true,
+      "received_at": "2026-12-14T09:41:00.000Z",
+      "blocks": {
+       "price": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "fundamentals": {
+        "state": "ok",
+        "source": "boursorama:spot",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "technical": {
+        "state": "ok",
+        "source": "yahoo:chart",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "samples": 250
+       },
+       "news": {
+        "state": "ok",
+        "source": "searxng",
+        "as_of": "2026-12-14T09:38:00.000Z",
+        "count": 4
+       },
+       "memory": {
+        "state": "absent",
+        "source": "local",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "insights": {
+        "state": "ok",
+        "source": "shared",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       },
+       "sector": {
+        "state": "partial",
+        "source": "cached",
+        "as_of": "2026-12-14T09:38:00.000Z"
+       }
+      },
+      "web_searches": {
+       "count": 1,
+       "queries": [
+        "LMD résultats annuels"
+       ],
+       "sources": [
+        {
+         "url": "https://example.org/lmd-1",
+         "title": "Exemple : actualité 1 de LMD"
+        }
+       ]
+      }
+     }
+    }
+   ],
+   "prochaine_analyse": "Prochaine analyse conseillée vers le 28 décembre, après les publications de fin d'année."
+  },
+  "run_statistics": {
+   "token_usage": {
+    "total_tokens": 412000,
+    "input_tokens": 380000,
+    "output_tokens": 32000,
+    "cost_eur": 0,
+    "model": "modele-exemple"
+   }
+  }
+ },
+ "runs": [
+  {
+   "run_id": "0a1b2c3d4e5f",
+   "account": "PEA Exemple",
+   "status": "completed",
+   "updated_at": "2026-12-14T09:50:00.000Z",
+   "portfolio_source": "finary"
+  },
+  {
+   "run_id": "0a1b2c3d4e00",
+   "account": "PEA Exemple",
+   "status": "completed",
+   "updated_at": "2026-07-22T10:00:00.000Z",
+   "portfolio_source": "finary"
+  },
+  {
+   "run_id": "0a1b2c3d4e01",
+   "account": "CTO Exemple",
+   "status": "completed",
+   "updated_at": "2026-12-12T08:00:00.000Z",
+   "portfolio_source": "finary"
+  }
+ ],
+ "accounts": [
+  {
+   "name": "PEA Exemple",
+   "total_value": 3885,
+   "total_gain": 279,
+   "cash": 0,
+   "cash_known": false
+  },
+  {
+   "name": "CTO Exemple",
+   "total_value": 8420,
+   "total_gain": 310,
+   "cash": 120,
+   "cash_known": true
+  },
+  {
+   "name": "Assurance vie Exemple",
+   "total_value": 15200,
+   "total_gain": 840,
+   "cash": 0,
+   "cash_known": true
+  }
+ ]
+}

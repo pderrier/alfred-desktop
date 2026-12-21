@@ -1,3 +1,5 @@
+import { normalizeLineProvenance } from "./line-provenance-model.js";
+
 function createUiCodedError(code, message) {
   const error = new Error(message || code);
   error.code = code;
@@ -62,6 +64,8 @@ function normalizeLineMemory(raw = {}, fallback = {}) {
         ? base.signal_history
         : [],
     memory_narrative: asText(nested?.memory_narrative || nested?.key_reasoning || base?.memory_narrative || base?.key_reasoning),
+    // Personal note saved from a discussion (« Enregistrer dans la mémoire »).
+    user_note: asText(nested?.user_note || base?.user_note),
     price_tracking: (nested?.price_tracking && typeof nested.price_tracking === "object")
       ? nested.price_tracking
       : (base?.price_tracking && typeof base.price_tracking === "object")
@@ -113,15 +117,6 @@ function normalizeAnalysisDetails(rec, latestRun) {
     runMatches && Array.isArray(latestRun?.enrichment?.failures)
       ? latestRun.enrichment.failures.filter((f) => asText(f?.ticker).toUpperCase() === ticker)
       : [];
-  // Build per-block freshness/source badges from whatever metadata is
-  // available locally. Mirrors mcp_server::build_collection_quality so the
-  // UI and the LLM see the same picture. Missing data → quality:"unavailable".
-  const collectionQuality = buildCollectionQualityFromRun(latestRun, ticker, {
-    market,
-    technical,
-    newsArticles: newsRows,
-    enrichmentFailures
-  });
   // v0.3 (#23): the canonical Yahoo symbol resolved from ISIN at collection
   // time. Surfaced into `details.resolvedSymbol` so the line-modal can render
   // a small "ticker · venue" hint when the canonical symbol carries a Yahoo
@@ -139,7 +134,8 @@ function normalizeAnalysisDetails(rec, latestRun) {
           poids_pct: row?.poids_pct ?? null,
           prix_actuel: row?.prix_actuel ?? null,
           plus_moins_value_pct: row?.plus_moins_value_pct ?? null,
-          valorisation: row?.valorisation ?? null
+          // Finary rows carry `valeur_actuelle`, CSV rows `valorisation`.
+          valorisation: row?.valorisation ?? row?.valeur_actuelle ?? null
         }
       : null,
     ticker,
@@ -179,7 +175,6 @@ function normalizeAnalysisDetails(rec, latestRun) {
     marketSource: market?.source || null,
     // Additive per snapshot UI contract — never mutates existing keys.
     technicalSnapshot: technical,
-    collectionQuality,
     analysis: {
       analyse_technique: asText(rec?.analyse_technique),
       analyse_fondamentale: asText(rec?.analyse_fondamentale),
@@ -190,77 +185,6 @@ function normalizeAnalysisDetails(rec, latestRun) {
       deep_news_summary: asText(rec?.deep_news_summary),
       deep_news_selected_url: asText(rec?.deep_news_selected_url)
     }
-  };
-}
-
-// Build the per-block collection_quality envelope on the desktop side. Mirrors
-// the Rust helper in mcp_server.rs::build_collection_quality so the freshness
-// badges shown in the line modal match what the LLM sees in tool_get_line_data.
-// Pure function — no DOM, no globals — so it can be unit-tested.
-function buildCollectionQualityFromRun(latestRun, ticker, ctx) {
-  const market = ctx?.market || {};
-  const technical = ctx?.technical || null;
-  const newsArticles = Array.isArray(ctx?.newsArticles) ? ctx.newsArticles : [];
-  const enrichmentFailures = Array.isArray(ctx?.enrichmentFailures) ? ctx.enrichmentFailures : [];
-
-  // Spot: present iff a price is known
-  const hasPrice = typeof market?.prix_actuel === "number" && Number.isFinite(market.prix_actuel);
-  const marketSource = asText(market?.source) || null;
-  const runAsOf = asText(latestRun?.updated_at || latestRun?.completed_at) || new Date().toISOString();
-  const failedScopes = new Set(enrichmentFailures.map((f) => asText(f?.scope).toLowerCase()));
-
-  const spot = {
-    source: marketSource,
-    as_of: runAsOf,
-    quality: hasPrice ? "fresh" : failedScopes.has("market") ? "unavailable" : "unavailable"
-  };
-
-  // Fundamentals: count present fields
-  const fields = ["pe_ratio", "revenue_growth", "profit_margin", "debt_to_equity"];
-  const present = fields.filter((k) => typeof market?.[k] === "number" && Number.isFinite(market[k])).length;
-  const fundamentalsQuality = present >= 4 ? "fresh" : present >= 1 ? "degraded" : "unavailable";
-  const fundamentals = { source: marketSource, as_of: runAsOf, quality: fundamentalsQuality };
-
-  // Technical: from technical_snapshot envelope; server may set quality directly
-  let technicalBlock;
-  if (technical && typeof technical === "object") {
-    const samples = typeof technical.samples === "number" ? technical.samples : 0;
-    const serverQuality = asText(technical.quality);
-    const fallbackQuality = samples >= 200 ? "fresh" : samples >= 60 ? "degraded" : "unavailable";
-    technicalBlock = {
-      source: asText(technical.source) || "alphavantage:daily",
-      as_of: asText(technical.as_of) || runAsOf,
-      quality: serverQuality || fallbackQuality,
-      samples
-    };
-  } else {
-    technicalBlock = { source: null, as_of: null, quality: "unavailable" };
-  }
-
-  // News: based on article count
-  let newsQuality;
-  if (newsArticles.length === 0) newsQuality = "unavailable";
-  else if (newsArticles.length < 2) newsQuality = "degraded";
-  else newsQuality = "fresh";
-  const news = { source: "searxng", as_of: runAsOf, quality: newsQuality, count: newsArticles.length };
-
-  // Sector/COT, insights, memory — not stored in run_state on the desktop side,
-  // so we mark them "unavailable" until the modal could be enriched with a
-  // tool_get_line_data round-trip. This matches the user expectation: the
-  // badge tells them whether the LLM had context, and from the UI's view
-  // these are fetched server-side on demand.
-  const sectorCot = { source: "cached", as_of: null, quality: "unavailable" };
-  const insights = { source: "shared", as_of: null, quality: "unavailable" };
-  const memory = { source: "local", as_of: null, quality: "unavailable" };
-
-  return {
-    spot,
-    fundamentals,
-    technical: technicalBlock,
-    news,
-    sector_cot: sectorCot,
-    insights,
-    memory
   };
 }
 
@@ -313,7 +237,10 @@ function normalizeRecommendation(rec, index, latestRun) {
     targetWeightPct,
     currentWeightPct,
     weightDeltaPct,
-    provenance: buildRecommendationProvenance(rec, latestRun, { source: "recommendation" }),
+    // Per-line provenance recorded by the backend (line_provenance.rs).
+    lineProvenance: normalizeLineProvenance(rec?.line_provenance),
+    // P2-6 flag stamped by the validator (« données partielles »).
+    dataQuality: asText(rec?.data_quality),
     lineMemory,
     details: normalizeAnalysisDetails(rec, latestRun)
   };
@@ -345,7 +272,8 @@ function buildCollectedOnlyRecommendation(row, index, latestRun) {
     action: "Inspect collected data",
     type,
     keywords: [],
-    provenance: buildRecommendationProvenance(row, latestRun, { source: "collected_only" }),
+    lineProvenance: normalizeLineProvenance(null),
+    dataQuality: "",
     lineMemory,
     details: normalizeAnalysisDetails(
       {
@@ -365,28 +293,6 @@ function buildCollectedOnlyRecommendation(row, index, latestRun) {
       latestRun
     )
   };
-}
-
-function buildRecommendationProvenance(rec, latestRun, { source = "recommendation" } = {}) {
-  const labels = [];
-  if (latestRun?.source_ingestion?.source_mode === "finary" || latestRun?.portfolio) {
-    labels.push("Finary snapshot");
-  }
-  if (latestRun?.market || latestRun?.news) {
-    labels.push("Provider enrichment");
-  }
-  if (source === "collected_only") {
-    labels.push("Collected without LLM recommendation");
-  } else {
-    labels.push("LLM recommendation");
-  }
-  if (rec?.memoire_ligne || rec?.line_memory) {
-    labels.push("Memory reuse");
-  }
-  if (rec?.line_validation?.repaired === true || rec?.validation_context?.repaired === true) {
-    labels.push("Validation repair");
-  }
-  return labels;
 }
 
 function buildCollectedOnlyRecommendations(latestRun, existingRecommendations = []) {
@@ -763,27 +669,6 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
     (effectiveRecommendations.length > 0
       ? "Collected line data is available for the latest incomplete or failed run."
       : "");
-  const provenanceSummary = [];
-  if (effectiveArtifactReport) {
-    provenanceSummary.push("Final report artifact");
-  } else if (artifactState === "degraded") {
-    provenanceSummary.push("Degraded latest-run artifact");
-  } else if (artifactState === "partial") {
-    provenanceSummary.push("Partial latest-run artifact");
-  }
-  if (latestRun?.portfolio) {
-    provenanceSummary.push("Finary collection");
-  }
-  if (latestRun?.market || latestRun?.news) {
-    provenanceSummary.push("Provider enrichment");
-  }
-  if (effectiveRecommendations.some((item) => item.provenance.includes("Memory reuse"))) {
-    provenanceSummary.push("Memory reuse");
-  }
-  if (effectiveRecommendations.some((item) => item.provenance.includes("LLM recommendation"))) {
-    provenanceSummary.push("LLM analysis");
-  }
-
   return {
     value: asNumber(
       primaryPayload.valeur_portefeuille,
@@ -805,6 +690,12 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
       primaryPayload.synthese_marche || currentRunPayload.synthese_marche || fallbackSynthesis,
       "No synthesis yet."
     ),
+    // The plan synthesis the model wrote ("" when none) + the FR status
+    // shown in its place (« Résultat » view).
+    synthesisText: asText(primaryPayload.synthese_marche || currentRunPayload.synthese_marche),
+    synthesisPlaceholder: effectiveRecommendations.length > 0
+      ? "La synthèse du plan n'a pas été produite pour cette analyse : les lignes analysées restent consultables ci-dessous."
+      : "Pas encore de synthèse pour cette analyse.",
     watchlistSummary: asText(
       primaryPayload.opportunites_watchlist || currentRunPayload.opportunites_watchlist,
       ""
@@ -841,7 +732,6 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
     validationWarningCount: asNumber(latestRunSummary?.validation_warning_count, 0),
     account: asText(latestRun?.account || latestRunSummary?.account, null),
     accounts: Array.isArray(snapshot.latest_finary_snapshot?.accounts) ? snapshot.latest_finary_snapshot.accounts : [],
-    provenanceSummary,
     recommendations: effectiveRecommendations,
     allocation: buildAllocation(latestRun, effectiveRecommendations),
     previousRun: buildPreviousRunDelta(reportHistory, {

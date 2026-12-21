@@ -706,6 +706,9 @@ fn execute_tool_calls(
 fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<ProgressFn>) -> (Vec<(String, String, String)>, String) {
     let mut function_calls: Vec<(String, String, String)> = Vec::new(); // (call_id, name, arguments)
     let mut final_text = String::new();
+    if let Some(ref cb) = on_progress {
+        crate::line_provenance::native_web_search_labels(output_items).iter().for_each(|label| cb(0, round, label));
+    }
     let str_of = |item: &Value, key: &str, default: &str| -> String {
         item.get(key).and_then(|v| v.as_str()).unwrap_or(default).to_string()
     };

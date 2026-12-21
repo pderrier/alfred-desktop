@@ -1,14 +1,16 @@
 /**
- * Shell Layout — sidebar, command bar, status pill, gear panel, toasts.
+ * Shell layout (v0.5.0) — sidebar accounts with live status, the workspace of
+ * the selected account (header, run history, « Pendant l'analyse » /
+ * « Résultat » switch), command bar, status pill, toasts and modals.
  *
- * Positions table is in shell-positions.js, live run UI in shell-live-run.js.
- * This module re-exports their public API for backward compatibility with app.js.
+ * The live view is shell-live-run.js, the result view result-view.js.
  */
 
-import { formatCurrency, escapeHtml, truncate } from "/desktop-shell/ui-display-utils.js";
-import { renderPositionsTable } from "/desktop-shell/shell-positions.js";
-import { openDeleteRunModal, buildDeleteRunButton } from "/desktop-shell/app-delete-run-modal.js";
+import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
+import { openDeleteRunModal } from "/desktop-shell/app-delete-run-modal.js";
 import { partitionSidebarAccounts, HIDDEN_REASON_LABELS } from "/desktop-shell/account-visibility-model.js";
+import { describeAccountStatus } from "/desktop-shell/sidebar-model.js";
+import { eur, signedEur, pct, toneOf } from "/desktop-shell/result-view-model.js";
 import {
   CASH_NONE,
   buildCashWizardRows,
@@ -16,71 +18,64 @@ import {
   saveCashAccountLinks,
 } from "/desktop-shell/cash-account-links.js";
 import {
+  initLiveRunView,
+  isActiveRunInProgress,
+  setActiveRunInProgress,
+  getLiveRunActiveId,
+  getLiveSummary,
+  hasLiveViewFor,
+} from "/desktop-shell/shell-live-run.js";
+import { resetResultView } from "/desktop-shell/result-view.js";
+
+export {
   renderLivePositions,
   updateSingleLineProgress,
   renderTopBarProgress,
-  renderPipelineBar,
-  clearRunPipelineBar,
-  setActiveRunInProgress,
-  isActiveRunInProgress,
   setLiveRunContext,
   setLiveRunActiveId,
-  getLiveRunActiveId,
-  setLiveRunViewingId,
   setNarrationDegradedBadge,
-  updateMarketSynthesisEarlyStage,
+  startLiveRun,
+  setLiveRunIdentity,
+  updateLiveStage,
+  noteSynthesisProgress,
+  addNarration,
+  endLiveRun,
 } from "/desktop-shell/shell-live-run.js";
-
-// Re-export for backward compat with app.js imports
-export { renderLivePositions, updateSingleLineProgress, renderTopBarProgress, renderPipelineBar, clearRunPipelineBar, setLiveRunContext, setLiveRunActiveId, setLiveRunViewingId, setNarrationDegradedBadge, updateMarketSynthesisEarlyStage };
 
 // ── DOM refs ──────────────────────────────────────────────────────
 
-const sidebarAccountsNode = document.getElementById("sidebar-accounts");
-const sidebarEmptyNode = document.getElementById("sidebar-empty");
-const sidebarSyncBtn = document.getElementById("sidebar-sync-btn");
-const sidebarNewRunBtn = document.getElementById("sidebar-new-run");
-const mainWelcomeNode = document.getElementById("main-welcome");
-const mainRunViewNode = document.getElementById("main-run-view");
-const overviewPanelNode = document.getElementById("tab-overview-panel");
-const positionsTbodyNode = document.getElementById("positions-tbody");
-const positionsEmptyNode = document.getElementById("positions-empty");
-const positionsProgressNode = document.getElementById("positions-progress");
-const statusPillNode = document.getElementById("status-pill");
-const statusPillLabelNode = document.getElementById("status-pill-label");
-const statusPopoverNode = document.getElementById("status-popover");
-const popoverFinaryStatusNode = document.getElementById("popover-finary-status");
-const popoverServicesNode = document.getElementById("popover-services");
-const popoverSnapshotTsNode = document.getElementById("popover-snapshot-ts");
-const popoverRunStatusNode = document.getElementById("popover-run-status");
-const gearBtn = document.getElementById("gear-btn");
-const gearPanelNode = document.getElementById("gear-panel");
-const gearCloseBtn = document.getElementById("gear-close-btn");
-const cmdRunAnalysis = document.getElementById("cmd-run-analysis");
-const cmdConnectOpenai = document.getElementById("cmd-connect-openai");
-const cmdSyncFinary = document.getElementById("cmd-sync-finary");
-const cmdStopAnalysis = document.getElementById("cmd-stop-analysis");
-const cmdRetrySynthesis = document.getElementById("cmd-retry-synthesis");
-const wizardAccountSelect = document.getElementById("wizard-account-select");
-const popoverReconnectBtn = document.getElementById("popover-reconnect-btn");
-const toastContainer = document.getElementById("toast-container");
-const reportSynthesisCardNode = document.getElementById("report-synthesis-card");
+const $ = (id) => document.getElementById(id);
+const sidebarAccountsNode = $("sidebar-accounts");
+const sidebarEmptyNode = $("sidebar-empty");
+const sidebarHiddenNode = $("sidebar-hidden-accounts");
+const mainWelcomeNode = $("main-welcome");
+const mainRunViewNode = $("main-run-view");
+const mainAccountViewNode = $("main-account-view");
+const statusPillNode = $("status-pill");
+const statusPillLabelNode = $("status-pill-label");
+const statusPopoverNode = $("status-popover");
+const popoverFinaryStatusNode = $("popover-finary-status");
+const popoverServicesNode = $("popover-services");
+const popoverSnapshotTsNode = $("popover-snapshot-ts");
+const popoverRunStatusNode = $("popover-run-status");
+const gearPanelNode = $("gear-panel");
+const cmdRunAnalysis = $("cmd-run-analysis");
+const cmdStopAnalysis = $("cmd-stop-analysis");
+const cmdRetrySynthesis = $("cmd-retry-synthesis");
+const wizardAccountSelect = $("wizard-account-select");
+const toastContainer = $("toast-container");
 
 let selectedRunId = null;
 let selectedAccount = null;
+/** Account name → { name, total_value, total_gain, cash, runs, keys, hidden_reason }. */
+let accountsByName = new Map();
+let workspaceMode = "result";
+let callbacks = {};
+
 export function getSelectedAccount() { return selectedAccount; }
 
-// ── Account accent colors ─────────────────────────────────────────
-const ACCOUNT_COLORS = [
-  "#8ecae6", // sky blue
-  "#f4c46a", // warm gold
-  "#95d5b2", // soft green
-  "#dda0dd", // plum
-  "#f08a77", // coral
-  "#80ced6", // teal
-  "#c9b1ff", // lavender
-  "#f9c74f", // amber
-];
+// ── Account accent colors (home widgets) ──────────────────────────
+const ACCOUNT_COLORS = ["#8ecae6", "#f4c46a", "#95d5b2", "#dda0dd", "#f08a77", "#80ced6", "#c9b1ff", "#f9c74f"];
 const accountColorMap = new Map();
 export function accountAccentColor(accountName) {
   if (!accountName) return "rgba(73,100,126,0.4)";
@@ -89,116 +84,379 @@ export function accountAccentColor(accountName) {
   }
   return accountColorMap.get(accountName);
 }
-let onRunSelected = null;
-let onAccountSelected = null;
-let onOpenWizard = null;
-let onConnectOpenai = null;
-let onSyncFinary = null;
-let onEditGuidelines = null;
-let onStopAnalysis = null;
-let onRetrySynthesis = null;
-let onDeleteRun = null;
-let onSetAccountHidden = null;
 
 // ── Public API ────────────────────────────────────────────────────
 
-export function initShellLayout({ openWizard, connectOpenai, syncFinary, stopAnalysis, retrySynthesis, selectRun, selectAccount, editGuidelines, deleteRun, setAccountHidden }) {
-  onOpenWizard = openWizard;
-  onConnectOpenai = connectOpenai;
-  onSyncFinary = syncFinary;
-  onEditGuidelines = editGuidelines;
-  onStopAnalysis = stopAnalysis;
-  onRetrySynthesis = retrySynthesis;
-  onAccountSelected = selectAccount;
-  onRunSelected = selectRun;
-  onDeleteRun = deleteRun;
-  onSetAccountHidden = setAccountHidden;
-
-  cmdRunAnalysis?.addEventListener("click", () => onOpenWizard?.());
-  sidebarNewRunBtn?.addEventListener("click", () => onOpenWizard?.());
-  sidebarSyncBtn?.addEventListener("click", () => onOpenWizard?.());
-  cmdConnectOpenai?.addEventListener("click", () => onConnectOpenai?.());
-  cmdSyncFinary?.addEventListener("click", () => onSyncFinary?.());
-  cmdStopAnalysis?.addEventListener("click", () => onStopAnalysis?.());
-  cmdRetrySynthesis?.addEventListener("click", () => onRetrySynthesis?.());
-  popoverReconnectBtn?.addEventListener("click", () => {
+export function initShellLayout(cbs) {
+  callbacks = cbs || {};
+  cmdRunAnalysis?.addEventListener("click", () => callbacks.openWizard?.());
+  $("sidebar-new-run")?.addEventListener("click", () => callbacks.openWizard?.());
+  $("sidebar-sync-btn")?.addEventListener("click", () => callbacks.openWizard?.());
+  $("cmd-connect-openai")?.addEventListener("click", () => callbacks.connectOpenai?.());
+  $("cmd-sync-finary")?.addEventListener("click", () => callbacks.syncFinary?.());
+  cmdStopAnalysis?.addEventListener("click", () => callbacks.stopAnalysis?.());
+  cmdRetrySynthesis?.addEventListener("click", () => callbacks.retrySynthesis?.());
+  $("popover-reconnect-btn")?.addEventListener("click", () => {
     statusPopoverNode?.classList.add("hidden");
-    onSyncFinary?.();
+    callbacks.syncFinary?.();
   });
-
-  statusPillNode?.addEventListener("click", toggleStatusPopover);
-  gearBtn?.addEventListener("click", () => setGearPanelVisible(true));
-  gearCloseBtn?.addEventListener("click", () => setGearPanelVisible(false));
-
+  statusPillNode?.addEventListener("click", () => statusPopoverNode?.classList.toggle("hidden"));
+  $("gear-btn")?.addEventListener("click", () => gearPanelNode?.classList.remove("hidden"));
+  $("gear-close-btn")?.addEventListener("click", () => gearPanelNode?.classList.add("hidden"));
   document.addEventListener("click", (event) => {
     if (statusPopoverNode && !statusPopoverNode.classList.contains("hidden") &&
         !statusPopoverNode.contains(event.target) && event.target !== statusPillNode) {
       statusPopoverNode.classList.add("hidden");
     }
+    // Close open workspace menus on outside click.
+    document.querySelectorAll("details.menu[open]").forEach((menu) => {
+      if (!menu.contains(event.target)) menu.removeAttribute("open");
+    });
   });
+
+  sidebarAccountsNode?.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-account]");
+    if (row) openAccount(row.dataset.account);
+  });
+  sidebarHiddenNode?.addEventListener("click", (e) => {
+    const restore = e.target.closest("[data-restore]");
+    if (restore) {
+      const acct = accountsByName.get(restore.dataset.restore);
+      restore.disabled = true;
+      if (acct) callbacks.setAccountHidden?.({ name: acct.name, keys: acct.keys || [], hidden: false });
+      return;
+    }
+    const open = e.target.closest("[data-account]");
+    if (open) openAccount(open.dataset.account);
+  });
+  $("ws-seg")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-view]");
+    if (b) setWorkspaceMode(b.dataset.view);
+  });
+  $("ws-actions")?.addEventListener("click", onWorkspaceAction);
+
+  initLiveRunView({
+    onStop: () => callbacks.stopAnalysis?.(),
+    onSeeResult: () => setWorkspaceMode("result"),
+    onChange: (summary) => {
+      updateLiveAccountRow(summary);
+      if (summary.account && summary.account === selectedAccount) updateWorkspaceHeader();
+    },
+  });
+}
+
+// ── Sidebar ───────────────────────────────────────────────────────
+
+function collectAccounts(snapshot) {
+  const runs = Array.isArray(snapshot.runs) ? snapshot.runs : [];
+  const finaryMeta = snapshot.latest_finary_snapshot || {};
+  const map = new Map();
+  for (const acct of Array.isArray(finaryMeta.accounts) ? finaryMeta.accounts : []) {
+    if (!acct?.name) continue;
+    map.set(acct.name, { name: acct.name, cash: acct.cash || 0, total_value: acct.total_value || 0, total_gain: acct.total_gain || 0, runs: [] });
+  }
+  for (const run of runs) {
+    const key = run.account || "Tous les comptes";
+    if (!map.has(key)) map.set(key, { name: key, cash: 0, total_value: 0, total_gain: 0, runs: [] });
+    map.get(key).runs.push(run);
+  }
+  for (const pos of snapshot.latest_run?.portfolio?.positions || []) {
+    const key = pos.compte || pos.account || "";
+    if (key && !map.has(key)) map.set(key, { name: key, cash: 0, total_value: 0, total_gain: 0, runs: [] });
+  }
+  for (const acct of map.values()) acct.runs.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
+  return { accounts: [...map.values()], runs, finaryMeta };
+}
+
+function liveProgressFor(acct) {
+  const live = getLiveSummary();
+  return live.runId && acct.runs.some((r) => r.run_id === live.runId) ? { done: live.done, total: live.total } : null;
+}
+
+function accountRowHtml(acct) {
+  const status = describeAccountStatus(acct, { activeRunId: isActiveRunInProgress() ? getLiveRunActiveId() : null, progress: liveProgressFor(acct) });
+  const value = acct.total_value > 0 ? eur(acct.total_value, 0) : "";
+  const st = status.kind === "live"
+    ? `<span class="st"><span class="live-dot"></span><span data-live-text>${escapeHtml(status.text)}</span></span><span class="mini"><div data-live-bar style="width:${status.pct}%"></div></span>`
+    : `<span class="st ${status.kind}">${escapeHtml(status.text)}</span>`;
+  return `<button class="acc" type="button" data-account="${escapeHtml(acct.name)}" aria-current="${acct.name === selectedAccount}"${status.kind === "live" ? " data-live" : ""}>
+    <b title="${escapeHtml(acct.name)}">${escapeHtml(acct.name)}</b><span class="v num">${escapeHtml(value)}</span>${st}</button>`;
 }
 
 export function renderSidebar(dashboardPayload) {
   const snapshot = dashboardPayload?.snapshot || {};
-  const runs = Array.isArray(snapshot.runs) ? snapshot.runs : [];
-  const latestRun = snapshot.latest_run || null;
-  const finaryMeta = snapshot.latest_finary_snapshot || {};
-  // Merge accounts from snapshot metadata + inferred from positions, deduplicated
-  const accountMap = new Map();
-
-  // Source 1: snapshot metadata accounts
-  const metaAccounts = Array.isArray(finaryMeta.accounts) ? finaryMeta.accounts : [];
-  for (const acct of metaAccounts) {
-    const name = acct.name || "";
-    if (!name) continue;
-    accountMap.set(name, { name, cash: acct.cash || 0, total_value: acct.total_value || 0, total_gain: acct.total_gain || 0 });
-  }
-
-  // Source 2: infer from all run positions (catches CSV accounts + stale snapshots)
-  for (const run of runs) {
-    const account = run.account || "";
-    if (account && !accountMap.has(account)) {
-      accountMap.set(account, { name: account, cash: 0, total_value: 0, total_gain: 0 });
-    }
-  }
-  const positions = latestRun?.portfolio?.positions || [];
-  for (const pos of positions) {
-    const key = pos.compte || pos.account || "";
-    if (!key || accountMap.has(key)) continue;
-    accountMap.set(key, { name: key, cash: 0, total_value: 0, total_gain: 0 });
-  }
-
-  const accounts = Array.from(accountMap.values());
-
-  const hasAccounts = accounts.length > 0 || runs.length > 0;
-
-  if (!hasAccounts) {
+  const { accounts, runs, finaryMeta } = collectAccounts(snapshot);
+  if (accounts.length === 0 && runs.length === 0) {
     if (sidebarAccountsNode) sidebarAccountsNode.innerHTML = "";
-    if (sidebarEmptyNode) sidebarEmptyNode.classList.remove("hidden");
+    sidebarHiddenNode?.classList.add("hidden");
+    sidebarEmptyNode?.classList.remove("hidden");
     showMainWelcome(true);
     return;
   }
-
-  if (sidebarEmptyNode) sidebarEmptyNode.classList.add("hidden");
-
+  sidebarEmptyNode?.classList.add("hidden");
   // Hidden accounts (Finary archived-history + user-hidden, decided in Rust)
   // leave the main list; their runs stay reachable under « Comptes masqués ».
-  const { visible, hidden } = partitionSidebarAccounts(buildAccountRunMap(accounts, runs), finaryMeta);
-  if (sidebarAccountsNode) {
-    sidebarAccountsNode.innerHTML = "";
-    for (const acct of visible) {
-      sidebarAccountsNode.appendChild(renderAccountFolder(acct));
-    }
-    if (hidden.length > 0) {
-      sidebarAccountsNode.appendChild(renderHiddenAccountsSection(hidden));
-    }
+  const { visible, hidden } = partitionSidebarAccounts(accounts, finaryMeta);
+  accountsByName = new Map([...visible, ...hidden].map((a) => [a.name, a]));
+  if (sidebarAccountsNode) sidebarAccountsNode.innerHTML = visible.map(accountRowHtml).join("");
+  if (sidebarHiddenNode) {
+    sidebarHiddenNode.classList.toggle("hidden", hidden.length === 0);
+    const wasOpen = sidebarHiddenNode.open;
+    sidebarHiddenNode.innerHTML = `<summary title="Exclus de l'analyse, des totaux et du rapprochement des liquidités">⊘ Comptes masqués (${hidden.length})</summary>`
+      + hidden.map((a) => `<div class="acc-hidden"><span><button class="btn link" type="button" data-account="${escapeHtml(a.name)}">${escapeHtml(a.name)}</button></span>
+          <small>${escapeHtml(HIDDEN_REASON_LABELS[a.hidden_reason] || "")}</small>
+          ${(a.keys || []).length ? `<button class="btn link" type="button" data-restore="${escapeHtml(a.name)}">Réafficher</button>` : ""}</div>`).join("");
+    sidebarHiddenNode.open = wasOpen;
   }
+  if (selectedAccount && mainRunViewNode && !mainRunViewNode.classList.contains("hidden")) renderWorkspaceActions();
+}
 
-  // Don't auto-select on first load — wait for user to pick an account/run
-  if (selectedRunId) {
-    highlightSelectedRun();
+/** Cheap per-event update of the live account row (no full re-render). */
+function updateLiveAccountRow(summary) {
+  const row = sidebarAccountsNode?.querySelector("[data-live]");
+  if (!row) return;
+  const text = row.querySelector("[data-live-text]");
+  const bar = row.querySelector("[data-live-bar]");
+  const pctDone = summary.total ? Math.round((summary.done / summary.total) * 100) : 0;
+  if (summary.ended) {
+    if (text) text.textContent = summary.ended === "completed" ? "Analysé à l'instant" : "Analyse interrompue";
+    if (bar) bar.style.width = "100%";
+    return;
+  }
+  if (text) text.textContent = summary.total ? `Analyse en cours · ${summary.done}/${summary.total}` : "Analyse en cours";
+  if (bar) bar.style.width = `${pctDone}%`;
+}
+
+function markSelectedAccount() {
+  sidebarAccountsNode?.querySelectorAll("[data-account]").forEach((el) => el.setAttribute("aria-current", String(el.dataset.account === selectedAccount)));
+}
+
+function openAccount(name) {
+  const acct = accountsByName.get(name);
+  if (!acct) return;
+  selectedAccount = name;
+  markSelectedAccount();
+  if (hasLiveViewFor(name)) {
+    restoreLiveRunView();
+    return;
+  }
+  if (acct.runs.length > 0) {
+    selectRun(acct.runs[0].run_id, name);
+    return;
+  }
+  selectedRunId = null;
+  callbacks.selectAccount?.(name);
+}
+
+function selectRun(runId, account) {
+  selectedRunId = runId;
+  if (account) selectedAccount = account;
+  markSelectedAccount();
+  callbacks.selectRun?.(runId);
+}
+
+// ── Workspace ─────────────────────────────────────────────────────
+
+function runLabel(run) {
+  const d = new Date(run?.updated_at || "");
+  if (!Number.isFinite(d.getTime())) return "Analyse";
+  return d.toLocaleString("fr-FR", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function renderWorkspaceActions() {
+  const host = $("ws-actions");
+  if (!host) return;
+  const acct = accountsByName.get(selectedAccount);
+  const runs = acct?.runs || [];
+  const liveId = isActiveRunInProgress() ? getLiveRunActiveId() : null;
+  const history = runs.length ? `<details class="menu"><summary class="btn">Historique (${runs.length}) ▾</summary><div class="menu-pop" role="menu">${
+    runs.slice(0, 20).map((r) => {
+      const dot = r.run_id === liveId ? "live" : r.status === "completed" || r.status === "completed_degraded" ? "ok" : r.status === "failed" || r.status === "aborted" ? "bad" : "";
+      return `<div class="menu-item" aria-current="${r.run_id === selectedRunId}"><span class="run-dot ${dot}"></span>
+        <button class="grow" type="button" data-run="${escapeHtml(r.run_id)}">${escapeHtml(r.run_id === liveId ? "Analyse en cours" : runLabel(r))}</button>
+        ${r.run_id === liveId ? "" : `<button class="icon-btn" type="button" data-delete-run="${escapeHtml(r.run_id)}" title="Supprimer cette analyse" aria-label="Supprimer cette analyse">✕</button>`}</div>`;
+    }).join("")}</div></details>` : "";
+  const keys = Array.isArray(acct?.keys) ? acct.keys : [];
+  const more = `<details class="menu"><summary class="btn" aria-label="Plus d'actions">⋯</summary><div class="menu-pop" role="menu">
+      <div class="menu-item"><button class="grow" type="button" data-ws="guidelines">Consignes d'investissement du compte</button></div>
+      <div class="menu-item"><button class="grow" type="button" data-ws="analyse">Lancer une analyse de ce compte</button></div>
+      ${keys.length ? '<div class="menu-sep"></div><div class="menu-item"><button class="grow" type="button" data-ws="hide">Masquer ce compte</button></div>' : ""}
+    </div></details>`;
+  host.innerHTML = history + more;
+}
+
+async function onWorkspaceAction(e) {
+  const run = e.target.closest("[data-run]");
+  if (run) {
+    run.closest("details")?.removeAttribute("open");
+    if (isActiveRunInProgress() && run.dataset.run === getLiveRunActiveId()) restoreLiveRunView();
+    else selectRun(run.dataset.run, selectedAccount);
+    return;
+  }
+  const del = e.target.closest("[data-delete-run]");
+  if (del) {
+    del.closest("details")?.removeAttribute("open");
+    const decision = await openDeleteRunModal({ runId: del.dataset.deleteRun, label: `${selectedAccount || ""}` });
+    if (decision?.confirmed) await callbacks.deleteRun?.(del.dataset.deleteRun);
+    return;
+  }
+  const ws = e.target.closest("[data-ws]")?.dataset.ws;
+  if (!ws) return;
+  e.target.closest("details")?.removeAttribute("open");
+  const acct = accountsByName.get(selectedAccount);
+  if (ws === "guidelines") callbacks.editGuidelines?.(selectedAccount);
+  if (ws === "analyse") callbacks.analyseAccount?.(selectedAccount);
+  if (ws === "hide" && acct) callbacks.setAccountHidden?.({ name: acct.name, keys: acct.keys || [], hidden: true });
+}
+
+let resultSubtitle = "";
+
+function updateWorkspaceHeader() {
+  const label = $("main-account-label");
+  const sub = $("main-run-label");
+  if (label) label.textContent = selectedAccount || "";
+  if (!sub) return;
+  if (workspaceMode === "live") {
+    const live = getLiveSummary();
+    const since = live.startedAt ? new Date(live.startedAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }) : "";
+    sub.textContent = live.ended === "completed" ? "Analyse terminée · le résultat est prêt"
+      : live.ended ? "Analyse interrompue · les lignes terminées sont conservées"
+      : `Analyse en cours${since ? ` depuis ${since}` : ""}${live.eta ? ` · ${live.eta}` : ""}`;
+  } else {
+    sub.textContent = resultSubtitle;
   }
 }
+
+/** Switch the workspace between « Pendant l'analyse » and « Résultat ». */
+export function setWorkspaceMode(mode) {
+  const canLive = hasLiveViewFor(selectedAccount);
+  workspaceMode = mode === "live" && canLive ? "live" : "result";
+  $("ws-seg")?.classList.toggle("hidden", !canLive);
+  $("ws-tab-live")?.setAttribute("aria-selected", String(workspaceMode === "live"));
+  $("ws-tab-result")?.setAttribute("aria-selected", String(workspaceMode === "result"));
+  $("ws-live")?.classList.toggle("hidden", workspaceMode !== "live");
+  $("ws-result")?.classList.toggle("hidden", workspaceMode !== "result");
+  updateWorkspaceHeader();
+}
+
+export function getWorkspaceMode() { return workspaceMode; }
+
+function showWorkspace() {
+  mainAccountViewNode?.classList.add("hidden");
+  mainWelcomeNode?.classList.add("hidden");
+  mainRunViewNode?.classList.remove("hidden");
+  renderWorkspaceActions();
+}
+
+/**
+ * Show the run of the selected account in « Résultat » (or keep the live view
+ * of that account while its run is going — the result never replaces it
+ * abruptly). `viewModel` is the report model already rendered by app.js.
+ */
+export function renderMainPanel(viewModel, dashboardPayload) {
+  const latestRun = dashboardPayload?.snapshot?.latest_run || {};
+  if (latestRun.account) selectedAccount = latestRun.account;
+  if (latestRun.run_id) selectedRunId = latestRun.run_id;
+  markSelectedAccount();
+  const count = (viewModel?.recommendations || []).length;
+  const started = latestRun.created_at ? new Date(latestRun.created_at) : null;
+  const ended = latestRun.updated_at ? new Date(latestRun.updated_at) : null;
+  const fmt = (d, opts) => (d && Number.isFinite(d.getTime()) ? d.toLocaleString("fr-FR", opts) : "");
+  const status = latestRun.orchestration?.status || "";
+  resultSubtitle = [
+    started ? `Analyse du ${fmt(started, { day: "numeric", month: "short" })}, ${fmt(started, { hour: "2-digit", minute: "2-digit" })}${ended ? ` → ${fmt(ended, { hour: "2-digit", minute: "2-digit" })}` : ""}` : "",
+    count ? `${count} ligne${count > 1 ? "s" : ""}` : "",
+    status === "completed_degraded" ? "incomplète" : status === "failed" ? "en échec" : status === "aborted" ? "arrêtée" : "",
+  ].filter(Boolean).join(" · ");
+  showWorkspace();
+  setWorkspaceMode(workspaceMode === "live" && hasLiveViewFor(selectedAccount) ? "live" : "result");
+}
+
+/** A new run starts on `account`: show its live view. */
+export function showRunView({ starting = false, account = "" } = {}) {
+  if (account) selectedAccount = account;
+  markSelectedAccount();
+  if (starting) resetResultView();
+  showWorkspace();
+  setWorkspaceMode("live");
+}
+
+/** Back to the live view of the running analysis (sidebar / history). */
+export function restoreLiveRunView() {
+  const live = getLiveSummary();
+  if (!live.account) return;
+  selectedAccount = live.account;
+  selectedRunId = live.runId;
+  markSelectedAccount();
+  showWorkspace();
+  setWorkspaceMode("live");
+}
+
+export function setActiveRunState(active) {
+  setActiveRunInProgress(active);
+  renderStatusPillFromState();
+}
+
+// ── Account view (account never analysed) ─────────────────────────
+
+export function renderAccountView(accountName, dashboardPayload, snapshotPositions = null) {
+  selectedAccount = accountName;
+  markSelectedAccount();
+  mainWelcomeNode?.classList.add("hidden");
+  mainRunViewNode?.classList.add("hidden");
+  mainAccountViewNode?.classList.remove("hidden");
+  $("account-view-label").textContent = accountName;
+
+  const snapshot = dashboardPayload?.snapshot || {};
+  const finaryMeta = snapshot.latest_finary_snapshot || {};
+  const acct = (Array.isArray(finaryMeta.accounts) ? finaryMeta.accounts : []).find((a) => a.name === accountName);
+  const positions = Array.isArray(snapshotPositions) && snapshotPositions.length > 0
+    ? snapshotPositions
+    : (snapshot.latest_run?.portfolio?.positions || []).filter((p) => (p.compte || p.account || "") === accountName);
+  const sum = (key) => positions.reduce((s, p) => s + (Number(p[key]) || 0), 0);
+  const value = Number.isFinite(Number(acct?.total_value)) ? Number(acct.total_value) : sum("valeur_actuelle") || sum("valorisation");
+  const gain = Number.isFinite(Number(acct?.total_gain)) ? Number(acct.total_gain) : sum("plus_moins_value");
+  const cash = Number.isFinite(Number(acct?.cash)) ? Number(acct.cash) : 0;
+  $("account-view-value").textContent = eur(value, 0);
+  const gainNode = $("account-view-gain");
+  gainNode.textContent = signedEur(gain);
+  gainNode.className = toneOf(gain);
+  $("account-view-cash").textContent = eur(cash, 0);
+  renderCashLinkHint($("account-view-cash-link"), accountName, finaryMeta);
+
+  const list = $("account-positions-list");
+  $("account-positions-empty").classList.toggle("hidden", positions.length > 0);
+  list.innerHTML = positions.map((p) => {
+    const pv = Number(p.plus_moins_value_pct);
+    const v = Number(p.valeur_actuelle ?? p.valorisation);
+    return `<div class="prow"><div class="nm"><b>${escapeHtml(p.ticker || "")}</b><div>${escapeHtml(p.nom || "")}</div></div>
+      <div class="val">${escapeHtml(Number.isFinite(v) ? eur(v, 0) : "—")}<small class="${toneOf(pv)}">${escapeHtml(pct(Number.isFinite(pv) ? pv : null))}</small></div></div>`;
+  }).join("");
+}
+
+// ── Command bar ───────────────────────────────────────────────────
+
+export function setStopAnalysisVisible(visible) {
+  cmdStopAnalysis?.classList.toggle("hidden", !visible);
+  cmdRunAnalysis?.classList.toggle("hidden", visible);
+}
+
+export function setRetrySynthesisVisible(visible) {
+  cmdRetrySynthesis?.classList.toggle("hidden", !visible);
+}
+
+export function showMainWelcome(show) {
+  mainWelcomeNode?.classList.toggle("hidden", !show);
+  if (show) {
+    mainRunViewNode?.classList.add("hidden");
+    mainAccountViewNode?.classList.add("hidden");
+    selectedAccount = null;
+    selectedRunId = null;
+    markSelectedAccount();
+  }
+}
+
+// ── Cash link hint (Liquidités) ───────────────────────────────────
 
 /**
  * Render a small hint below the Cash KPI showing which cash account is linked.
@@ -221,10 +479,10 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
     if (currentLink && currentLink !== CASH_NONE && !choices.has(currentLink)) {
       choices.set(currentLink, describeCashLink(currentLink, holdings));
     }
-    const describe = (value) => (value ? describeCashLink(value, holdings) : "not set");
+    const describe = (value) => (value ? describeCashLink(value, holdings) : "aucun compte espèces rattaché");
     const displayName = describe(currentLink);
-    node.textContent = `\u2192 ${displayName}`;
-    node.title = `Cash account: ${displayName}. Click to change.`;
+    node.textContent = `Liquidités \u2192 ${displayName}`;
+    node.title = `Compte espèces : ${displayName}. Clique pour le changer.`;
 
     // Remove old listener by replacing node
     const fresh = node.cloneNode(true);
@@ -256,9 +514,9 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
           await saveCashAccountLinks(invoke, { [investmentName]: chosen });
           // Invalidate snapshot cache so next analysis uses new mapping
           try { await invoke("finary_invalidate_snapshot_local"); } catch {}
-          fresh.textContent = `\u2192 ${describe(chosen)}`;
+          fresh.textContent = `Liquidités \u2192 ${describe(chosen)}`;
         } catch (err) {
-          fresh.textContent = `\u2192 error`;
+          fresh.textContent = "Liquidités : le rattachement n'a pas pu être enregistré";
         }
       };
       sel.addEventListener("change", commit);
@@ -266,7 +524,7 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
         // Restore display if user clicks away without changing
         setTimeout(() => {
           if (fresh.querySelector("select")) {
-            fresh.textContent = `\u2192 ${displayName}`;
+            fresh.textContent = `Liquidités \u2192 ${displayName}`;
           }
         }, 150);
       });
@@ -274,171 +532,7 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
   }).catch(() => { node.textContent = ""; });
 }
 
-export function renderAccountView(accountName, dashboardPayload, snapshotPositions = null) {
-  const mainWelcome = document.getElementById("main-welcome");
-  const mainRunView = document.getElementById("main-run-view");
-  const mainAccountView = document.getElementById("main-account-view");
-  if (mainWelcome) mainWelcome.classList.add("hidden");
-  if (mainRunView) mainRunView.classList.add("hidden");
-  if (mainAccountView) mainAccountView.classList.remove("hidden");
-
-  const label = document.getElementById("account-view-label");
-  if (label) label.textContent = accountName;
-
-  // Populate positions from snapshot for this account
-  const snapshot = dashboardPayload?.snapshot || {};
-  const finaryMeta = snapshot.latest_finary_snapshot || {};
-  const metaAccounts = Array.isArray(finaryMeta.accounts) ? finaryMeta.accounts : [];
-  const acct = metaAccounts.find((a) => a.name === accountName);
-
-  // Use snapshot positions if provided, otherwise try latest run
-  let positions = Array.isArray(snapshotPositions) && snapshotPositions.length > 0
-    ? snapshotPositions
-    : (snapshot.latest_run?.portfolio?.positions || [])
-        .filter((p) => (p.compte || p.account || "") === accountName);
-
-  const accountValueNode = document.getElementById("account-view-value");
-  const accountGainNode = document.getElementById("account-view-gain");
-  const accountCashNode = document.getElementById("account-view-cash");
-  const inferredValue = positions.reduce((sum, p) => sum + (Number(p.valorisation) || 0), 0);
-  const inferredGain = positions.reduce((sum, p) => sum + (Number(p.plus_moins_value) || 0), 0);
-  const totalValue = Number(acct?.total_value);
-  const totalGain = Number(acct?.total_gain);
-  const totalCash = Number(acct?.cash);
-  const value = Number.isFinite(totalValue) ? totalValue : inferredValue;
-  const gain = Number.isFinite(totalGain) ? totalGain : inferredGain;
-  const cash = Number.isFinite(totalCash) ? totalCash : 0;
-
-  if (accountValueNode) accountValueNode.textContent = formatCurrency(value);
-  if (accountGainNode) {
-    accountGainNode.textContent = formatCurrency(gain);
-    accountGainNode.classList.toggle("kpi-delta-up", gain >= 0);
-    accountGainNode.classList.toggle("kpi-delta-down", gain < 0);
-  }
-  if (accountCashNode) accountCashNode.textContent = formatCurrency(cash);
-
-  // Show which cash account is linked and allow editing
-  const cashLinkHint = document.getElementById("account-view-cash-link");
-  if (cashLinkHint) {
-    renderCashLinkHint(cashLinkHint, accountName, finaryMeta);
-  }
-
-  const tbody = document.getElementById("account-positions-tbody");
-  const empty = document.getElementById("account-positions-empty");
-  if (!tbody) return;
-  tbody.innerHTML = "";
-
-  if (positions.length === 0) {
-    if (empty) empty.classList.remove("hidden");
-    return;
-  }
-  if (empty) empty.classList.add("hidden");
-
-  for (const pos of positions) {
-    const pv = pos.plus_moins_value || 0;
-    const pvPct = pos.plus_moins_value_pct || 0;
-    const pvClass = pv >= 0 ? "pos-pv-positive" : "pos-pv-negative";
-    const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td><strong>${escapeHtml(pos.ticker || "")}</strong></td>
-      <td>${escapeHtml(pos.nom || "")}</td>
-      <td class="num">${pos.quantite ?? ""}</td>
-      <td class="num">${formatNum(pos.prix_revient)}</td>
-      <td class="num">${formatNum(pos.prix_actuel)}</td>
-      <td class="num ${pvClass}">${pv >= 0 ? "+" : ""}${formatNum(pv)}</td>
-      <td class="num ${pvClass}">${pvPct >= 0 ? "+" : ""}${pvPct.toFixed(1)}%</td>
-    `;
-    tbody.appendChild(tr);
-  }
-}
-
-export function renderMainPanel(viewModel, dashboardPayload) {
-  const hasRun = selectedRunId != null;
-  const hasPositions = viewModel?.recommendations?.length > 0;
-  const hasSynthesis = viewModel?.synthesis && viewModel.synthesis !== "No synthesis yet.";
-  const hasKpi = viewModel?.value > 0 || viewModel?.gain !== 0;
-  const hasData = hasRun && (hasPositions || hasSynthesis || hasKpi);
-  // Hide account view when showing a run
-  const mainAccountView = document.getElementById("main-account-view");
-  if (mainAccountView && hasRun) mainAccountView.classList.add("hidden");
-  showMainWelcome(!hasRun);
-
-  if (hasData) {
-    if (overviewPanelNode) overviewPanelNode.classList.remove("hidden");
-  } else {
-    if (overviewPanelNode) overviewPanelNode.classList.add("hidden");
-  }
-
-  // Show account + run context in header
-  const snapshot = dashboardPayload?.snapshot || {};
-  const latestRun = snapshot.latest_run || {};
-  const accountLabel = document.getElementById("main-account-label");
-  const runLabel = document.getElementById("main-run-label");
-  if (accountLabel) {
-    accountLabel.textContent = latestRun.account || "";
-  }
-  if (runLabel) {
-    const status = latestRun.orchestration?.status || "";
-    const ts = latestRun.updated_at ? new Date(latestRun.updated_at).toLocaleString() : "";
-    runLabel.textContent = ts ? `${status} · ${ts}` : "";
-  }
-
-  if (hasRun) renderPositionsTable(viewModel, dashboardPayload);
-}
-
-let activeRunLineStatus = null;
-let activeRunDashboardPayload = null;
-let activeRunLastStage = null;
-
-export function setActiveRunState(active) {
-  setActiveRunInProgress(active);
-  renderStatusPillFromState();
-  renderActiveRunIndicator();
-}
-
-export function getStashedLineStatus() { return activeRunLineStatus; }
-
-export function stashLiveRunState(lineStatus, dashboardPayload, stage) {
-  activeRunLineStatus = lineStatus;
-  activeRunDashboardPayload = dashboardPayload;
-  if (stage) activeRunLastStage = stage;
-}
-
-export function restoreLiveRunView() {
-  if (!isActiveRunInProgress()) return;
-  // Reset viewing to the active run so push events resume updating the table
-  setLiveRunViewingId(getLiveRunActiveId());
-  clearReportSections();
-  showRunView();
-  if (activeRunLineStatus) {
-    renderLivePositions(activeRunLineStatus, activeRunDashboardPayload);
-  }
-  if (activeRunLastStage) {
-    renderPipelineBar(activeRunLastStage);
-  }
-}
-
-function renderActiveRunIndicator() {
-  let indicator = document.getElementById("sidebar-active-run");
-  if (!isActiveRunInProgress()) {
-    if (indicator) indicator.classList.add("hidden");
-    return;
-  }
-  if (!indicator && sidebarAccountsNode) {
-    indicator = document.createElement("button");
-    indicator.id = "sidebar-active-run";
-    indicator.type = "button";
-    indicator.className = "active-run-indicator";
-    indicator.addEventListener("click", () => restoreLiveRunView());
-    sidebarAccountsNode.parentNode.insertBefore(indicator, sidebarAccountsNode);
-  }
-  if (indicator) {
-    indicator.innerHTML = `<span class="pipeline-spinner"></span> Analysis running\u2026`;
-    indicator.classList.remove("hidden");
-  }
-}
-
-// ── Stale Reanalysis Badge (Phase 1b) ─────────────────────────
+// ── Stale reanalysis badge / status pill ──────────────────────────
 
 export async function refreshStaleBadge() {
   try {
@@ -454,7 +548,7 @@ export async function refreshStaleBadge() {
         sidebarAccountsNode.parentNode.insertBefore(badge, sidebarAccountsNode.nextSibling);
       }
       if (badge) {
-        badge.textContent = `\u23F0 ${count} position${count > 1 ? "s" : ""} need${count === 1 ? "s" : ""} reanalysis`;
+        badge.textContent = `${count} ligne${count > 1 ? "s" : ""} à réanalyser`;
         badge.classList.remove("hidden");
       }
     } else if (badge) {
@@ -470,18 +564,18 @@ let lastStackHealth = null;
 function renderStatusPillFromState() {
   if (isActiveRunInProgress()) {
     if (statusPillNode) statusPillNode.className = "status-pill tone-healthy";
-    if (statusPillLabelNode) statusPillLabelNode.textContent = "Running...";
+    if (statusPillLabelNode) statusPillLabelNode.textContent = "Analyse en cours…";
     return;
   }
   if (lastStackHealth) {
     const status = lastStackHealth.status || "unknown";
     const tone = status === "healthy" ? "tone-healthy" : status === "degraded" ? "tone-degraded" : "tone-error";
-    const label = status === "healthy" ? "Ready" : status === "degraded" ? "Degraded" : "API Down";
+    const label = status === "healthy" ? "Prêt" : status === "degraded" ? "Dégradé" : "Service indisponible";
     if (statusPillNode) statusPillNode.className = `status-pill ${tone}`;
     if (statusPillLabelNode) statusPillLabelNode.textContent = label;
   } else {
     if (statusPillNode) statusPillNode.className = "status-pill tone-unknown";
-    if (statusPillLabelNode) statusPillLabelNode.textContent = "Checking...";
+    if (statusPillLabelNode) statusPillLabelNode.textContent = "Vérification…";
   }
 }
 
@@ -530,83 +624,7 @@ export function updateSnapshotTimestamp(finaryMeta) {
   popoverSnapshotTsNode.textContent = `Snapshot: ${ts ? new Date(ts).toLocaleString() : "none"}`;
 }
 
-/**
- * Clear report sections to "pending" state — used when starting a new run
- * or restoring a live run view to avoid showing stale completed-report data.
- */
-function clearReportSections() {
-  const synthesis = document.getElementById("report-synthesis");
-  if (synthesis) {
-    synthesis.innerHTML = `<span class="synthesis-pending-label"><span class="pipeline-spinner"></span>Waiting for line analyses to complete\u2026</span>`;
-  }
-  const provenance = document.getElementById("report-provenance");
-  if (provenance) provenance.textContent = "";
-  const actionsNow = document.getElementById("actions-now");
-  if (actionsNow) actionsNow.innerHTML = `<div class="empty-hint" style="opacity:0.5">Will be generated after global synthesis.</div>`;
-  const nextAnalysis = document.getElementById("next-analysis");
-  if (nextAnalysis) { nextAnalysis.textContent = ""; nextAnalysis.classList.add("hidden"); }
-  const watchlistSummary = document.getElementById("watchlist-summary");
-  if (watchlistSummary) { watchlistSummary.textContent = ""; watchlistSummary.classList.add("hidden"); }
-  // Clear run diff to prevent stale data from previous account
-  const runDiffContainer = document.getElementById("run-diff-container");
-  if (runDiffContainer) {
-    runDiffContainer.innerHTML = "";
-    runDiffContainer.classList.add("hidden");
-  }
-  // Phase 2b: remove theme concentration card
-  const themeCard = document.getElementById("theme-concentration-card");
-  if (themeCard) themeCard.remove();
-  if (positionsTbodyNode) positionsTbodyNode.innerHTML = "";
-  if (positionsEmptyNode) positionsEmptyNode.classList.add("hidden");
-  if (overviewPanelNode) overviewPanelNode.classList.add("hidden");
-  if (reportSynthesisCardNode) reportSynthesisCardNode.classList.add("synthesis-pending");
-  document.getElementById("report-synthesis-card")?.querySelector(".synthesis-ask-btn")?.remove();
-}
-
-export function showRunView({ starting = false, live = false } = {}) {
-  const mainAccountView = document.getElementById("main-account-view");
-  if (mainAccountView) mainAccountView.classList.add("hidden");
-  if (mainWelcomeNode) mainWelcomeNode.classList.add("hidden");
-  if (mainRunViewNode) mainRunViewNode.classList.remove("hidden");
-  // Visual distinction: live analysis has a subtle accent border
-  if (mainRunViewNode) {
-    mainRunViewNode.classList.toggle("live-run", live || starting);
-  }
-  if (starting) {
-    // Clear stale live run state from previous run/account
-    activeRunLineStatus = null;
-    activeRunDashboardPayload = null;
-    activeRunLastStage = null;
-    // New run starting — user is viewing it (null = follow active run)
-    setLiveRunViewingId(null);
-    // Clear stale data from previous run
-    clearReportSections();
-    const accountLabel = document.getElementById("main-account-label");
-    if (accountLabel) accountLabel.textContent = "";
-    const runLabel = document.getElementById("main-run-label");
-    if (runLabel) runLabel.textContent = "Analysis in progress\u2026";
-    if (positionsProgressNode) {
-      positionsProgressNode.textContent = "Starting analysis\u2026";
-      positionsProgressNode.classList.remove("hidden");
-    }
-    renderPipelineBar("starting");
-  }
-}
-
-export function setStopAnalysisVisible(visible) {
-  if (cmdStopAnalysis) {
-    cmdStopAnalysis.classList.toggle("hidden", !visible);
-  }
-  if (cmdRunAnalysis) {
-    cmdRunAnalysis.classList.toggle("hidden", visible);
-  }
-}
-
-export function setRetrySynthesisVisible(visible) {
-  if (cmdRetrySynthesis) {
-    cmdRetrySynthesis.classList.toggle("hidden", !visible);
-  }
-}
+// ── Toasts, error modal, wizard accounts ──────────────────────────
 
 export function showToast(message, tone = "") {
   if (!toastContainer) return;
@@ -757,7 +775,7 @@ export function populateWizardAccounts(accounts) {
   // Always offer a "New account..." option for CSV imports
   const newOpt = document.createElement("option");
   newOpt.value = "__new__";
-  newOpt.textContent = "+ New account...";
+  newOpt.textContent = "+ Nouveau compte…";
   wizardAccountSelect.appendChild(newOpt);
   // If "New account" is the only option, show the name input immediately
   const newAccountInput = document.getElementById("wizard-new-account-name");
@@ -775,195 +793,3 @@ export function getSelectedWizardAccount() {
   return val;
 }
 
-// ── Internal ──────────────────────────────────────────────────────
-
-function showMainWelcome(show) {
-  if (mainWelcomeNode) mainWelcomeNode.classList.toggle("hidden", !show);
-  if (mainRunViewNode) mainRunViewNode.classList.toggle("hidden", show);
-}
-
-function selectRun(runId, account) {
-  selectedRunId = runId;
-  if (account) selectedAccount = account;
-  // Track which run the user is viewing so live push events don't mutate the wrong table
-  setLiveRunViewingId(runId);
-  highlightSelectedRun();
-  onRunSelected?.(runId);
-}
-
-// P1-82 — open the confirm modal, then delegate the actual delete + sidebar
-// refresh to app.js via the onDeleteRun callback (which owns the bridge and
-// dashboard payload). Kept thin here so shell-layout stays presentation-only.
-async function handleDeleteRunClick(runId, label) {
-  const decision = await openDeleteRunModal({ runId, label });
-  if (!decision?.confirmed) return;
-  await onDeleteRun?.(runId);
-}
-
-function highlightSelectedRun() {
-  document.querySelectorAll(".run-entry.is-selected").forEach((el) => el.classList.remove("is-selected"));
-  document.querySelectorAll(".account-folder.is-selected").forEach((el) => el.classList.remove("is-selected"));
-  if (selectedRunId) {
-    const el = document.querySelector(`.run-entry[data-run-id="${CSS.escape(selectedRunId)}"]`);
-    if (el) {
-      el.classList.add("is-selected");
-      // Highlight parent account folder
-      const folder = el.closest(".account-folder");
-      if (folder) folder.classList.add("is-selected");
-    }
-  }
-}
-
-function buildAccountRunMap(accounts, runs) {
-  const map = new Map();
-  for (const acct of accounts) {
-    map.set(acct.name, { name: acct.name, cash: acct.cash || 0, total_value: acct.total_value || 0, total_gain: acct.total_gain || 0, runs: [] });
-  }
-  for (const run of runs) {
-    const key = run.account || "All accounts";
-    if (!map.has(key)) {
-      map.set(key, { name: key, cash: 0, total_value: 0, total_gain: 0, runs: [] });
-    }
-    map.get(key).runs.push(run);
-  }
-  // Sort runs descending by date within each account
-  for (const acct of map.values()) {
-    acct.runs.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
-  }
-  return Array.from(map.values());
-}
-
-function renderHiddenAccountsSection(hiddenAccounts) {
-  const section = document.createElement("details");
-  section.className = "hidden-accounts-section";
-  const summary = document.createElement("summary");
-  summary.textContent = `Comptes masqués (${hiddenAccounts.length})`;
-  summary.title = "Exclus de l'analyse, des totaux et du rapprochement des liquidités";
-  section.appendChild(summary);
-  for (const acct of hiddenAccounts) {
-    section.appendChild(renderAccountFolder(acct, { hidden: true }));
-  }
-  return section;
-}
-
-function renderAccountFolder(acct, { hidden = false } = {}) {
-  const color = accountAccentColor(acct.name);
-  const folder = document.createElement("div");
-  folder.className = hidden ? "account-folder is-hidden-account" : "account-folder";
-  folder.style.borderLeftColor = color;
-
-  const header = document.createElement("button");
-  header.className = "account-header";
-  header.type = "button";
-  const valueStr = acct.total_value > 0 ? formatCurrency(acct.total_value) : "";
-  const gainStr = acct.total_gain !== 0 ? ` (${acct.total_gain >= 0 ? "+" : ""}${formatCurrency(acct.total_gain)})` : "";
-  const keys = Array.isArray(acct.keys) ? acct.keys : [];
-  // Only Finary accounts (with a stable key) can be hidden / restored.
-  const visibilityBtn = keys.length === 0 ? "" : hidden
-    ? `<button class="account-visibility-btn is-restore" type="button" title="Réafficher ce compte">Réafficher</button>`
-    : `<button class="account-visibility-btn" type="button" title="Masquer ce compte" aria-label="Masquer ce compte">&#8856;</button>`;
-  const reasonBadge = hidden
-    ? `<span class="account-hidden-reason">${escapeHtml(HIDDEN_REASON_LABELS[acct.hidden_reason] || "")}</span>`
-    : "";
-  header.innerHTML = `
-    <span class="account-name">${escapeHtml(acct.name)}</span>
-    <span class="account-summary">${escapeHtml(valueStr + gainStr)}</span>
-    ${reasonBadge}
-    ${hidden ? "" : `<button class="account-guidelines-btn" type="button" title="Edit guidelines">&#9998;</button>`}
-    ${visibilityBtn}
-  `;
-  // Edit guidelines button
-  header.querySelector(".account-guidelines-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    onEditGuidelines?.(acct.name);
-  });
-  header.querySelector(".account-visibility-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    e.currentTarget.disabled = true;
-    onSetAccountHidden?.({ name: acct.name, keys, hidden: !hidden });
-  });
-  // Click account header → select most recent run, or show account view if no runs
-  header.addEventListener("click", () => {
-    if (acct.runs.length > 0) {
-      selectRun(acct.runs[0].run_id, acct.name);
-    } else {
-      selectedAccount = acct.name;
-      selectedRunId = null;
-      // Mark that user navigated away from the active run
-      setLiveRunViewingId("__account_view__");
-      highlightSelectedRun();
-      // Highlight this folder
-      document.querySelectorAll(".account-folder.is-selected").forEach((el) => el.classList.remove("is-selected"));
-      folder.classList.add("is-selected");
-      onAccountSelected?.(acct.name);
-    }
-  });
-  folder.appendChild(header);
-
-  if (acct.runs.length > 0) {
-    const runsList = document.createElement("div");
-    runsList.className = "account-runs";
-    for (const run of acct.runs.slice(0, 10)) {
-      const status = run.status || "unknown";
-      const isActiveRun = isActiveRunInProgress() && run.status === "running";
-      const dotClass = isActiveRun ? "s-running" : status === "completed" ? "s-completed" : status === "running" ? "s-running" : (status === "failed" || status === "aborted") ? "s-failed" : "s-unknown";
-      const ts = run.updated_at ? new Date(run.updated_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "?";
-      const srcIcon = run.portfolio_source === "finary" ? "F" : "C";
-
-      // P1-82: a run row is a flex wrapper holding the (selectable) run
-      // button + an additive delete control. The run button keeps the
-      // `.run-entry` class + `data-run-id` so highlightSelectedRun and live
-      // push events still target it. The delete icon is purely additive \u2014
-      // it never removes or replaces the existing run-entry affordance.
-      const wrap = document.createElement("div");
-      wrap.className = "run-entry-wrap";
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.dataset.runId = run.run_id;
-      btn.className = isActiveRun ? "run-entry run-entry-active" : "run-entry";
-      btn.innerHTML = isActiveRun
-        ? `<span class="pipeline-spinner" style="width:0.5rem;height:0.5rem;border-width:1.5px"></span>
-           <span class="run-ts" style="color:#8ecae6;font-weight:700">Running\u2026</span>`
-        : `<span class="run-dot ${dotClass}"></span>
-           <span class="run-ts">${escapeHtml(ts)}</span>
-           <span class="run-source-icon">${srcIcon}</span>`;
-      btn.addEventListener("click", () => selectRun(run.run_id, acct.name));
-      wrap.appendChild(btn);
-
-      // Don't offer deletion of the run currently being analysed \u2014 purging
-      // its (incomplete) signals mid-flight would race the writer.
-      if (!isActiveRun) {
-        const delBtn = buildDeleteRunButton(run.run_id, (runId) => {
-          handleDeleteRunClick(runId, `${acct.name} \u00b7 ${ts}`);
-        });
-        wrap.appendChild(delBtn);
-      }
-
-      runsList.appendChild(wrap);
-    }
-    folder.appendChild(runsList);
-  }
-
-  return folder;
-}
-
-function toggleStatusPopover() {
-  if (statusPopoverNode) {
-    statusPopoverNode.classList.toggle("hidden");
-  }
-}
-
-function setGearPanelVisible(visible) {
-  if (gearPanelNode) {
-    gearPanelNode.classList.toggle("hidden", !visible);
-  }
-}
-
-// escapeHtml and truncate imported from ui-display-utils.js
-
-function formatNum(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return "—";
-  return n.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-}

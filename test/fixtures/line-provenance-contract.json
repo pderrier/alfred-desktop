@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "context_loaded": true,
+  "received_at": "2026-12-21T09:41:12.345Z",
+  "blocks": {
+    "price": { "state": "ok", "source": "boursorama", "as_of": "2026-12-21T09:38:00Z" },
+    "fundamentals": { "state": "partial", "source": "boursorama", "as_of": "2026-12-21T09:38:00Z" },
+    "technical": { "state": "ok", "source": "yahoo:daily", "as_of": "2026-12-21T09:38:00Z", "samples": 250 },
+    "news": { "state": "ok", "source": "searxng", "as_of": "2026-12-21T09:38:00Z", "count": 4 },
+    "memory": { "state": "absent", "source": "local", "as_of": "2026-12-21T09:38:00Z" },
+    "insights": { "state": "absent", "source": "shared", "as_of": "2026-12-21T09:38:00Z" },
+    "sector": { "state": "partial", "source": "cached", "as_of": "2026-12-21T09:38:00Z" }
+  },
+  "web_searches": {
+    "count": 1,
+    "queries": ["q"],
+    "sources": [{ "url": "https://example.org/a", "title": "A" }]
+  }
+}

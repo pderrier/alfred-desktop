@@ -1,11 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="fr">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Alfred Desktop Shell</title>
+    <title>Alfred</title>
     <link rel="stylesheet" href="/shared/shell-theme.css" />
+    <link rel="stylesheet" href="/shared/tokens.css" />
     <link rel="stylesheet" href="/desktop-shell/styles.css" />
+    <link rel="stylesheet" href="/desktop-shell/workspace.css" />
   </head>
   <body>
     <div id="js-runtime-error" class="js-runtime-error hidden" role="alert" aria-live="assertive"></div>
@@ -119,13 +121,13 @@
     <header class="top-bar">
       <img class="top-bar-icon" src="/desktop-shell/alfred-icon.png" alt="Alfred" />
       <span class="top-bar-title">Alfred</span>
-      <button id="home-btn" class="home-btn ghost-btn" type="button" title="Home">&#8962;</button>
+      <button id="home-btn" class="home-btn ghost-btn" type="button" title="Accueil">&#8962;</button>
       <nav class="command-bar" aria-label="Actions">
-        <button id="cmd-run-analysis" class="cmd-btn" type="button">Run Analysis</button>
-        <button id="cmd-stop-analysis" class="cmd-btn cmd-btn-danger hidden" type="button">Stop</button>
+        <button id="cmd-run-analysis" class="cmd-btn" type="button">Lancer une analyse</button>
+        <button id="cmd-stop-analysis" class="cmd-btn cmd-btn-danger hidden" type="button">Arrêter l'analyse</button>
         <button id="cmd-connect-openai" class="cmd-btn ghost-btn hidden" type="button">Connect OpenAI</button>
         <button id="cmd-sync-finary" class="cmd-btn ghost-btn hidden" type="button">Reconnect Finary</button>
-        <button id="cmd-retry-synthesis" class="cmd-btn ghost-btn hidden" type="button">Retry Synthesis</button>
+        <button id="cmd-retry-synthesis" class="cmd-btn ghost-btn hidden" type="button">Relancer la synthèse</button>
       </nav>
       <div class="top-bar-spacer"></div>
       <div class="status-pills-row">
@@ -178,169 +180,129 @@
       <div id="top-bar-progress-fill" class="top-bar-progress-fill"></div>
     </div>
 
-    <!-- ── Main layout: sidebar + content ──────────────────────────── -->
+    <!-- ── Main layout: sidebar + workspace ───────────────────────── -->
     <div class="app-layout">
 
-      <!-- ── Sidebar ─────────────────────────────────────────────── -->
-      <aside class="sidebar" id="sidebar">
-        <div id="sidebar-accounts" class="sidebar-accounts"></div>
+      <!-- ── Sidebar: accounts with live status (shell-layout.js) ── -->
+      <aside class="sidebar side" id="sidebar" aria-label="Comptes">
+        <h4 class="side-h">Comptes</h4>
+        <nav id="sidebar-accounts" class="accts" aria-label="Comptes analysés"></nav>
         <div id="sidebar-empty" class="sidebar-empty">
-          <p class="sidebar-empty-text">No portfolio data yet.</p>
-          <button id="sidebar-sync-btn" class="cmd-btn" type="button">Run Analysis</button>
+          <p class="sidebar-empty-text">Aucun portefeuille pour l'instant.</p>
+          <button id="sidebar-sync-btn" class="btn primary" type="button">Lancer une analyse</button>
         </div>
-        <button id="sidebar-new-run" class="sidebar-new-run cmd-btn ghost-btn" type="button">+ New run</button>
+        <details id="sidebar-hidden-accounts" class="hidden-accts hidden"></details>
+        <button id="sidebar-new-run" class="sidebar-new-run btn" type="button">+ Nouvelle analyse</button>
       </aside>
 
       <!-- ── Main panel ──────────────────────────────────────────── -->
       <main id="main-panel">
 
-        <!-- Welcome / Home state (no run selected) -->
+        <!-- Welcome / Home state (no account selected) -->
         <section id="main-welcome" class="card main-welcome">
           <h2 id="welcome-title">Alfred</h2>
           <div id="welcome-content"></div>
         </section>
 
-        <!-- Account view (no run selected yet — show snapshot positions + CTA) -->
-        <section id="main-account-view" class="main-run-view hidden">
-          <div class="main-run-header">
-            <h2 id="account-view-label" class="main-account-label"></h2>
+        <!-- Account without any analysis yet: snapshot positions + CTA -->
+        <section id="main-account-view" class="ws hidden">
+          <div class="ws-h">
+            <div><h2 id="account-view-label"></h2><div class="sub">Jamais analysé</div></div>
+            <div class="spacer"></div>
+            <button id="account-run-analysis-btn" class="btn primary" type="button">Analyser ce compte</button>
           </div>
-          <section class="report-kpi-strip">
-            <section class="report-kpi-grid">
-              <article class="report-kpi-card">
-                <p class="report-kpi-label">Portfolio Value</p>
-                <p id="account-view-value" class="report-kpi-value">&mdash;</p>
-              </article>
-              <article class="report-kpi-card">
-                <p class="report-kpi-label">Total PnL</p>
-                <p id="account-view-gain" class="report-kpi-value">&mdash;</p>
-              </article>
-              <article class="report-kpi-card">
-                <p class="report-kpi-label">Cash</p>
-                <p id="account-view-cash" class="report-kpi-value">&mdash;</p>
-                <p id="account-view-cash-link" class="cash-link-hint"></p>
-              </article>
+          <div class="figs">
+            <div class="kpi"><span>Valeur <span class="tag">◧</span></span><b id="account-view-value">—</b></div>
+            <div class="kpi"><span>Plus-value <span class="tag">◧</span></span><b id="account-view-gain">—</b></div>
+            <div class="kpi"><span>Liquidités <span class="tag">◧</span></span><b id="account-view-cash">—</b><div id="account-view-cash-link" class="cash-link-hint"></div></div>
+          </div>
+          <section class="panel acct-positions">
+            <div class="panel-h"><h3>Positions</h3><span class="src d"><i>◧</i>Données Alfred</span></div>
+            <div id="account-positions-list"></div>
+            <p id="account-positions-empty" class="panel-empty hidden">Aucune position dans ce compte.</p>
+          </section>
+        </section>
+
+        <!-- Workspace of the selected account (workspace-view.js) -->
+        <section id="main-run-view" class="ws hidden">
+          <div class="ws-h">
+            <div><h2 id="main-account-label"></h2><div class="sub" id="main-run-label"></div></div>
+            <div class="spacer"></div>
+            <div class="ws-actions" id="ws-actions"></div>
+            <div class="seg hidden" id="ws-seg" role="tablist" aria-label="Vue">
+              <button role="tab" type="button" id="ws-tab-live" data-view="live" aria-controls="ws-live">Pendant l'analyse</button>
+              <button role="tab" type="button" id="ws-tab-result" data-view="result" aria-controls="ws-result">Résultat</button>
+            </div>
+          </div>
+          <div class="legend">
+            <span><span class="src d"><i>◧</i>Données Alfred</span> faits collectés</span>
+            <span><span class="src a"><i>✦</i>Analyse IA</span> rédigé par le modèle</span>
+          </div>
+
+          <!-- « Pendant l'analyse » (shell-live-run.js) -->
+          <div id="ws-live" class="ws hidden" role="tabpanel" aria-labelledby="ws-tab-live">
+            <section class="panel" aria-label="Progression">
+              <div class="panel-h"><h3>Progression</h3>
+                <div class="ctrl">
+                  <span class="note num" id="live-count"></span>
+                  <button class="btn primary hidden" type="button" id="live-see-result">Voir le résultat</button>
+                  <button class="btn" type="button" id="live-stop">Arrêter l'analyse</button>
+                </div>
+              </div>
+              <div class="stages" id="live-stages"></div>
+              <div class="live-badges"><span id="run-narration-status" class="chip warn hidden"></span><span id="run-ticker-collection-status" class="hidden"></span></div>
             </section>
-          </section>
-          <section class="card">
-            <h2>Positions</h2>
-            <div class="positions-table-wrap">
-              <table class="positions-table">
-                <thead>
-                  <tr>
-                    <th>Ticker</th><th>Name</th><th class="num">Qty</th>
-                    <th class="num">PRU</th><th class="num">Price</th>
-                    <th class="num">PV/MV</th><th class="num">%</th>
-                  </tr>
-                </thead>
-                <tbody id="account-positions-tbody"></tbody>
-              </table>
+            <div class="livegrid">
+              <section class="panel narr" aria-label="Ce que fait Alfred">
+                <div class="panel-h"><h3>Ce que fait Alfred</h3><span class="src a"><i>✦</i>narration</span></div>
+                <div class="narr-now empty" id="live-narr-now"><img src="/desktop-shell/alfred-icon.png" alt="" /><div><p>Alfred prépare l'analyse : il récupère ton portefeuille puis les données de chaque ligne.</p><small>mise à jour toutes les 30 s</small></div></div>
+                <ol class="feed" id="live-journal" aria-label="Journal de l'analyse"></ol>
+              </section>
+              <section class="panel" aria-label="Statut des lignes">
+                <div class="panel-h"><h3>Lignes</h3><div class="filters" id="live-filters"></div></div>
+                <div class="lines" id="live-lines"></div>
+              </section>
             </div>
-            <p id="account-positions-empty" class="empty-hint">No positions in this account.</p>
-          </section>
-          <div class="main-account-cta">
-            <button id="account-run-analysis-btn" class="cmd-btn" type="button">Run Analysis on this account</button>
-          </div>
-        </section>
-
-        <!-- Run overview (shown when a run is selected) -->
-        <section id="main-run-view" class="main-run-view hidden">
-
-          <!-- Account + run header -->
-          <div class="main-run-header">
-            <h2 id="main-account-label" class="main-account-label"></h2>
-            <p id="main-run-label" class="main-run-label"></p>
           </div>
 
-          <!-- Global pipeline progress (visible during run) -->
-          <div id="run-pipeline-bar" class="run-pipeline-bar hidden"></div>
-
-          <!-- Run-narration health badge (visible when narration degrades) -->
-          <div id="run-narration-status" class="run-narration-status hidden"></div>
-
-          <!-- Per-ticker retry/failure aggregator badge (P0-7) -->
-          <div id="run-ticker-collection-status" class="run-ticker-collection-status hidden"></div>
-
-          <!-- Run Diff (Phase 4a) -->
-          <div id="run-diff-container" class="hidden"></div>
-
-          <!-- Synthesis card -->
-          <section id="report-synthesis-card" class="card report-synthesis-card">
-            <h2>Market Synthesis</h2>
-            <p id="report-provenance" class="settings-note">No provenance available yet.</p>
-            <p id="report-synthesis" class="report-synthesis">No synthesis yet.</p>
-            <p id="report-cost" class="settings-note hidden" data-testid="report-cost"></p>
-          </section>
-
-          <!-- Recommended actions -->
-          <section class="card actions-now-card">
-            <h2>Recommended Actions</h2>
-            <div id="actions-now" class="actions-now">
-              <div class="empty-hint">No immediate action proposed.</div>
+          <!-- « Résultat » (result-view.js) -->
+          <div id="ws-result" class="ws" role="tabpanel" aria-labelledby="ws-tab-result">
+            <div class="notices" id="report-notices"></div>
+            <div class="over">
+              <section class="panel" id="report-synthesis-card" aria-label="Synthèse du plan">
+                <div class="panel-h"><h3>Synthèse du plan</h3><span class="src a"><i>✦</i>rédigée par l'IA</span></div>
+                <div class="synth">
+                  <div class="figs" id="report-figs"></div>
+                  <div id="report-cash-link" class="cash-link-hint"></div>
+                  <div class="txt" id="report-synthesis"></div>
+                  <div class="based" id="report-based"></div>
+                </div>
+              </section>
+              <section class="panel" id="actions-panel" aria-label="Actions proposées">
+                <div class="panel-h"><h3>Actions proposées</h3><span class="note num" id="actions-note"></span></div>
+                <div id="actions-now"></div>
+                <div id="actions-foot"></div>
+                <div id="orders-composer"></div>
+              </section>
             </div>
-            <p id="next-analysis" class="next-analysis-hint hidden"></p>
-            <p id="watchlist-summary" class="watchlist-summary-hint hidden"></p>
-          </section>
-
-          <!-- Positions table -->
-          <section class="card positions-card">
-            <div class="positions-header">
-              <h2>Positions</h2>
-              <p id="positions-progress" class="status-chip tone-running hidden">Analyzing...</p>
+            <div class="main" id="positions-grid">
+              <section class="panel" id="positions-panel" aria-label="Positions">
+                <div class="panel-h"><h3>Positions</h3><div class="based" id="positions-signal-counts"></div></div>
+                <div id="allocation-bar" class="alloc hidden"></div>
+                <div id="positions-list" role="listbox" aria-label="Positions"></div>
+                <p id="positions-empty" class="panel-empty hidden">Aucune position à afficher.</p>
+                <div class="hint ico-legend" id="positions-legend"></div>
+              </section>
+              <section class="panel detail" id="line-detail" aria-label="Détail de la ligne"></section>
             </div>
-            <div class="positions-table-wrap">
-              <table class="positions-table">
-                <thead>
-                  <tr>
-                    <th>Ticker</th>
-                    <th>Name</th>
-                    <th class="num">Qty</th>
-                    <th class="num">PRU</th>
-                    <th class="num">Price</th>
-                    <th class="num">PV/MV</th>
-                    <th class="num">%</th>
-                    <th>Signal</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody id="positions-tbody"></tbody>
-              </table>
+            <div class="extras" id="report-extras">
+              <div id="run-diff-container" class="hidden"></div>
             </div>
-            <p id="positions-empty" class="empty-hint">No positions to display.</p>
-
-            <!-- Lines detail panel (reuses existing IDs) -->
-            <div id="recommendations-list" class="recommendations-list hidden"></div>
-            <p id="recommendations-empty" class="empty-hint hidden">No recommendation line available.</p>
-            <div id="recommendation-detail" class="recommendation-detail hidden">
-              <p class="empty-hint">Select a line to inspect details.</p>
+            <div class="report-foot">
+              <span id="report-cost" class="hidden" data-testid="report-cost"></span>
+              <button id="report-export-md" class="btn hidden" type="button">Exporter le rapport (Markdown)</button>
             </div>
-            <p id="recommendation-provenance" class="settings-note hidden">No line provenance available yet.</p>
-          </section>
-
-        </section>
-
-        <!-- KPI row (moved from old overview, now always visible when run selected) -->
-        <section id="tab-overview-panel" class="report-kpi-strip hidden">
-          <section class="report-kpi-grid">
-            <article class="report-kpi-card">
-              <p class="report-kpi-label">Portfolio Value</p>
-              <p id="report-value" class="report-kpi-value">&mdash;</p>
-            </article>
-            <article class="report-kpi-card">
-              <p class="report-kpi-label">Total PnL</p>
-              <p id="report-gain" class="report-kpi-value">&mdash;</p>
-            </article>
-            <article class="report-kpi-card">
-              <p class="report-kpi-label">Cash</p>
-              <p id="report-cash" class="report-kpi-value">&mdash;</p>
-              <p id="report-cash-link" class="cash-link-hint"></p>
-            </article>
-            <article class="report-kpi-card">
-              <p class="report-kpi-label">Recommendations</p>
-              <p id="report-reco-count" class="report-kpi-value">0</p>
-            </article>
-          </section>
-          <div id="allocation-bar" class="allocation-bar hidden"></div>
+          </div>
         </section>
       </main>
     </div>
@@ -406,113 +368,6 @@
       </div>
     </section>
 
-    <!-- ── Position Detail Modal ──────────────────────────────────── -->
-    <section id="line-memory-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="line-memory-modal-title">
-      <div class="modal-card line-memory-modal-card">
-        <div class="modal-head">
-          <h2 id="line-memory-modal-title">Position Detail</h2>
-          <button id="line-memory-close-top-btn" class="modal-close-btn" type="button" aria-label="Close">&times;</button>
-        </div>
-        <p id="line-memory-modal-subtitle" class="lm-subtitle">No position selected.</p>
-
-        <!-- ⓪ Position KPI strip -->
-        <div id="line-memory-kpi-strip" class="lm-kpi-strip hidden">
-          <span class="lm-kpi"><strong id="lm-kpi-signal" class="lm-kpi-signal"></strong></span>
-          <span class="lm-kpi">Qty <strong id="lm-kpi-qty">—</strong></span>
-          <span class="lm-kpi">PRU <strong id="lm-kpi-pru">—</strong></span>
-          <span class="lm-kpi">Price <strong id="lm-kpi-price">—</strong></span>
-          <span class="lm-kpi">PV <strong id="lm-kpi-pv">—</strong></span>
-          <span class="lm-kpi">Total <strong id="lm-kpi-total">—</strong></span>
-          <!-- P1-61 — target-weight delta chip. Populated by app-line-modal.js
-               when `targetWeightPct` is present on the recommendation. Empty
-               container hides itself via :empty CSS selector. -->
-          <span id="lm-kpi-weight-chip" class="lm-kpi-weight-chip"></span>
-        </div>
-
-        <!-- ① Recommendation (hero) + discuss CTA -->
-        <div class="lm-hero">
-          <p id="line-memory-summary" class="lm-recommendation">No recommendation available.</p>
-          <div id="line-memory-reanalyse" class="lm-reanalyse hidden"></div>
-          <button id="line-memory-ask-btn" class="cmd-btn lm-discuss-btn" type="button">&#x1F4AC; Discuss about it</button>
-        </div>
-
-        <!-- ② Analysis (technique, fondamentale, sentiment) -->
-        <article class="lm-section">
-          <h3 class="lm-heading">Analysis</h3>
-          <ul id="line-memory-analysis" class="lm-analysis-list"></ul>
-        </article>
-
-        <!-- ③ Market Data + Position Metrics (side by side) -->
-        <div class="lm-metrics-row">
-          <article class="lm-section lm-half">
-            <h3 class="lm-heading-sm">Market Data <button id="line-memory-market-detail-btn" class="inline-detail-btn" type="button" title="Collection detail">&#9432;</button></h3>
-            <ul id="line-memory-market" class="lm-metric-list"></ul>
-            <div id="line-memory-collection-detail" class="collection-detail-panel hidden">
-              <div id="line-memory-indicators-grid" class="indicators-grid"></div>
-              <div id="line-memory-collection-issues" class="collection-issues"></div>
-            </div>
-          </article>
-          <article class="lm-section lm-half">
-            <h3 class="lm-heading-sm">Position</h3>
-            <ul id="line-memory-position" class="lm-metric-list"></ul>
-          </article>
-        </div>
-
-        <!-- ④ News Analysis + Context -->
-        <article class="lm-section">
-          <h3 class="lm-heading">News Analysis</h3>
-          <p id="line-memory-deep-news-summary" class="lm-news-analysis"></p>
-          <div class="lm-news-context">
-            <p id="line-memory-deep-news-memory-summary" class="lm-news-context-text"></p>
-          </div>
-        </article>
-
-        <!-- ⑤ Memory -->
-        <article class="lm-section">
-          <h3 class="lm-heading-sm">Memory</h3>
-          <p id="line-memory-narrative" class="lm-memory-text" style="white-space:pre-wrap"></p>
-        </article>
-
-        <!-- ⑤½ Notes & Discussions (collapsed, user-saved insights) -->
-        <details id="line-memory-notes-section" class="lm-news-details hidden">
-          <summary class="lm-heading-sm">Notes &amp; Discussions</summary>
-          <div style="padding:0.4rem 0;display:flex;flex-direction:column;gap:0.6rem">
-            <div id="line-memory-user-note-block">
-              <label style="font-size:0.7rem;color:var(--sea-muted,#8a9bb0)">Personal Note</label>
-              <p id="line-memory-user-note" class="lm-memory-text" style="white-space:pre-wrap;margin:0.2rem 0 0"></p>
-            </div>
-            <div id="line-memory-discussions-block" class="hidden">
-              <label style="font-size:0.7rem;color:var(--sea-muted,#8a9bb0)">Previous Discussions</label>
-              <ul id="line-memory-discussions-list" class="lm-discussions-list" style="list-style:none;padding:0;margin:0.2rem 0 0;display:flex;flex-direction:column;gap:0.3rem"></ul>
-            </div>
-          </div>
-        </details>
-
-        <!-- ⑤¾ Signal Accuracy Scorecard (Phase 3b) -->
-        <div id="line-memory-scorecard" class="scorecard-section hidden"></div>
-
-        <!-- ⑥ News sources (collapsed) -->
-        <details class="lm-news-details">
-          <summary class="lm-heading-sm">News Sources <button id="line-memory-news-detail-btn" class="inline-detail-btn" type="button" title="Expand">&#9432;</button></summary>
-          <ul id="line-memory-news" class="lm-news-list"></ul>
-          <div id="line-memory-news-detail" class="news-detail-panel hidden">
-            <div id="line-memory-news-articles"></div>
-          </div>
-        </details>
-
-        <!-- Hidden: source tracking (populated by deep news cache) -->
-        <article class="hidden">
-          <p id="line-memory-deep-news-selected-url"></p>
-          <ul id="line-memory-seen-urls"></ul>
-          <ul id="line-memory-banlist"></ul>
-        </article>
-
-        <div class="shell-actions">
-          <button id="line-memory-close-btn" class="ghost-btn" type="button">Close</button>
-        </div>
-      </div>
-    </section>
-
     <!-- ── Troubleshooting (hidden by default) ─────────────────────── -->
     <section id="desktop-troubleshooting-panel" class="card troubleshooting-panel hidden">
       <h2>Dependency Troubleshooting</h2>
@@ -563,9 +418,10 @@
           <div class="settings-field">
             <label for="settings-shell-theme">Theme</label>
             <select id="settings-shell-theme">
-              <option value="dark">Dark</option>
-              <option value="midnight">Midnight</option>
-              <option value="system">Follow system</option>
+              <option value="light">Clair</option>
+              <option value="dark">Sombre</option>
+              <option value="midnight">Nuit</option>
+              <option value="system">Comme le système</option>
             </select>
           </div>
           <div class="settings-field">
@@ -574,6 +430,11 @@
               Alfred suggestions
             </label>
             <p class="settings-note">When enabled, Alfred will proactively surface tips, reminders, and portfolio insights.</p>
+          </div>
+          <div class="settings-field">
+            <label for="settings-orders-email">Adresse pour tes ordres</label>
+            <input id="settings-orders-email" type="email" autocomplete="email" placeholder="toi@exemple.fr" />
+            <p class="settings-note">Pré-remplit le champ « À » quand tu prépares l'e-mail des ordres proposés. Alfred n'envoie jamais d'e-mail lui-même.</p>
           </div>
         </article>
 

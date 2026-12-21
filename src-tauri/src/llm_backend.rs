@@ -35,7 +35,10 @@ pub fn line_analysis_concurrency() -> usize {
 /// callback). Consumers route them to `token_usage` / `rate_limit` /
 /// `llm_retry` events; they must never reach a line status.
 pub fn is_telemetry_label(label: &str) -> bool {
-    label.starts_with("tokens:") || label.starts_with("rate_limit:") || label.starts_with(RETRY_LABEL_PREFIX)
+    label.starts_with("tokens:")
+        || label.starts_with("rate_limit:")
+        || label.starts_with(RETRY_LABEL_PREFIX)
+        || label.starts_with(crate::line_provenance::WEB_SEARCH_LABEL_PREFIX)
 }
 
 const RETRY_LABEL_PREFIX: &str = "retry:";

@@ -127,32 +127,21 @@ test("anti-regression: app.js synthesis-card render on run.failed routes through
     "app.js must import friendlyErrorSummary from quota-copy.js"
   );
 
-  // 2) Isolate the `report-synthesis` innerHTML failure render and assert
-  // it consults friendlyErrorSummary — i.e. it renders `friendly ?? errorMsg`
-  // rather than the bare `errorMsg`.
+  // 2) v0.5.0: the run.failed handler writes the failure into the « Synthèse
+  // du plan » card through `showSynthesisStatus(…, "failed")` (result-view.js).
+  // The text must be the friendly one-liner, never the raw error code.
   const code = stripComments(src);
-  const synthBlock = code.match(
-    /getElementById\(\s*["']report-synthesis["']\s*\)[\s\S]{0,400}?innerHTML\s*=([\s\S]{0,200}?);/
-  );
-  assert.ok(
-    synthBlock,
-    "could not locate the report-synthesis innerHTML failure render in app.js"
-  );
-  const assignment = synthBlock[1];
-  const windowStart = code.indexOf(synthBlock[0]);
-  const windowText = code.slice(Math.max(0, windowStart - 200), windowStart + synthBlock[0].length);
-  assert.equal(
-    /friendlyErrorSummary\s*\(/.test(windowText) && /\bfriendly\b/.test(assignment),
-    true,
-    "report-synthesis failure render must route through friendlyErrorSummary (friendly ?? errorMsg), not raw errorMsg.\n" +
-      `Render expression: ${assignment.trim()}`
-  );
-  // And it must NEVER render the bare `errorMsg` without the friendly guard.
-  assert.equal(
-    /escapeHtml\(\s*errorMsg\s*\)/.test(assignment),
-    false,
-    "report-synthesis must not render escapeHtml(errorMsg) directly — wrap with friendlyErrorSummary"
-  );
+  const calls = [...code.matchAll(/showSynthesisStatus\(([\s\S]{0,200}?),\s*["']failed["']\s*\)/g)].map((m) => m[1]);
+  assert.ok(calls.length > 0, "could not locate the failure render (showSynthesisStatus(…, \"failed\")) in app.js");
+  const runFailed = calls.filter((arg) => /errorMsg/.test(arg));
+  assert.ok(runFailed.length > 0, "the run.failed render must pass the run error through");
+  for (const arg of runFailed) {
+    assert.equal(
+      /friendlyErrorSummary\s*\(/.test(arg),
+      true,
+      `failure render must route through friendlyErrorSummary (friendly ?? errorMsg), not raw errorMsg.\nRender expression: ${arg.trim()}`
+    );
+  }
 });
 
 test("anti-regression: app-wizard.js displayError delegates to displayQuotaAwareError", () => {

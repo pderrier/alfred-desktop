@@ -26,6 +26,8 @@ const ERROR_HINTS = {
   codex_session_expired: "OpenAI session expired — click 'Connect' to sign in again",
   codex_binary_missing: "Codex CLI not found — it will be installed automatically on next restart",
   codex_process_failed: "LLM process crashed — retry the analysis",
+  llm_model_unavailable:
+    "the AI provider refused every model available to this account — update Alfred, or set ALFRED_MODEL to a model your account can use",
   // Analysis errors
   analysis_run_start_local_failed: "analysis could not start — check the error details above",
   finary_snapshot_empty: "Finary returned no positions — session may be stale, reconnect Finary",

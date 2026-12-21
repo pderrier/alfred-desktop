@@ -10,8 +10,8 @@
 //! - [`order_candidates`]: preference order explicit override > user's codex
 //!   config model (migrated if a migration is known) > catalog default >
 //!   ranking heuristic.
-//! - A process-wide "unusable model" set: a model the provider rejected with
-//!   `model_not_found` is never picked again this session ([`select_model`]).
+//! - [`UnusableModels`]: models the provider rejected with `model_not_found`
+//!   are never picked again this session (process-wide [`unusable_models`]).
 //! - [`run_with_model_fallback`]: run one call, and on a model-unavailable
 //!   rejection mark the model unusable and retry once with the next candidate.
 //! - [`classify_llm_error`]: run-fatal vs request-fatal vs transient, so retry
@@ -227,54 +227,65 @@ pub fn order_candidates(prefs: &ModelPreferences, catalog: &[CatalogEntry]) -> V
     ordered
 }
 
-// ── Process-wide unusable-model set ───────────────────────────────
+// ── Unusable-model set ────────────────────────────────────────────
 
-fn unusable_models() -> &'static Mutex<HashSet<String>> {
-    static UNUSABLE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    UNUSABLE.get_or_init(|| Mutex::new(HashSet::new()))
+/// Models the provider refused (`model_not_found`) — never selected again.
+#[derive(Default)]
+pub struct UnusableModels {
+    set: Mutex<HashSet<String>>,
 }
 
-/// Remember (for this process) that the provider refused `model`.
-pub fn mark_model_unusable(model: &str) {
-    unusable_models()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(model.trim().to_string());
-}
-
-/// Forget every rejection — called when the account/auth changes, since a
-/// different account may have access to a different catalog.
-pub fn clear_unusable_models() {
-    unusable_models().lock().unwrap_or_else(|e| e.into_inner()).clear();
-}
-
-/// Pick the first candidate the provider has not refused.
-/// - `Ok(None)`: no candidate is known (caller lets the provider default apply);
-/// - `Ok(Some(m))`: use `m`;
-/// - `Err(llm_model_unavailable:…)`: every known candidate was refused — fatal.
-pub fn select_model(candidates: &[String]) -> Result<Option<String>> {
-    if candidates.is_empty() {
-        return Ok(None);
+impl UnusableModels {
+    fn guard(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.set.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let unusable = unusable_models().lock().unwrap_or_else(|e| e.into_inner());
-    match candidates.iter().find(|c| !unusable.contains(c.as_str())) {
-        Some(m) => Ok(Some(m.clone())),
-        None => Err(anyhow!(
-            "{MODEL_UNAVAILABLE_CODE}:no usable AI model for this account — the provider rejected: {}",
-            candidates.join(", ")
-        )),
+
+    /// Remember that the provider refused `model`.
+    pub fn mark(&self, model: &str) {
+        self.guard().insert(model.trim().to_string());
     }
+
+    /// Forget every rejection — called when the account/auth changes, since a
+    /// different account may have access to a different catalog.
+    pub fn clear(&self) {
+        self.guard().clear();
+    }
+
+    /// Pick the first candidate the provider has not refused.
+    /// - `Ok(None)`: no candidate is known (caller lets the provider default apply);
+    /// - `Ok(Some(m))`: use `m`;
+    /// - `Err(llm_model_unavailable:…)`: every known candidate was refused — fatal.
+    pub fn select(&self, candidates: &[String]) -> Result<Option<String>> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let unusable = self.guard();
+        match candidates.iter().find(|c| !unusable.contains(c.as_str())) {
+            Some(m) => Ok(Some(m.clone())),
+            None => Err(anyhow!(
+                "{MODEL_UNAVAILABLE_CODE}:no usable AI model for this account — the provider rejected: {}",
+                candidates.join(", ")
+            )),
+        }
+    }
+}
+
+/// The process-wide set shared by the codex and native paths.
+pub fn unusable_models() -> &'static UnusableModels {
+    static UNUSABLE: OnceLock<UnusableModels> = OnceLock::new();
+    UNUSABLE.get_or_init(UnusableModels::default)
 }
 
 /// Run `call` with the selected model; if the provider refuses that model,
-/// mark it unusable process-wide and retry ONCE with the next candidate.
+/// mark it in `unusable` and retry ONCE with the next candidate.
 ///
-/// `select` returns the model to use (see [`select_model`]); `call` performs
+/// `select` returns the model to use (see [`UnusableModels::select`]); `call` performs
 /// one complete request with it (`None` = provider default). A refusal that
 /// cannot fall back (provider default refused, or the retry refused too) is
 /// re-tagged `llm_model_unavailable:` so callers classify it as run-fatal.
 pub fn run_with_model_fallback<C, T>(
     ctx: &mut C,
+    unusable: &UnusableModels,
     mut select: impl FnMut(&mut C) -> Result<Option<String>>,
     mut call: impl FnMut(&mut C, Option<&str>) -> Result<T>,
 ) -> Result<T> {
@@ -291,7 +302,7 @@ pub fn run_with_model_fallback<C, T>(
         }
         let label = model.as_deref().unwrap_or("provider default");
         if let Some(rejected) = model.as_deref() {
-            mark_model_unusable(rejected);
+            unusable.mark(rejected);
         }
         crate::debug_log(&format!("llm_models: model '{label}' rejected by the provider: {}", truncate(&msg, 300)));
         if model.is_none() || retried {
@@ -508,16 +519,19 @@ mod tests {
     }
 
     #[test]
-    fn select_model_skips_unusable_and_fails_when_exhausted() {
-        let cands = s(&["sel-gpt-6.2", "sel-gpt-5.5"]);
-        assert_eq!(select_model(&cands).unwrap().as_deref(), Some("sel-gpt-6.2"));
-        mark_model_unusable("sel-gpt-6.2");
-        assert_eq!(select_model(&cands).unwrap().as_deref(), Some("sel-gpt-5.5"));
-        mark_model_unusable("sel-gpt-5.5");
-        let err = select_model(&cands).unwrap_err().to_string();
+    fn select_skips_unusable_and_fails_when_exhausted() {
+        let unusable = UnusableModels::default();
+        let cands = s(&["gpt-6.2", "gpt-5.5"]);
+        assert_eq!(unusable.select(&cands).unwrap().as_deref(), Some("gpt-6.2"));
+        unusable.mark("gpt-6.2");
+        assert_eq!(unusable.select(&cands).unwrap().as_deref(), Some("gpt-5.5"));
+        unusable.mark("gpt-5.5");
+        let err = unusable.select(&cands).unwrap_err().to_string();
         assert!(err.starts_with("llm_model_unavailable:"), "{err}");
         assert_eq!(classify_llm_error(&err), LlmErrorClass::RunFatal);
-        assert_eq!(select_model(&[]).unwrap(), None);
+        assert_eq!(unusable.select(&[]).unwrap(), None);
+        unusable.clear();
+        assert_eq!(unusable.select(&cands).unwrap().as_deref(), Some("gpt-6.2"));
     }
 
     fn refusal(model: &str) -> anyhow::Error {
@@ -531,31 +545,35 @@ mod tests {
     #[test]
     fn fallback_retries_once_with_next_candidate_on_model_not_found() {
         // An inaccessible gpt-6.x falls back to the next candidate.
-        let cands = s(&["fb-gpt-6.2", "fb-gpt-5.5", "fb-gpt-5.4"]);
+        let unusable = UnusableModels::default();
+        let cands = rank_models(&s(&["gpt-5.4", "gpt-6.2", "gpt-5.5"]));
         let mut used: Vec<String> = Vec::new();
         let out = run_with_model_fallback(
             &mut used,
-            |_| select_model(&cands),
+            &unusable,
+            |_| unusable.select(&cands),
             |used, m| {
                 let m = m.unwrap().to_string();
                 used.push(m.clone());
-                if m == "fb-gpt-6.2" { Err(refusal(&m)) } else { Ok(m) }
+                if m == "gpt-6.2" { Err(refusal(&m)) } else { Ok(m) }
             },
         )
         .unwrap();
-        assert_eq!(out, "fb-gpt-5.5");
-        assert_eq!(used, s(&["fb-gpt-6.2", "fb-gpt-5.5"]));
-        // Process-wide: the next call goes straight to the usable model.
-        assert_eq!(select_model(&cands).unwrap().as_deref(), Some("fb-gpt-5.5"));
+        assert_eq!(out, "gpt-5.5");
+        assert_eq!(used, s(&["gpt-6.2", "gpt-5.5"]));
+        // Remembered: the next call goes straight to the usable model.
+        assert_eq!(unusable.select(&cands).unwrap().as_deref(), Some("gpt-5.5"));
     }
 
     #[test]
     fn fallback_gives_up_after_one_retry_with_run_fatal_error() {
-        let cands = s(&["gu-a-gpt-5.5", "gu-b-gpt-5.4", "gu-c-gpt-5.2"]);
+        let unusable = UnusableModels::default();
+        let cands = s(&["gpt-5.5", "gpt-5.4", "gpt-5.2"]);
         let mut calls = 0u32;
         let err = run_with_model_fallback(
             &mut calls,
-            |_| select_model(&cands),
+            &unusable,
+            |_| unusable.select(&cands),
             |calls, m| -> Result<()> {
                 *calls += 1;
                 Err(refusal(m.unwrap()))
@@ -567,7 +585,7 @@ mod tests {
         assert!(err.starts_with("llm_model_unavailable:"), "{err}");
         assert_eq!(classify_llm_error(&err), LlmErrorClass::RunFatal);
         // The third candidate is still available to the next call.
-        assert_eq!(select_model(&cands).unwrap().as_deref(), Some("gu-c-gpt-5.2"));
+        assert_eq!(unusable.select(&cands).unwrap().as_deref(), Some("gpt-5.2"));
     }
 
     #[test]
@@ -575,7 +593,8 @@ mod tests {
         let mut calls = 0u32;
         let err = run_with_model_fallback(
             &mut calls,
-            |_| Ok(Some("pt-gpt-5.4".to_string())),
+            &UnusableModels::default(),
+            |_| Ok(Some("gpt-5.4".to_string())),
             |calls, _| -> Result<()> {
                 *calls += 1;
                 Err(anyhow!("codex_rate_limited:slow down"))
@@ -591,6 +610,7 @@ mod tests {
         let mut calls = 0u32;
         let err = run_with_model_fallback(
             &mut calls,
+            &UnusableModels::default(),
             |_| Ok(None),
             |calls, m| -> Result<()> {
                 assert!(m.is_none());

@@ -3036,230 +3036,230 @@ impl McpBatchDispatchQueue {
 
         self.spawn_batch(batch_tickers.clone(), budget, move || {
             if is_native {
-            // Native backend: parallel per-line — LLM returns JSON, we validate+persist
-            let dd = std::path::PathBuf::from(&progress_data_dir);
+                // Native backend: parallel per-line — LLM returns JSON, we validate+persist
+                let dd = std::path::PathBuf::from(&progress_data_dir);
 
-            // P1-59: compute the cross-portfolio conviction calibration
-            // ONCE per batch. Reading line-memory.json is cheap and only
-            // happens here, not per-line. The serialized envelope is
-            // then injected into each line_data so the per-line prompt
-            // builder can render the CALIBRATION CONVICTION block. A
-            // read failure (fresh install, missing file) is treated as
-            // "no calibration data yet" — `compute_signal_accuracy`
-            // already swallows that as `SignalAccuracyStats::default()`.
-            let calibration_envelope: Value = match crate::signal_accuracy::compute_signal_accuracy() {
-                Ok(stats) => crate::signal_accuracy::stats_to_json(&stats),
-                Err(e) => {
-                    crate::debug_log(&format!("[mcp-native] calibration compute failed: {e}"));
-                    Value::Null
-                }
-            };
-
-            // Pre-fetch all line data (fast, from cache/disk).
-            // P1-59: inject the calibration envelope into each
-            // line_data — the per-line prompt builder reads
-            // `line_data["calibration_stats"]` to render the
-            // CALIBRATION CONVICTION block.
-            let line_data_vec: Vec<(String, String, String, Value)> = tickers.iter().map(|(ticker, nom, line_type)| {
-                let mut line_data = crate::mcp_server::dispatch_tool_direct(
-                    &dd,
-                    "get_line_data",
-                    &serde_json::json!({"run_id": progress_run_id, "line_id": format!("{line_type}:{ticker}")}),
-                );
-                if !calibration_envelope.is_null() {
-                    if let Some(obj) = line_data.as_object_mut() {
-                        obj.insert("calibration_stats".to_string(), calibration_envelope.clone());
-                    }
-                }
-                (ticker.clone(), nom.clone(), line_type.clone(), line_data)
-            }).collect();
-
-            // Spawn one thread per line
-            let handles: Vec<_> = line_data_vec.into_iter().map(|(ticker, nom, line_type, line_data)| {
-                let rid = progress_run_id.clone();
-                let pdd = dd.clone();
-                let tk = ticker.clone();
-
-                thread::spawn(move || {
-                    let prid = rid.clone();
-                    let pdd2 = pdd.clone();
-                    let tk2 = tk.clone();
-
-                    let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-                        if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
-                            let path = pdd2.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
-                            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                                use std::io::Write;
-                                let event = if label.starts_with("tokens:") {
-                                    let parts: Vec<&str> = label.split(':').collect();
-                                    // Tag with `mode: "native"` so the run_stats
-                                    // aggregator sums per-call totals across
-                                    // parallel lines (each native call emits one
-                                    // event at response.completed — see
-                                    // openai_client.rs:594-617). Codex events
-                                    // are cumulative-per-thread and must keep
-                                    // max-semantics, which run_stats does when
-                                    // `mode != "native"`.
-                                    serde_json::json!({
-                                        "type": "token_usage",
-                                        "mode": "native",
-                                        "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                        "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                        "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                    })
-                                } else {
-                                    serde_json::json!({
-                                        "type": "rate_limit",
-                                        "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-                                    })
-                                };
-                                let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
-                            }
-                            return;
-                        }
-                        if !tk2.is_empty() {
-                            let dominated = label.starts_with("writing (") || label.starts_with("round ");
-                            if !dominated {
-                                crate::mcp_progress_relay::write_progress_event(
-                                    &pdd2, &prid, &tk2, "analyzing", &label.replace('\u{2026}', "..."),
-                                );
-                            }
-                        }
-                    }));
-
-                    match run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, progress_cb) {
-                        Ok(()) => Ok(tk.clone()),
-                        Err(e) => {
-                            eprintln!("[mcp-native] line {tk} failed: {e}");
-                            let err_msg = format!("{e}");
-                            let _ = crate::run_state::update_line_status_with_error(&rid, &tk, "failed", Some(&err_msg));
-                            Err(e)
-                        }
-                    }
-                })
-            }).collect();
-
-            // Join all line threads. A batch where every line failed
-            // reports the first line error (not a generic marker) so
-            // `join_all` can classify it (run-fatal model refusal…).
-            let mut ok_tickers: Vec<String> = Vec::new();
-            let mut first_err: Option<anyhow::Error> = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(ticker)) => ok_tickers.push(ticker),
-                    Ok(Err(e)) => {
-                        first_err.get_or_insert(e);
-                    }
-                    Err(_) => {
-                        first_err.get_or_insert(anyhow::anyhow!("line_thread_panicked"));
-                    }
-                }
-            }
-            drop(relay_handle);
-            match first_err {
-                Some(e) if ok_tickers.is_empty() => Err(e),
-                _ => Ok(ok_tickers),
-            }
-            } else {
-            // Codex backend: batch prompt (model calls get_line_data via MCP tools)
-            let prompt = build_batch_prompt(&progress_run_id, &tickers);
-            let timeout_ms = batch_attempt_timeout_ms(progress_tickers.len());
-
-            let current_ticker = std::sync::Arc::new(std::sync::Mutex::new(
-                progress_tickers.first().cloned().unwrap_or_default()
-            ));
-            let ct = std::sync::Arc::clone(&current_ticker);
-            let prid = progress_run_id.clone();
-            let pdd = std::path::PathBuf::from(&progress_data_dir);
-
-            let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-                let ticker = ct.lock().map(|g| g.clone()).unwrap_or_default();
-
-                if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
-                    let path = pdd.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
-                    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                        use std::io::Write;
-                        let event = if label.starts_with("tokens:") {
-                            let parts: Vec<&str> = label.split(':').collect();
-                            // Codex batch dispatch — emits cumulative
-                            // per-thread updates. `mode: "codex"` keeps
-                            // max-semantics in the aggregator.
-                            serde_json::json!({
-                                "type": "token_usage",
-                                "mode": "codex",
-                                "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                            })
-                        } else {
-                            serde_json::json!({
-                                "type": "rate_limit",
-                                "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-                            })
-                        };
-                        let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
-                    }
-                    return;
-                }
-
-                if ticker.is_empty() { return; }
-                crate::mcp_progress_relay::write_progress_event(
-                    &pdd, &prid, &ticker, "analyzing", &label.replace('\u{2026}', "..."),
-                );
-            }));
-
-            // Retry transient errors (capacity, stream disconnect, network)
-            // with backoff. Fatal errors (model refused, invalid request)
-            // are never retried — they can only fail again.
-            let mut progress_cb = progress_cb; // make mutable for .take()
-            let mut last_err = None;
-            for attempt in 0..=MAX_BATCH_RETRIES {
-                if attempt > 0 && crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
-                    last_err = Some(anyhow::anyhow!("run_aborted:analysis stopped by user"));
-                    break;
-                }
-                if attempt > 0 {
-                    let backoff_secs = 10 * attempt as u64;
-                    eprintln!("[mcp-batch] retry {attempt}/{MAX_BATCH_RETRIES} in {backoff_secs}s");
-                    for t in &batch_tickers {
-                        let _ = crate::run_state::update_line_status_with_progress(
-                            &progress_run_id, t, "analyzing",
-                            &format!("retry {attempt}/{MAX_BATCH_RETRIES}\u{2026}"),
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
-                }
-
-                // Progress callback is consumed on first attempt only
-                let cb = if attempt == 0 { progress_cb.take() } else { None };
-                let result = crate::llm_backend::run_prompt(&prompt, timeout_ms, cb);
-
-                match result {
-                    Ok(_) => { last_err = None; break; }
+                // P1-59: compute the cross-portfolio conviction calibration
+                // ONCE per batch. Reading line-memory.json is cheap and only
+                // happens here, not per-line. The serialized envelope is
+                // then injected into each line_data so the per-line prompt
+                // builder can render the CALIBRATION CONVICTION block. A
+                // read failure (fresh install, missing file) is treated as
+                // "no calibration data yet" — `compute_signal_accuracy`
+                // already swallows that as `SignalAccuracyStats::default()`.
+                let calibration_envelope: Value = match crate::signal_accuracy::compute_signal_accuracy() {
+                    Ok(stats) => crate::signal_accuracy::stats_to_json(&stats),
                     Err(e) => {
-                        let msg = format!("{e}");
-                        let is_transient = crate::llm_models::classify_llm_error(&msg)
-                            == crate::llm_models::LlmErrorClass::Transient;
-                        if is_transient && attempt < MAX_BATCH_RETRIES {
-                            eprintln!("[mcp-batch] transient error (attempt {attempt}): {msg}");
-                            last_err = Some(e);
-                            continue;
+                        crate::debug_log(&format!("[mcp-native] calibration compute failed: {e}"));
+                        Value::Null
+                    }
+                };
+
+                // Pre-fetch all line data (fast, from cache/disk).
+                // P1-59: inject the calibration envelope into each
+                // line_data — the per-line prompt builder reads
+                // `line_data["calibration_stats"]` to render the
+                // CALIBRATION CONVICTION block.
+                let line_data_vec: Vec<(String, String, String, Value)> = tickers.iter().map(|(ticker, nom, line_type)| {
+                    let mut line_data = crate::mcp_server::dispatch_tool_direct(
+                        &dd,
+                        "get_line_data",
+                        &serde_json::json!({"run_id": progress_run_id, "line_id": format!("{line_type}:{ticker}")}),
+                    );
+                    if !calibration_envelope.is_null() {
+                        if let Some(obj) = line_data.as_object_mut() {
+                            obj.insert("calibration_stats".to_string(), calibration_envelope.clone());
                         }
-                        last_err = Some(e);
+                    }
+                    (ticker.clone(), nom.clone(), line_type.clone(), line_data)
+                }).collect();
+
+                // Spawn one thread per line
+                let handles: Vec<_> = line_data_vec.into_iter().map(|(ticker, nom, line_type, line_data)| {
+                    let rid = progress_run_id.clone();
+                    let pdd = dd.clone();
+                    let tk = ticker.clone();
+
+                    thread::spawn(move || {
+                        let prid = rid.clone();
+                        let pdd2 = pdd.clone();
+                        let tk2 = tk.clone();
+
+                        let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                            if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
+                                let path = pdd2.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
+                                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                                    use std::io::Write;
+                                    let event = if label.starts_with("tokens:") {
+                                        let parts: Vec<&str> = label.split(':').collect();
+                                        // Tag with `mode: "native"` so the run_stats
+                                        // aggregator sums per-call totals across
+                                        // parallel lines (each native call emits one
+                                        // event at response.completed — see
+                                        // openai_client.rs:594-617). Codex events
+                                        // are cumulative-per-thread and must keep
+                                        // max-semantics, which run_stats does when
+                                        // `mode != "native"`.
+                                        serde_json::json!({
+                                            "type": "token_usage",
+                                            "mode": "native",
+                                            "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                            "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                            "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                        })
+                                    } else {
+                                        serde_json::json!({
+                                            "type": "rate_limit",
+                                            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
+                                        })
+                                    };
+                                    let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+                                }
+                                return;
+                            }
+                            if !tk2.is_empty() {
+                                let dominated = label.starts_with("writing (") || label.starts_with("round ");
+                                if !dominated {
+                                    crate::mcp_progress_relay::write_progress_event(
+                                        &pdd2, &prid, &tk2, "analyzing", &label.replace('\u{2026}', "..."),
+                                    );
+                                }
+                            }
+                        }));
+
+                        match run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, progress_cb) {
+                            Ok(()) => Ok(tk.clone()),
+                            Err(e) => {
+                                eprintln!("[mcp-native] line {tk} failed: {e}");
+                                let err_msg = format!("{e}");
+                                let _ = crate::run_state::update_line_status_with_error(&rid, &tk, "failed", Some(&err_msg));
+                                Err(e)
+                            }
+                        }
+                    })
+                }).collect();
+
+                // Join all line threads. A batch where every line failed
+                // reports the first line error (not a generic marker) so
+                // `join_all` can classify it (run-fatal model refusal…).
+                let mut ok_tickers: Vec<String> = Vec::new();
+                let mut first_err: Option<anyhow::Error> = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(ticker)) => ok_tickers.push(ticker),
+                        Ok(Err(e)) => {
+                            first_err.get_or_insert(e);
+                        }
+                        Err(_) => {
+                            first_err.get_or_insert(anyhow::anyhow!("line_thread_panicked"));
+                        }
+                    }
+                }
+                drop(relay_handle);
+                match first_err {
+                    Some(e) if ok_tickers.is_empty() => Err(e),
+                    _ => Ok(ok_tickers),
+                }
+            } else {
+                // Codex backend: batch prompt (model calls get_line_data via MCP tools)
+                let prompt = build_batch_prompt(&progress_run_id, &tickers);
+                let timeout_ms = batch_attempt_timeout_ms(progress_tickers.len());
+
+                let current_ticker = std::sync::Arc::new(std::sync::Mutex::new(
+                    progress_tickers.first().cloned().unwrap_or_default()
+                ));
+                let ct = std::sync::Arc::clone(&current_ticker);
+                let prid = progress_run_id.clone();
+                let pdd = std::path::PathBuf::from(&progress_data_dir);
+
+                let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                    let ticker = ct.lock().map(|g| g.clone()).unwrap_or_default();
+
+                    if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
+                        let path = pdd.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
+                        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                            use std::io::Write;
+                            let event = if label.starts_with("tokens:") {
+                                let parts: Vec<&str> = label.split(':').collect();
+                                // Codex batch dispatch — emits cumulative
+                                // per-thread updates. `mode: "codex"` keeps
+                                // max-semantics in the aggregator.
+                                serde_json::json!({
+                                    "type": "token_usage",
+                                    "mode": "codex",
+                                    "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                    "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                    "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "type": "rate_limit",
+                                    "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
+                                })
+                            };
+                            let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
+                        }
+                        return;
+                    }
+
+                    if ticker.is_empty() { return; }
+                    crate::mcp_progress_relay::write_progress_event(
+                        &pdd, &prid, &ticker, "analyzing", &label.replace('\u{2026}', "..."),
+                    );
+                }));
+
+                // Retry transient errors (capacity, stream disconnect, network)
+                // with backoff. Fatal errors (model refused, invalid request)
+                // are never retried — they can only fail again.
+                let mut progress_cb = progress_cb; // make mutable for .take()
+                let mut last_err = None;
+                for attempt in 0..=MAX_BATCH_RETRIES {
+                    if attempt > 0 && crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
+                        last_err = Some(anyhow::anyhow!("run_aborted:analysis stopped by user"));
                         break;
                     }
-                }
-            }
+                    if attempt > 0 {
+                        let backoff_secs = 10 * attempt as u64;
+                        eprintln!("[mcp-batch] retry {attempt}/{MAX_BATCH_RETRIES} in {backoff_secs}s");
+                        for t in &batch_tickers {
+                            let _ = crate::run_state::update_line_status_with_progress(
+                                &progress_run_id, t, "analyzing",
+                                &format!("retry {attempt}/{MAX_BATCH_RETRIES}\u{2026}"),
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+                    }
 
-            drop(relay_handle);
-            match last_err {
-                None => Ok(batch_tickers),
-                Some(e) => {
-                    eprintln!("[mcp-batch] batch failed after retries: {e}");
-                    mark_lines_failed(&progress_run_id, &batch_tickers, &e.to_string());
-                    Err(e)
+                    // Progress callback is consumed on first attempt only
+                    let cb = if attempt == 0 { progress_cb.take() } else { None };
+                    let result = crate::llm_backend::run_prompt(&prompt, timeout_ms, cb);
+
+                    match result {
+                        Ok(_) => { last_err = None; break; }
+                        Err(e) => {
+                            let msg = format!("{e}");
+                            let is_transient = crate::llm_models::classify_llm_error(&msg)
+                                == crate::llm_models::LlmErrorClass::Transient;
+                            if is_transient && attempt < MAX_BATCH_RETRIES {
+                                eprintln!("[mcp-batch] transient error (attempt {attempt}): {msg}");
+                                last_err = Some(e);
+                                continue;
+                            }
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
                 }
-            }
+
+                drop(relay_handle);
+                match last_err {
+                    None => Ok(batch_tickers),
+                    Some(e) => {
+                        eprintln!("[mcp-batch] batch failed after retries: {e}");
+                        mark_lines_failed(&progress_run_id, &batch_tickers, &e.to_string());
+                        Err(e)
+                    }
+                }
             }
         });
         Ok(())

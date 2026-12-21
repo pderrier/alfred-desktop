@@ -748,7 +748,7 @@ pub fn stop_app_server() {
     if let Ok(mut candidates) = pool.model_candidates.lock() {
         *candidates = None;
     }
-    crate::llm_models::clear_unusable_models();
+    crate::llm_models::unusable_models().clear();
 }
 
 /// Execute a closure with a pooled app-server client.
@@ -916,7 +916,7 @@ fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> 
             }
         }
     }
-    crate::llm_models::select_model(cached.as_deref().unwrap_or_default())
+    crate::llm_models::unusable_models().select(cached.as_deref().unwrap_or_default())
 }
 
 /// `thread/start` with the chosen model (omitted → codex config default).
@@ -945,7 +945,12 @@ fn run_with_codex_model<T>(
     client: &mut AppServerClient,
     turn: impl FnMut(&mut AppServerClient, Option<&str>) -> Result<T>,
 ) -> Result<T> {
-    crate::llm_models::run_with_model_fallback(client, codex_model_for_turn, turn)
+    crate::llm_models::run_with_model_fallback(
+        client,
+        crate::llm_models::unusable_models(),
+        codex_model_for_turn,
+        turn,
+    )
 }
 
 // ── Prompt execution (public API — same signature as legacy) ──────

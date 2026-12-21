@@ -106,7 +106,7 @@ fn model_candidates() -> Vec<String> {
 /// The model the next request uses: the first candidate the provider has not
 /// refused. `Err(llm_model_unavailable:…)` once every candidate was refused.
 fn select_model() -> Result<Option<String>> {
-    crate::llm_models::select_model(&model_candidates())
+    crate::llm_models::unusable_models().select(&model_candidates())
 }
 
 /// Query /v1/models and rank the ids best-first (`llm_models::rank_models`,
@@ -205,6 +205,7 @@ pub fn run_prompt(
     // unusable process-wide and the request is retried once with the next.
     crate::llm_models::run_with_model_fallback(
         &mut (),
+        crate::llm_models::unusable_models(),
         |_| select_model(),
         |_, model| {
             let model = model.unwrap_or(crate::llm_models::LAST_RESORT_API_MODEL);

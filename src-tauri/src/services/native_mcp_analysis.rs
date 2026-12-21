@@ -5,6 +5,7 @@
 //! are batched and sent as multi-line turns where Codex uses MCP tools to
 //! fetch data, analyze, and self-validate each recommendation.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -2743,14 +2744,78 @@ pub struct McpLinePacket {
     pub line_type: String,
 }
 
+/// Transient-error retries per codex batch (so 3 attempts in total).
+const MAX_BATCH_RETRIES: u32 = 2;
+
+/// How often `join_all` wakes up to check for dead batch threads, user
+/// cancellation and the wait deadline while no batch result arrives.
+const JOIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Per-attempt LLM timeout for a batch of `lines` lines.
+fn batch_attempt_timeout_ms(lines: usize) -> u64 {
+    180_000 + lines as u64 * 30_000
+}
+
+/// Upper bound on how long `join_all` waits for one batch: every attempt at
+/// its full timeout, the retry backoffs (10 s + 20 s) and a margin.
+fn batch_wait_budget(lines: usize) -> std::time::Duration {
+    let attempts = u64::from(MAX_BATCH_RETRIES) + 1;
+    std::time::Duration::from_millis(batch_attempt_timeout_ms(lines) * attempts + 30_000 + 60_000)
+}
+
+/// Mark `tickers` as failed with `message` (cached line status + UI event).
+fn mark_lines_failed(run_id: &str, tickers: &[String], message: &str) {
+    for t in tickers {
+        let _ = crate::run_state::update_line_status_with_error(run_id, t, "failed", Some(message));
+    }
+}
+
+// ── Run-fatal LLM errors ─────────────────────────────────────────
+
+/// First run-fatal LLM error (model refused with no fallback, auth invalid)
+/// seen by a batch of each run. Read by the coverage reprise so it does not
+/// re-dispatch lines that can only fail again, and fails the run instead.
+fn run_fatal_registry() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_run_fatal_llm_error(run_id: &str, message: &str) {
+    run_fatal_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(run_id.to_string())
+        .or_insert_with(|| message.to_string());
+}
+
+/// Consume the run-fatal LLM error recorded for `run_id`, if any.
+pub(crate) fn take_run_fatal_llm_error(run_id: &str) -> Option<String> {
+    run_fatal_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(run_id)
+}
+
+/// A dispatched batch `join_all` is still waiting for.
+struct InFlightBatch {
+    id: usize,
+    tickers: Vec<String>,
+    handle: thread::JoinHandle<()>,
+    budget: std::time::Duration,
+}
+
+type BatchResult = (usize, Result<Vec<String>>);
+
 pub struct McpBatchDispatchQueue {
     run_id: String,
     data_dir: String,
     batch_size: usize,
     pending: Vec<McpLinePacket>,
-    result_tx: mpsc::Sender<Result<Vec<String>>>,
-    result_rx: mpsc::Receiver<Result<Vec<String>>>,
-    active_batches: usize,
+    result_tx: mpsc::Sender<BatchResult>,
+    result_rx: mpsc::Receiver<BatchResult>,
+    in_flight: Vec<InFlightBatch>,
+    next_batch_id: usize,
     completed_tickers: Vec<String>,
     relay_stop_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -2761,7 +2826,10 @@ impl McpBatchDispatchQueue {
         if crate::llm_backend::current_backend_name() == "codex" {
             crate::codex::ensure_mcp_config();
         }
+        Self::with_parts(run_id, data_dir, batch_size, Vec::new())
+    }
 
+    fn with_parts(run_id: &str, data_dir: &str, batch_size: usize, completed: Vec<String>) -> Self {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
             run_id: run_id.to_string(),
@@ -2770,8 +2838,9 @@ impl McpBatchDispatchQueue {
             pending: Vec::new(),
             result_tx,
             result_rx,
-            active_batches: 0,
-            completed_tickers: Vec::new(),
+            in_flight: Vec::new(),
+            next_batch_id: 0,
+            completed_tickers: completed,
             relay_stop_flags: Vec::new(),
         }
     }
@@ -2791,23 +2860,17 @@ impl McpBatchDispatchQueue {
         Ok(())
     }
 
+    /// Wait for every dispatched batch. Never blocks forever:
+    /// - a batch thread that dies without reporting (panic) is detected via
+    ///   its `JoinHandle` and its lines are marked failed;
+    /// - user Stop (`is_any_operation_cancelled_for_run`) is polled while
+    ///   waiting → `Err(run_aborted:…)`;
+    /// - the total wait is bounded by the batches' timeout budgets; on expiry
+    ///   active codex turns are interrupted and the remaining lines failed.
+    /// Run-fatal batch errors are recorded for the coverage reprise.
     pub fn join_all(&mut self) -> Result<Vec<String>> {
-        while self.active_batches > 0 {
-            match self.result_rx.recv() {
-                Ok(Ok(tickers)) => {
-                    self.completed_tickers.extend(tickers);
-                    self.active_batches -= 1;
-                    // Merge MCP results after each batch completes
-                    merge_mcp_results(&self.run_id, &self.data_dir);
-                }
-                Ok(Err(e)) => {
-                    eprintln!("[mcp-batch] batch failed: {e}");
-                    self.active_batches -= 1;
-                    merge_mcp_results(&self.run_id, &self.data_dir);
-                }
-                Err(_) => break,
-            }
-        }
+        let budget: std::time::Duration = self.in_flight.iter().map(|b| b.budget).sum();
+        let outcome = self.wait_for_batches(std::time::Instant::now() + budget);
         // Final merge in case any results arrived after last batch
         merge_mcp_results(&self.run_id, &self.data_dir);
         for flag in &self.relay_stop_flags {
@@ -2818,7 +2881,7 @@ impl McpBatchDispatchQueue {
         // TTL cache. All `sync_line_memory` writes for this run originate from
         // per-line threads dispatched by `flush_batch`; by the time `join_all`
         // returns, every successful ticker has rewritten `line-memory.json`
-        // (synchronously, before the worker thread send() back on `result_rx`).
+        // (synchronously, before the worker thread reports its result).
         // This is the single deterministic moment when the file has stabilised
         // for the entire portfolio — so home reads issued in the next 5 min
         // (cache TTL) will now see fresh stats instead of the pre-run snapshot.
@@ -2830,29 +2893,116 @@ impl McpBatchDispatchQueue {
             crate::signal_accuracy::invalidate_signal_accuracy_cache();
         }
 
+        outcome?;
         Ok(self.completed_tickers.clone())
+    }
+
+    fn wait_for_batches(&mut self, deadline: std::time::Instant) -> Result<()> {
+        while !self.in_flight.is_empty() {
+            match self.result_rx.recv_timeout(JOIN_POLL_INTERVAL) {
+                Ok((id, result)) => self.settle(id, result),
+                // The queue owns a sender, so the channel never disconnects;
+                // a timeout just means "nothing yet" — run the checks below.
+                Err(_) => {}
+            }
+            self.reap_dead_batches();
+            if self.in_flight.is_empty() {
+                break;
+            }
+            if crate::analysis_ops::is_any_operation_cancelled_for_run(&self.run_id) {
+                let msg = "run_aborted:analysis stopped by user";
+                self.abandon_in_flight(msg);
+                return Err(anyhow::anyhow!(msg));
+            }
+            if std::time::Instant::now() >= deadline {
+                crate::debug_log(&format!(
+                    "[mcp-batch] run {}: {} batch(es) still running past the wait budget — abandoning",
+                    self.run_id,
+                    self.in_flight.len()
+                ));
+                crate::codex::kill_all_active();
+                self.abandon_in_flight("batch_timeout:no result within the analysis time budget");
+            }
+        }
+        Ok(())
+    }
+
+    /// Record one batch result (ignored if the batch was already abandoned).
+    fn settle(&mut self, id: usize, result: Result<Vec<String>>) {
+        let Some(pos) = self.in_flight.iter().position(|b| b.id == id) else {
+            return;
+        };
+        self.in_flight.swap_remove(pos);
+        match result {
+            Ok(tickers) => self.completed_tickers.extend(tickers),
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("[mcp-batch] batch failed: {msg}");
+                if crate::llm_models::classify_llm_error(&msg) == crate::llm_models::LlmErrorClass::RunFatal {
+                    crate::debug_log(&format!("[mcp-batch] run {}: run-fatal LLM error: {msg}", self.run_id));
+                    record_run_fatal_llm_error(&self.run_id, &msg);
+                }
+            }
+        }
+        // Merge MCP results after each batch completes
+        merge_mcp_results(&self.run_id, &self.data_dir);
+    }
+
+    /// Settle batches whose thread ended without reporting (panicked).
+    fn reap_dead_batches(&mut self) {
+        // Results sent just before the thread exited are still queued.
+        while let Ok((id, result)) = self.result_rx.try_recv() {
+            self.settle(id, result);
+        }
+        while let Some(pos) = self.in_flight.iter().position(|b| b.handle.is_finished()) {
+            let batch = self.in_flight.swap_remove(pos);
+            let reason = match batch.handle.join() {
+                Err(panic) => panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown panic".to_string()),
+                Ok(()) => "exited without a result".to_string(),
+            };
+            let msg = format!("batch_thread_died:{reason}");
+            crate::debug_log(&format!("[mcp-batch] run {}: {msg} ({:?})", self.run_id, batch.tickers));
+            mark_lines_failed(&self.run_id, &batch.tickers, &msg);
+            merge_mcp_results(&self.run_id, &self.data_dir);
+        }
+    }
+
+    /// Stop waiting for every in-flight batch; their lines are marked failed.
+    /// The threads are detached — a late result is ignored by `settle`.
+    fn abandon_in_flight(&mut self, reason: &str) {
+        for batch in self.in_flight.drain(..) {
+            mark_lines_failed(&self.run_id, &batch.tickers, reason);
+        }
+    }
+
+    /// Run `body` on a tracked batch thread. Its result reaches `join_all`
+    /// through the channel; if the thread dies first, `join_all` sees the
+    /// finished `JoinHandle` instead.
+    fn spawn_batch<F>(&mut self, tickers: Vec<String>, budget: std::time::Duration, body: F)
+    where
+        F: FnOnce() -> Result<Vec<String>> + Send + 'static,
+    {
+        let id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let tx = self.result_tx.clone();
+        let handle = thread::spawn(move || {
+            let result = body();
+            let _ = tx.send((id, result));
+        });
+        self.in_flight.push(InFlightBatch { id, tickers, handle, budget });
     }
 
     /// Test-only constructor that bypasses `Self::new` (which would touch
     /// codex MCP config when the codex backend is active) and lets a unit
-    /// test seed `completed_tickers` directly. Used by the P2-63 wiring
-    /// test in this file's `#[cfg(test)] mod tests` block.
+    /// test seed `completed_tickers` directly.
     #[cfg(test)]
-    fn for_test(seed_completed: Vec<String>) -> Self {
-        let (result_tx, result_rx) = mpsc::channel();
-        Self {
-            run_id: "test-run".to_string(),
-            data_dir: std::env::temp_dir()
-                .to_string_lossy()
-                .to_string(),
-            batch_size: 1,
-            pending: Vec::new(),
-            result_tx,
-            result_rx,
-            active_batches: 0,
-            completed_tickers: seed_completed,
-            relay_stop_flags: Vec::new(),
-        }
+    fn for_test(run_id: &str, seed_completed: Vec<String>) -> Self {
+        let data_dir = std::env::temp_dir().to_string_lossy().to_string();
+        Self::with_parts(run_id, &data_dir, 1, seed_completed)
     }
 
     fn flush_batch(&mut self) -> Result<()> {
@@ -2864,10 +3014,9 @@ impl McpBatchDispatchQueue {
 
         let run_id = self.run_id.clone();
         let data_dir = self.data_dir.clone();
-        let tx = self.result_tx.clone();
 
         // Emit analyzing_lines stage on first batch dispatch
-        if self.active_batches == 0 && self.completed_tickers.is_empty() {
+        if self.in_flight.is_empty() && self.completed_tickers.is_empty() {
             let _ = crate::run_state::set_native_run_stage(
                 &self.run_id, "analyzing_lines", None, None,
             );
@@ -2883,8 +3032,9 @@ impl McpBatchDispatchQueue {
         let progress_run_id = run_id.clone();
         let progress_data_dir = data_dir.clone();
         let progress_tickers = batch_tickers.clone();
+        let budget = batch_wait_budget(batch_tickers.len());
 
-        thread::spawn(move || {
+        self.spawn_batch(batch_tickers.clone(), budget, move || {
             if is_native {
                 // Native backend: parallel per-line — LLM returns JSON, we validate+persist
                 let dd = std::path::PathBuf::from(&progress_data_dir);
@@ -2989,27 +3139,31 @@ impl McpBatchDispatchQueue {
                     })
                 }).collect();
 
-                // Join all line threads
+                // Join all line threads. A batch where every line failed
+                // reports the first line error (not a generic marker) so
+                // `join_all` can classify it (run-fatal model refusal…).
                 let mut ok_tickers: Vec<String> = Vec::new();
-                let mut has_error = false;
+                let mut first_err: Option<anyhow::Error> = None;
                 for handle in handles {
                     match handle.join() {
                         Ok(Ok(ticker)) => ok_tickers.push(ticker),
-                        Ok(Err(_)) => has_error = true,
-                        Err(_) => has_error = true,
+                        Ok(Err(e)) => {
+                            first_err.get_or_insert(e);
+                        }
+                        Err(_) => {
+                            first_err.get_or_insert(anyhow::anyhow!("line_thread_panicked"));
+                        }
                     }
                 }
-
-                let _ = tx.send(if ok_tickers.is_empty() && has_error {
-                    Err(anyhow::anyhow!("all_lines_failed"))
-                } else {
-                    Ok(ok_tickers)
-                });
                 drop(relay_handle);
+                match first_err {
+                    Some(e) if ok_tickers.is_empty() => Err(e),
+                    _ => Ok(ok_tickers),
+                }
             } else {
                 // Codex backend: batch prompt (model calls get_line_data via MCP tools)
                 let prompt = build_batch_prompt(&progress_run_id, &tickers);
-                let timeout_ms = 180_000 + (progress_tickers.len() as u64 * 30_000);
+                let timeout_ms = batch_attempt_timeout_ms(progress_tickers.len());
 
                 let current_ticker = std::sync::Arc::new(std::sync::Mutex::new(
                     progress_tickers.first().cloned().unwrap_or_default()
@@ -3054,11 +3208,16 @@ impl McpBatchDispatchQueue {
                     );
                 }));
 
-                // Retry transient errors (capacity, stream disconnect, network) with backoff
-                const MAX_BATCH_RETRIES: u32 = 2;
+                // Retry transient errors (capacity, stream disconnect, network)
+                // with backoff. Fatal errors (model refused, invalid request)
+                // are never retried — they can only fail again.
                 let mut progress_cb = progress_cb; // make mutable for .take()
                 let mut last_err = None;
                 for attempt in 0..=MAX_BATCH_RETRIES {
+                    if attempt > 0 && crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
+                        last_err = Some(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+                        break;
+                    }
                     if attempt > 0 {
                         let backoff_secs = 10 * attempt as u64;
                         eprintln!("[mcp-batch] retry {attempt}/{MAX_BATCH_RETRIES} in {backoff_secs}s");
@@ -3079,12 +3238,8 @@ impl McpBatchDispatchQueue {
                         Ok(_) => { last_err = None; break; }
                         Err(e) => {
                             let msg = format!("{e}");
-                            let is_transient = msg.contains("at capacity")
-                                || msg.contains("stream disconnected")
-                                || msg.contains("systemError")
-                                || msg.contains("os error 10060")
-                                || msg.contains("connection")
-                                || msg.contains("Network Error");
+                            let is_transient = crate::llm_models::classify_llm_error(&msg)
+                                == crate::llm_models::LlmErrorClass::Transient;
                             if is_transient && attempt < MAX_BATCH_RETRIES {
                                 eprintln!("[mcp-batch] transient error (attempt {attempt}): {msg}");
                                 last_err = Some(e);
@@ -3096,27 +3251,17 @@ impl McpBatchDispatchQueue {
                     }
                 }
 
-                let _ = tx.send(match last_err {
+                drop(relay_handle);
+                match last_err {
                     None => Ok(batch_tickers),
                     Some(e) => {
                         eprintln!("[mcp-batch] batch failed after retries: {e}");
-                        let err_msg = format!("{e}");
-                        for t in &batch_tickers {
-                            let _ = crate::run_state::update_line_status_with_error(&progress_run_id, t, "failed", Some(&err_msg));
-                            crate::emit_event("alfred://line-progress", serde_json::json!({
-                                "run_id": progress_run_id,
-                                "ticker": t,
-                                "line_status": { "status": "failed", "error": err_msg },
-                            }));
-                        }
+                        mark_lines_failed(&progress_run_id, &batch_tickers, &e.to_string());
                         Err(e)
                     }
-                });
-                drop(relay_handle);
+                }
             }
         });
-
-        self.active_batches += 1;
         Ok(())
     }
 }
@@ -3127,7 +3272,7 @@ impl McpBatchDispatchQueue {
 /// Distinguishes a fully-covered run from one that stays incomplete (which
 /// must finalize as `completed_degraded`, never clean `completed`) and from a
 /// user-aborted run (which must not finalize at all).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CoverageOutcome {
     /// Every expected line has a recommendation — synthesis proceeds normally.
     Complete,
@@ -3136,6 +3281,10 @@ pub(crate) enum CoverageOutcome {
     Degraded,
     /// The user aborted during re-analysis — caller must abort the run.
     Aborted,
+    /// A batch hit a run-fatal LLM error (model refused with no fallback,
+    /// auth invalid): re-dispatching can only fail again, and so would the
+    /// synthesis — the caller must fail the run with this message.
+    Fatal(String),
 }
 
 /// Maximum number of targeted re-analysis sweeps for lines the initial pass
@@ -3182,6 +3331,12 @@ pub(crate) fn reanalyze_missing_lines(run_id: &str, data_dir: &str) -> CoverageO
         missing.len(),
         missing
     ));
+    if let Some(fatal) = take_run_fatal_llm_error(run_id) {
+        crate::debug_log(&format!(
+            "[coverage-reprise] run {run_id}: not re-dispatching — the analysis failed with a fatal LLM error: {fatal}"
+        ));
+        return CoverageOutcome::Fatal(fatal);
+    }
 
     for attempt in 1..=MAX_COVERAGE_RETRIES {
         // Respect user abort — do not re-dispatch if the run was stopped.
@@ -3227,6 +3382,15 @@ pub(crate) fn reanalyze_missing_lines(run_id: &str, data_dir: &str) -> CoverageO
             crate::debug_log(&format!(
                 "[coverage-reprise] run {run_id} re-dispatch attempt {attempt} failed: {e}"
             ));
+            if crate::analysis_ops::is_any_operation_cancelled_for_run(run_id) {
+                return CoverageOutcome::Aborted;
+            }
+        }
+        if let Some(fatal) = take_run_fatal_llm_error(run_id) {
+            crate::debug_log(&format!(
+                "[coverage-reprise] run {run_id}: re-dispatch hit a fatal LLM error: {fatal}"
+            ));
+            return CoverageOutcome::Fatal(fatal);
         }
 
         // `join_all` already merged sidecar results into
@@ -3310,8 +3474,12 @@ pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
     // Shared chokepoint for codex + native (parity). Determines whether the
     // run may finalize clean `completed` or must be forced `completed_degraded`.
     let coverage = reanalyze_missing_lines(run_id, data_dir);
-    if coverage == CoverageOutcome::Aborted {
-        return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+    match &coverage {
+        CoverageOutcome::Aborted => {
+            return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+        }
+        CoverageOutcome::Fatal(message) => return Err(anyhow::anyhow!("{message}")),
+        CoverageOutcome::Complete | CoverageOutcome::Degraded => {}
     }
 
     let synthesis_result = run_synthesis_inner(run_id, data_dir);
@@ -3399,11 +3567,8 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
             Ok(v) => { last_result = Some(Ok(v)); break; }
             Err(e) => {
                 let msg = format!("{e}");
-                let is_transient = msg.contains("at capacity")
-                    || msg.contains("stream disconnected")
-                    || msg.contains("systemError")
-                    || msg.contains("os error")
-                    || msg.contains("Network Error");
+                let is_transient = crate::llm_models::classify_llm_error(&msg)
+                    == crate::llm_models::LlmErrorClass::Transient;
                 if is_transient && attempt < MAX_SYNTH_RETRIES {
                     eprintln!("[mcp-synthesis] transient error (attempt {attempt}): {msg}");
                     last_result = Some(Err(e));
@@ -3953,7 +4118,7 @@ mod tests {
         // 3. Run the unit under test — `join_all` with one completed
         //    ticker. `active_batches` is 0 so it falls straight to the
         //    tail block (where the invalidation lives).
-        let mut q = McpBatchDispatchQueue::for_test(vec!["WIRE_T0".to_string()]);
+        let mut q = McpBatchDispatchQueue::for_test("test-run", vec!["WIRE_T0".to_string()]);
         let completed = q.join_all().expect("join_all ok");
         assert_eq!(completed, vec!["WIRE_T0".to_string()]);
 
@@ -3994,7 +4159,7 @@ mod tests {
 
         // join_all with EMPTY completed_tickers — the invalidation branch
         // must NOT fire.
-        let mut q = McpBatchDispatchQueue::for_test(Vec::new());
+        let mut q = McpBatchDispatchQueue::for_test("test-run", Vec::new());
         let completed = q.join_all().expect("join_all ok");
         assert!(completed.is_empty(), "no completed tickers expected");
 
@@ -4010,5 +4175,109 @@ mod tests {
         crate::signal_accuracy::invalidate_signal_accuracy_cache();
         std::env::remove_var("ALFRED_STATE_DIR");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ── join_all never blocks forever (run 01a297ab1294) ─────────────
+
+    /// Run `q.join_all()` on a helper thread and give it `limit` to return.
+    fn join_all_within(
+        mut q: McpBatchDispatchQueue,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Vec<String>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(q.join_all().map_err(|e| e.to_string())).ok();
+        });
+        rx.recv_timeout(limit).expect("join_all blocked past its limit")
+    }
+
+    fn unique_run(tag: &str) -> String {
+        format!("join-{tag}-{}", crate::helpers::now_epoch_ms())
+    }
+
+    #[test]
+    fn join_all_returns_when_a_batch_thread_panics() {
+        let _guard = crate::helpers::test_env_lock();
+        let mut q = McpBatchDispatchQueue::for_test(&unique_run("panic"), Vec::new());
+        q.spawn_batch(vec!["OK_T".into()], std::time::Duration::from_secs(600), || {
+            Ok(vec!["OK_T".to_string()])
+        });
+        q.spawn_batch(vec!["PANIC_T".into()], std::time::Duration::from_secs(600), || {
+            panic!("simulated batch crash")
+        });
+        let completed = join_all_within(q, std::time::Duration::from_secs(10))
+            .expect("a dead batch is a failed batch, not a join_all error");
+        assert_eq!(completed, vec!["OK_T".to_string()]);
+    }
+
+    #[test]
+    fn join_all_stops_waiting_when_the_run_is_cancelled() {
+        let _guard = crate::helpers::test_env_lock();
+        let run_id = unique_run("cancel");
+        let op_id = format!("op-{run_id}");
+        let mut q = McpBatchDispatchQueue::for_test(&run_id, Vec::new());
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = std::sync::Arc::clone(&release);
+        q.spawn_batch(vec!["HANG_T".into()], std::time::Duration::from_secs(600), move || {
+            while !r.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(vec!["HANG_T".to_string()])
+        });
+        let canceller = {
+            let (op, run) = (op_id.clone(), run_id.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::analysis_ops::test_register_and_trip_cancel_flag(&op, &run);
+            })
+        };
+        let outcome = join_all_within(q, std::time::Duration::from_secs(10));
+        canceller.join().unwrap();
+        release.store(true, Ordering::Relaxed);
+        crate::analysis_ops::test_clear_cancel_flag(&op_id);
+
+        let err = outcome.expect_err("cancelled join_all must report the abort");
+        assert!(err.starts_with("run_aborted:"), "{err}");
+    }
+
+    #[test]
+    fn join_all_gives_up_after_the_wait_budget() {
+        let _guard = crate::helpers::test_env_lock();
+        let mut q = McpBatchDispatchQueue::for_test(&unique_run("budget"), Vec::new());
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = std::sync::Arc::clone(&release);
+        q.spawn_batch(vec!["SLOW_T".into()], std::time::Duration::from_millis(100), move || {
+            while !r.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(vec!["SLOW_T".to_string()])
+        });
+        let outcome = join_all_within(q, std::time::Duration::from_secs(10));
+        release.store(true, Ordering::Relaxed);
+        assert_eq!(outcome, Ok(Vec::new()), "the stuck batch is abandoned as failed");
+    }
+
+    #[test]
+    fn join_all_records_run_fatal_batch_errors_only() {
+        let _guard = crate::helpers::test_env_lock();
+        let fatal_run = unique_run("fatal");
+        let mut q = McpBatchDispatchQueue::for_test(&fatal_run, Vec::new());
+        q.spawn_batch(vec!["A".into()], std::time::Duration::from_secs(600), || {
+            Err(anyhow::anyhow!("llm_model_unavailable:the AI model 'gpt-5.5' is not available"))
+        });
+        assert_eq!(join_all_within(q, std::time::Duration::from_secs(10)), Ok(Vec::new()));
+        assert!(
+            take_run_fatal_llm_error(&fatal_run)
+                .expect("run-fatal error recorded")
+                .starts_with("llm_model_unavailable:")
+        );
+
+        let transient_run = unique_run("transient");
+        let mut q = McpBatchDispatchQueue::for_test(&transient_run, Vec::new());
+        q.spawn_batch(vec!["B".into()], std::time::Duration::from_secs(600), || {
+            Err(anyhow::anyhow!("stream disconnected before completion"))
+        });
+        assert_eq!(join_all_within(q, std::time::Duration::from_secs(10)), Ok(Vec::new()));
+        assert_eq!(take_run_fatal_llm_error(&transient_run), None);
     }
 }

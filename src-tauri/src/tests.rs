@@ -1390,30 +1390,9 @@ use crate::storage::read_json_file;
             seed_coverage_run_state("abort", &["MC", "AI", "CAP"], &["MC", "AI"]);
 
         // Register a cancel flag bound to this run and trip it BEFORE the
-        // reprise loop checks for abort. `is_any_operation_cancelled_for_run`
-        // walks ops_store → cancel registry, so we seed an ops record too.
+        // reprise loop checks for abort.
         let op_id = format!("op_{run_id}");
-        {
-            let mut store = analysis_ops_store().lock().expect("ops store");
-            store.insert(
-                op_id.clone(),
-                AnalysisOperationRecord {
-                    operation_id: op_id.clone(),
-                    status: "running".to_string(),
-                    stage: "analyzing_lines".to_string(),
-                    run_id: Some(run_id.clone()),
-                    started_at_ms: now_epoch_ms(),
-                    finished_at_ms: None,
-                    result: None,
-                    error_code: None,
-                    error_message: None,
-                    collection_progress: None,
-                    line_progress: None,
-                    line_status: None,
-                },
-            );
-        }
-        crate::analysis_ops::test_register_and_trip_cancel_flag(&op_id);
+        crate::analysis_ops::test_register_and_trip_cancel_flag(&op_id, &run_id);
 
         let outcome = crate::native_mcp_analysis::reanalyze_missing_lines(
             &run_id,
@@ -1425,9 +1404,6 @@ use crate::storage::read_json_file;
 
         // Cleanup
         crate::analysis_ops::test_clear_cancel_flag(&op_id);
-        if let Ok(mut store) = analysis_ops_store().lock() {
-            store.remove(&op_id);
-        }
         clear_coverage_skip();
         let _ = fs::remove_dir_all(&base_dir);
 
@@ -1440,6 +1416,88 @@ use crate::storage::read_json_file;
             crate::report::missing_line_ids(&persisted),
             vec!["position:CAP".to_string()],
             "aborted reprise must not have analyzed CAP"
+        );
+    }
+
+    static MODEL_REFUSED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Codex mock for an account whose every model is refused (run
+    /// 01a297ab1294 after the fallback is exhausted).
+    fn model_refused_mock(_prompt: &str) -> anyhow::Result<serde_json::Value> {
+        MODEL_REFUSED_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err(anyhow::anyhow!(
+            "llm_model_unavailable:the AI model 'gpt-5.5' is not available for this account \
+             (codex_rpc_error:code=-1:{{\"code\":\"model_not_found\"}})"
+        ))
+    }
+
+    /// A run-fatal LLM error in the analysis pass must not trigger the
+    /// coverage reprise (17 lines re-dispatched against a refused model) and
+    /// must fail the run with the clear, coded message — not hang, not
+    /// silently degrade.
+    #[test]
+    fn coverage_reprise_skips_redispatch_and_fails_run_on_fatal_llm_error() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        crate::codex::set_codex_mock(Some(model_refused_mock));
+        let (base_dir, run_id) =
+            seed_coverage_run_state("fatal", &["MC", "AI", "CAP"], &["MC", "AI"]);
+        let data_dir = base_dir.to_str().unwrap().to_string();
+
+        // Initial analysis pass for CAP fails with the run-fatal error.
+        let mut queue = crate::native_mcp_analysis::McpBatchDispatchQueue::new(&run_id, &data_dir, 1);
+        queue
+            .push(crate::native_mcp_analysis::McpLinePacket {
+                ticker: "CAP".into(),
+                nom: "Capgemini".into(),
+                line_type: "position".into(),
+            })
+            .expect("dispatch");
+        queue.join_all().expect("a failed batch is not a join error");
+        let calls_after_initial_pass = MODEL_REFUSED_CALLS.load(Ordering::SeqCst);
+        assert_eq!(calls_after_initial_pass, 1, "fatal errors are never retried");
+
+        let result = crate::native_mcp_analysis::run_synthesis_turn(&run_id, &data_dir);
+
+        crate::codex::set_codex_mock(None);
+        let _ = fs::remove_dir_all(&base_dir);
+
+        let err = result.expect_err("the run must fail").to_string();
+        assert!(err.starts_with("llm_model_unavailable:"), "{err}");
+        assert_eq!(crate::helpers::infer_error_code(&err), "llm_model_unavailable");
+        assert_eq!(
+            MODEL_REFUSED_CALLS.load(Ordering::SeqCst),
+            calls_after_initial_pass,
+            "no re-dispatch and no synthesis call against a refused model"
+        );
+    }
+
+    /// Run 01a297ab1294 (2026-12-21) hung forever right after
+    /// `[coverage-reprise] … missing before synthesis`: the worker ran the
+    /// delegated synthesis while holding `ops_store`, and the reprise's first
+    /// act — the cancel check — locked `ops_store` again on the same thread.
+    /// The cancel check must never depend on `ops_store`.
+    #[test]
+    fn cancel_check_never_waits_on_ops_store_lock() {
+        let _guard = env_lock();
+        let run_id = format!("deadlock-probe-run-{}", now_epoch_ms());
+        let op_id = format!("deadlock-probe-op-{}", now_epoch_ms());
+        crate::analysis_ops::test_register_and_trip_cancel_flag(&op_id, &run_id);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rid = run_id.clone();
+        std::thread::spawn(move || {
+            // Simulate the worker finalization holding the ops store.
+            let _ops = analysis_ops_store().lock().unwrap_or_else(|e| e.into_inner());
+            tx.send(crate::analysis_ops::is_any_operation_cancelled_for_run(&rid)).ok();
+        });
+        let cancelled = rx.recv_timeout(Duration::from_secs(5));
+        crate::analysis_ops::test_clear_cancel_flag(&op_id);
+
+        assert_eq!(
+            cancelled.expect("cancel check deadlocked behind the ops_store lock"),
+            true,
+            "the tripped flag bound to the run must be seen"
         );
     }
 
@@ -8448,32 +8506,11 @@ use crate::storage::read_json_file;
     #[test]
     fn watchlist_gate_aborts_when_run_cancelled() {
         // ESC/stop must abort the wait promptly via the cancel registry, not
-        // after the full timeout. We register a running operation bound to the
-        // run (so is_any_operation_cancelled_for_run can resolve op -> run) and
-        // trip its cancel flag the same way start_analysis + cancellation do.
+        // after the full timeout. We register a cancel flag bound to the run
+        // and trip it the same way start_analysis + cancellation do.
         let _guard = env_lock();
         let run_id = format!("wl-gate-cancel-run-{}", now_epoch_ms());
         let operation_id = format!("wl-gate-cancel-op-{}", now_epoch_ms());
-        {
-            let mut store = analysis_ops_store().lock().expect("ops lock");
-            store.insert(
-                operation_id.clone(),
-                AnalysisOperationRecord {
-                    operation_id: operation_id.clone(),
-                    status: "running".to_string(),
-                    stage: "analyzing".to_string(),
-                    run_id: Some(run_id.clone()),
-                    started_at_ms: now_epoch_ms(),
-                    finished_at_ms: None,
-                    result: None,
-                    error_code: None,
-                    error_message: None,
-                    collection_progress: None,
-                    line_progress: None,
-                    line_status: None,
-                },
-            );
-        }
 
         let rid = run_id.clone();
         let waiter = std::thread::spawn(move || {
@@ -8483,14 +8520,11 @@ use crate::storage::read_json_file;
             )
         });
         std::thread::sleep(std::time::Duration::from_millis(150));
-        crate::analysis_ops::test_register_and_trip_cancel_flag(&operation_id);
+        crate::analysis_ops::test_register_and_trip_cancel_flag(&operation_id, &run_id);
         let outcome = waiter.join().expect("waiter joins");
 
         // Cleanup.
         crate::analysis_ops::test_clear_cancel_flag(&operation_id);
-        if let Ok(mut store) = analysis_ops_store().lock() {
-            store.remove(&operation_id);
-        }
 
         assert!(
             matches!(outcome, crate::analysis_ops::WatchlistGateOutcome::Cancelled),

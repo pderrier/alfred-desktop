@@ -14,6 +14,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -358,8 +359,6 @@ pub struct AppServerClient {
     pub active_thread_id: Option<String>,
     /// Active turn ID (set after `turn/started` notification).
     pub active_turn_id: Option<String>,
-    /// Best available model, resolved from model/list after init.
-    pub best_model: Option<String>,
 }
 
 /// Pool of app-server processes for parallel line analysis.
@@ -378,7 +377,12 @@ struct AppServerPool {
     /// Single-consumer (only the narrator thread), so a plain `Mutex<Option>`
     /// is sufficient.
     narration_slot: Mutex<Option<AppServerClient>>,
-    best_model: Mutex<Option<String>>,
+    /// Ordered model candidates for this session (see
+    /// `llm_models::order_candidates`), resolved lazily from the first client
+    /// that runs a turn and shared by every client (analysis slots, narration
+    /// slot, dedicated synthesis client). `None` until a `model/list`
+    /// succeeded; reset by `stop_app_server` (auth/account change).
+    model_candidates: Mutex<Option<Vec<String>>>,
 }
 
 static APP_SERVER_POOL: OnceLock<AppServerPool> = OnceLock::new();
@@ -394,7 +398,7 @@ fn app_server_pool() -> &'static AppServerPool {
         AppServerPool {
             slots,
             narration_slot: Mutex::new(None),
-            best_model: Mutex::new(None),
+            model_candidates: Mutex::new(None),
         }
     })
 }
@@ -463,49 +467,6 @@ impl AppServerClient {
             initialized: false,
             active_thread_id: None,
             active_turn_id: None,
-            best_model: None,
-        })
-    }
-
-    /// Spawn an app-server with NO MCP tools configured.
-    /// Used by native-oauth mode where Rust handles tool calls directly
-    /// and the app-server is just an OAuth-authenticated LLM proxy.
-    fn spawn_no_tools() -> Result<Self> {
-        let bin = resolve_codex_binary()?;
-        let bin_str = bin.to_string_lossy().to_string();
-
-        crate::debug_log(&format!("codex app-server (no-tools): spawning {} app-server", bin_str));
-
-        let mut cmd = Command::new(bin.as_os_str());
-        cmd.arg("app-server");
-        // No -c flags for MCP servers — pure text proxy
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepare_codex_cmd(&mut cmd);
-        let mut child = cmd.spawn()
-            .map_err(|e| anyhow!("codex_app_server_spawn_failed:{e}"))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("codex_app_server_stdin_unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("codex_app_server_stdout_unavailable"))?;
-        let stderr = child.stderr.take();
-
-        Ok(Self {
-            child,
-            stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
-            stderr,
-            next_id: AtomicU64::new(0),
-            initialized: false,
-            active_thread_id: None,
-            active_turn_id: None,
-            best_model: None,
         })
     }
 
@@ -724,14 +685,11 @@ fn map_rpc_error(err: &Value) -> anyhow::Error {
 
 // ── Singleton public API ──────────────────────────────────────────
 
-/// Ensure the app-server held in `guard` is spawned, initialized, and has a
-/// resolved model. Shared by analysis slots and the dedicated narration slot
+/// Ensure the app-server held in `guard` is spawned and initialized. Shared by analysis slots and the dedicated narration slot
 /// so both go through one spawn/init/model-resolution path (DRY). `label` is
 /// only used for debug logging (e.g. "1" or "narration"). A live client is
 /// left untouched; a dead one is replaced.
 fn ensure_client(guard: &mut Option<AppServerClient>, label: &str) -> Result<()> {
-    let pool = app_server_pool();
-
     if let Some(client) = guard.as_mut() {
         if client.is_alive() {
             return Ok(());
@@ -745,20 +703,6 @@ fn ensure_client(guard: &mut Option<AppServerClient>, label: &str) -> Result<()>
 
     let mut client = AppServerClient::spawn()?;
     client.initialize()?;
-
-    // Resolve best model once (shared across pool, incl. the narration slot).
-    {
-        let mut best = pool.best_model.lock().unwrap_or_else(|e| e.into_inner());
-        if best.is_none() {
-            if let Ok(model) = resolve_best_model(&mut client) {
-                crate::debug_log(&format!("codex app-server: best model = {model}"));
-                *best = Some(model.clone());
-                client.best_model = Some(model);
-            }
-        } else {
-            client.best_model = best.clone();
-        }
-    }
 
     crate::debug_log(&format!("codex app-server[{label}]: ready"));
     *guard = Some(client);
@@ -799,9 +743,12 @@ pub fn stop_app_server() {
         }
         *guard = None;
     }
-    if let Ok(mut best) = pool.best_model.lock() {
-        *best = None;
+    // A restart usually means an auth/account change: the catalog and the
+    // set of models the provider refuses may differ for the new account.
+    if let Ok(mut candidates) = pool.model_candidates.lock() {
+        *candidates = None;
     }
+    crate::llm_models::unusable_models().clear();
 }
 
 /// Execute a closure with a pooled app-server client.
@@ -871,82 +818,145 @@ where
 const ALFRED_MCP_APPROVAL_OVERRIDE: &str =
     "mcp_servers.alfred-mcp.default_tools_approval_mode='approve'";
 
-/// Query model/list and pick the best available model.
-/// Preference order: explicit ALFRED_MODEL env > highest gpt-5.x > o3-mini > first available.
-fn resolve_best_model(client: &mut AppServerClient) -> Result<String> {
-    // Explicit override
-    if let Ok(model) = env::var("ALFRED_MODEL") {
-        let trimmed = model.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
+// ── Model selection ───────────────────────────────────────────────
 
-    let id = client.send_request("model/list", json!({}))?;
-    let resp = client.recv_response(id, |_, _| {})?;
-
-    pick_model_from_list(&resp)
+/// Explicit model override (env `ALFRED_MODEL`), if set.
+fn env_model_override() -> Option<String> {
+    env::var("ALFRED_MODEL")
+        .ok()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
 }
 
-/// Pick the model from a `model/list` response. Codex's own `isDefault`
-/// entry wins (it reflects what the signed-in account can actually use);
-/// otherwise fall back to the version heuristic. Pure — unit-tested.
-fn pick_model_from_list(resp: &Value) -> Result<String> {
-    let entries: Vec<&Value> = resp
-        .get("data")
-        .or_else(|| resp.get("models"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|m| !m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false))
+/// Read the user's codex model preference via `config/read`: the configured
+/// `model` and `notice.model_migrations` (old → new). Best-effort: an older
+/// codex without `config/read` just yields no preference.
+fn read_codex_model_config(client: &mut AppServerClient) -> (Option<String>, HashMap<String, String>) {
+    let result = client
+        .send_request("config/read", json!({}))
+        .and_then(|id| client.recv_response(id, |_, _| {}));
+    let config = match result {
+        Ok(v) => v.get("config").cloned().unwrap_or(Value::Null),
+        Err(e) => {
+            crate::debug_log(&format!("codex app-server: config/read unavailable ({e})"));
+            return (None, HashMap::new());
+        }
+    };
+    let configured = config
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    let migrations = config
+        .pointer("/notice/model_migrations")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
                 .collect()
         })
         .unwrap_or_default();
-    let model_id = |m: &Value| -> Option<String> {
-        m.get("id").or(m.get("model")).and_then(|v| v.as_str()).map(String::from)
-    };
+    (configured, migrations)
+}
 
-    if let Some(default) = entries
-        .iter()
-        .find(|m| m.get("isDefault").and_then(|v| v.as_bool()).unwrap_or(false))
-        .and_then(|m| model_id(m))
-    {
-        return Ok(default);
-    }
-
-    let models: Vec<String> = entries.iter().filter_map(|m| model_id(m)).collect();
-    if models.is_empty() {
-        return Err(anyhow!("codex_no_models_available"));
-    }
-
-    // Prefer gpt-5.x models (highest version), then o3/o4, then anything
-    let mut best: Option<&str> = None;
-    let mut best_score: i32 = -1;
-
-    for model in &models {
-        let gpt_version: Option<f32> = model
-            .strip_prefix("gpt-")
-            .and_then(|s| s.split('-').next())
-            .and_then(|s| s.parse().ok());
-        let score = if let Some(version) = gpt_version.filter(|v| *v >= 5.0) {
-            // gpt-6.3 > gpt-6 > gpt-5.6 > gpt-5 etc. (any major >= 5)
-            (version * 10.0) as i32
-        } else if model.starts_with("o4") {
-            40
-        } else if model.starts_with("o3") {
-            30
-        } else if model.starts_with("gpt-4") {
-            20
-        } else {
-            0
+/// Fetch the full `model/list` catalog (follows `nextCursor`, bounded).
+fn list_codex_models(client: &mut AppServerClient) -> Result<Vec<crate::llm_models::CatalogEntry>> {
+    const MAX_PAGES: usize = 10;
+    let mut catalog = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let params = match cursor.as_deref() {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
         };
-        if score > best_score {
-            best_score = score;
-            best = Some(model);
+        let id = client.send_request("model/list", params)?;
+        let resp = client.recv_response(id, |_, _| {})?;
+        let (entries, next) = crate::llm_models::parse_catalog_page(&resp);
+        catalog.extend(entries);
+        match next {
+            Some(n) => cursor = Some(n),
+            None => break,
         }
     }
+    Ok(catalog)
+}
 
-    Ok(best.unwrap_or(&models[0]).to_string())
+/// Resolve the ordered model candidates for this session:
+/// `ALFRED_MODEL` > codex config model (migrated) > catalog default > ranking.
+/// Errors only when `model/list` itself fails (catalog unknown).
+fn resolve_model_candidates(client: &mut AppServerClient) -> Result<Vec<String>> {
+    let catalog = list_codex_models(client)?;
+    let (configured, migrations) = read_codex_model_config(client);
+    let prefs = crate::llm_models::ModelPreferences {
+        explicit: env_model_override().into_iter().collect(),
+        configured,
+        migrations,
+    };
+    let candidates = crate::llm_models::order_candidates(&prefs, &catalog);
+    let flagged: Vec<String> = catalog
+        .iter()
+        .filter_map(|e| e.upgrade.as_ref().map(|u| format!("{}→{u}", e.id)))
+        .collect();
+    crate::debug_log(&format!(
+        "codex app-server: model candidates {candidates:?} (configured={:?}, catalog={}, upgrades={flagged:?})",
+        prefs.configured,
+        catalog.len()
+    ));
+    Ok(candidates)
+}
+
+/// Model for the next turn on `client`: the first candidate the provider has
+/// not refused. Resolves (and caches pool-wide) the candidates on first use.
+/// `Ok(None)` = catalog unknown → omit `model` so codex applies the user's
+/// own configured default. `Err` = every candidate refused (run-fatal).
+fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> {
+    let pool = app_server_pool();
+    let mut cached = pool.model_candidates.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.is_none() {
+        match resolve_model_candidates(client) {
+            Ok(candidates) => *cached = Some(candidates),
+            Err(e) => {
+                // Not cached: the next turn retries the catalog.
+                crate::debug_log(&format!("codex app-server: model/list failed ({e}) — using codex default"));
+                return Ok(env_model_override());
+            }
+        }
+    }
+    crate::llm_models::unusable_models().select(cached.as_deref().unwrap_or_default())
+}
+
+/// `thread/start` with the chosen model (omitted → codex config default).
+/// Returns the new thread id and records it as the client's active thread.
+fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<String> {
+    let mut params = json!({ "approvalPolicy": "never" });
+    if let Some(m) = model {
+        params["model"] = json!(m);
+    }
+    let id = client.send_request("thread/start", params)?;
+    let resp = client.recv_response(id, |_, _| {})?;
+    let tid = resp
+        .get("thread")
+        .and_then(|t| t.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("codex_app_server_no_thread_id"))?
+        .to_string();
+    client.active_thread_id = Some(tid.clone());
+    Ok(tid)
+}
+
+/// Run one turn (`turn` = thread/start + turn/start + stream) with the
+/// session model, falling back once to the next candidate when the provider
+/// refuses the model (`model_not_found`). Shared by every codex entry point.
+fn run_with_codex_model<T>(
+    client: &mut AppServerClient,
+    turn: impl FnMut(&mut AppServerClient, Option<&str>) -> Result<T>,
+) -> Result<T> {
+    crate::llm_models::run_with_model_fallback(
+        client,
+        crate::llm_models::unusable_models(),
+        codex_model_for_turn,
+        turn,
+    )
 }
 
 // ── Prompt execution (public API — same signature as legacy) ──────
@@ -1019,27 +1029,21 @@ fn run_turn_on_client(
     prompt: &str,
     on_progress: &Option<CodexProgressFn>,
 ) -> Result<Value> {
+    run_with_codex_model(client, |client, model| {
+        run_turn_with_model(client, model, prompt, on_progress)
+    })
+}
+
+/// One complete turn with an explicit model (see `run_turn_on_client`).
+fn run_turn_with_model(
+    client: &mut AppServerClient,
+    model: Option<&str>,
+    prompt: &str,
+    on_progress: &Option<CodexProgressFn>,
+) -> Result<Value> {
     {
-        let model = client.best_model.clone().unwrap_or_else(|| "gpt-5.4".to_string());
         // 1. Start a new thread
-        let thread_id = {
-            let id = client.send_request(
-                "thread/start",
-                json!({
-                    "model": model,
-                    "approvalPolicy": "never",
-                }),
-            )?;
-            let resp = client.recv_response(id, |_, _| {})?;
-            let tid = resp
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("codex_app_server_no_thread_id"))?
-                .to_string();
-            client.active_thread_id = Some(tid.clone());
-            tid
-        };
+        let thread_id = start_thread(client, model)?;
 
         // 2. Start a turn with the prompt
         let turn_req_id = client.send_request(
@@ -1257,154 +1261,6 @@ fn run_turn_on_client(
     }
 }
 
-/// Run a simple text-in/text-out prompt through the Codex app-server.
-/// No MCP tools configured — the app-server acts as a dumb LLM proxy.
-/// Used by native-oauth mode: Rust orchestrates tool calls, the app-server
-/// only provides OAuth-authenticated LLM generation.
-pub fn run_simple_prompt(
-    prompt: &str,
-    on_progress: Option<CodexProgressFn>,
-) -> Result<String> {
-    // Test mock hook
-    if let Some(slot) = CODEX_MOCK.get() {
-        if let Ok(guard) = slot.lock() {
-            if let Some(mock_fn) = *guard {
-                let result = mock_fn(prompt)?;
-                return Ok(result.as_str().unwrap_or("").to_string());
-            }
-        }
-    }
-
-    // Spawn a dedicated app-server with NO MCP tools.
-    let mut client = AppServerClient::spawn_no_tools()?;
-    client.initialize()?;
-    if let Ok(model) = resolve_best_model(&mut client) {
-        client.best_model = Some(model);
-    }
-
-    let model = client.best_model.clone().unwrap_or_else(|| "gpt-5.4".to_string());
-    let id = client.send_request(
-        "thread/start",
-        json!({"model": model, "approvalPolicy": "never"}),
-    )?;
-    let resp = client.recv_response(id, |_, _| {})?;
-    let thread_id = resp
-        .get("thread")
-        .and_then(|t| t.get("id"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("codex_simple_no_thread_id"))?
-        .to_string();
-    client.active_thread_id = Some(thread_id.clone());
-
-    let turn_req_id = client.send_request(
-        "turn/start",
-        json!({
-            "threadId": thread_id,
-            "input": [{"type": "text", "text": prompt}],
-        }),
-    )?;
-
-    let mut agent_text = String::new();
-    let mut bytes_received = 0usize;
-    loop {
-        let msg = client.recv()?;
-        match msg {
-            JsonRpcMessage::Response { id, error, .. } if id == turn_req_id => {
-                if let Some(err) = error {
-                    return Err(map_rpc_error(&err));
-                }
-            }
-            JsonRpcMessage::Response { .. } => {}
-            JsonRpcMessage::Notification { ref method, ref params } => {
-                match method.as_str() {
-                    "item/agentMessage/delta" => {
-                        if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                            agent_text.push_str(delta);
-                            bytes_received += delta.len();
-                            if bytes_received % 800 < delta.len() {
-                                if let Some(ref cb) = on_progress {
-                                    let kb = bytes_received as f64 / 1024.0;
-                                    cb(bytes_received, 0, &format!("writing ({kb:.1}kB)\u{2026}"));
-                                }
-                            }
-                        }
-                    }
-                    "item/completed" => {
-                        if let Some("agentMessage") =
-                            params.get("item").and_then(|i| i.get("type")).and_then(|v| v.as_str())
-                        {
-                            if let Some(text) =
-                                params.get("item").and_then(|i| i.get("text")).and_then(|v| v.as_str())
-                            {
-                                if text.len() > agent_text.len() {
-                                    agent_text = text.to_string();
-                                }
-                            }
-                        }
-                    }
-                    "item/started" => {
-                        let item_type = params
-                            .get("item")
-                            .and_then(|i| i.get("type"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if let Some(ref cb) = on_progress {
-                            let label = match item_type {
-                                "reasoning" => "thinking\u{2026}".to_string(),
-                                _ => String::new(),
-                            };
-                            if !label.is_empty() {
-                                cb(bytes_received, 0, &label);
-                            }
-                        }
-                    }
-                    "turn/completed" => {
-                        let status = params
-                            .get("turn")
-                            .and_then(|t| t.get("status"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        if status == "failed" {
-                            let err = params
-                                .get("turn")
-                                .and_then(|t| t.get("error"))
-                                .cloned()
-                                .unwrap_or(json!({"message": "simple prompt turn failed"}));
-                            return Err(map_rpc_error(&err));
-                        }
-                        if status == "interrupted" {
-                            return Err(anyhow!("codex_child_killed:process was cancelled"));
-                        }
-                        break;
-                    }
-                    "thread/tokenUsage/updated" => {
-                        if let Some(ref cb) = on_progress {
-                            let total = params.pointer("/tokenUsage/total/totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let input = params.pointer("/tokenUsage/total/inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output = params.pointer("/tokenUsage/total/outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if total > 0 {
-                                cb(bytes_received, 0, &format!("tokens:{total}:{input}:{output}"));
-                            }
-                        }
-                    }
-                    "account/rateLimits/updated" => {
-                        if let Some(ref cb) = on_progress {
-                            let used_pct = params.pointer("/rateLimits/primary/usedPercent").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if used_pct > 0 {
-                                cb(bytes_received, 0, &format!("rate_limit:{used_pct}%"));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    crate::debug_log(&format!("codex simple_prompt: completed, {} chars", agent_text.len()));
-    Ok(agent_text)
-}
-
 /// Run a synthesis prompt with a dedicated app-server that only exposes
 /// the 4 synthesis tools (get_run_context, check_coverage, validate_synthesis,
 /// finalize_report). Prevents the model from re-analyzing individual lines.
@@ -1428,16 +1284,19 @@ pub fn run_synthesis_prompt(
     ];
     let mut client = AppServerClient::spawn_with_tools(Some(SYNTHESIS_TOOLS))?;
     client.initialize()?;
-    if let Ok(model) = resolve_best_model(&mut client) {
-        client.best_model = Some(model);
-    }
+    run_with_codex_model(&mut client, |client, model| {
+        run_synthesis_turn_with_model(client, model, prompt, &on_progress)
+    })
+}
 
-    let model = client.best_model.clone().unwrap_or_else(|| "gpt-5.4".to_string());
-    let id = client.send_request("thread/start", json!({"model": model, "approvalPolicy": "never"}))?;
-    let resp = client.recv_response(id, |_, _| {})?;
-    let thread_id = resp.get("thread").and_then(|t| t.get("id")).and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("codex_synthesis_no_thread_id"))?.to_string();
-    client.active_thread_id = Some(thread_id.clone());
+/// One synthesis turn with an explicit model (see `run_synthesis_prompt`).
+fn run_synthesis_turn_with_model(
+    client: &mut AppServerClient,
+    model: Option<&str>,
+    prompt: &str,
+    on_progress: &Option<CodexProgressFn>,
+) -> Result<Value> {
+    let thread_id = start_thread(client, model)?;
 
     let turn_req_id = client.send_request("turn/start", json!({
         "threadId": thread_id,
@@ -1449,7 +1308,11 @@ pub fn run_synthesis_prompt(
     loop {
         let msg = client.recv()?;
         match msg {
-            JsonRpcMessage::Response { id, .. } if id == turn_req_id => {}
+            JsonRpcMessage::Response { id, error, .. } if id == turn_req_id => {
+                if let Some(err) = error {
+                    return Err(map_rpc_error(&err));
+                }
+            }
             JsonRpcMessage::Response { .. } => {}
             JsonRpcMessage::Notification { ref method, ref params } => {
                 match method.as_str() {
@@ -2193,38 +2056,33 @@ mod tests {
     }
 
     #[test]
-    fn pick_model_prefers_codex_default_entry() {
-        // Real codex 0.179 model/list shape (2026-12-21).
+    fn codex_0179_catalog_with_stale_user_config_picks_default_gpt6() {
+        // Real codex 0.179 model/list payload + the prod user's config.toml
+        // (model = gpt-5.3-codex, migration → gpt-5.4), 2026-12-21. Neither
+        // configured model is in the new catalog, so isDefault must win.
         let resp = json!({"data": [
-            {"id": "gpt-6.2-astra", "hidden": false, "isDefault": false},
             {"id": "gpt-6.3-astra", "hidden": false, "isDefault": true},
+            {"id": "gpt-6.2-astra", "hidden": false, "isDefault": false},
+            {"id": "gpt-6.2-sol", "hidden": false, "isDefault": false},
+            {"id": "gpt-6.1-terra", "hidden": false, "isDefault": false},
+            {"id": "gpt-6-luna", "hidden": false, "isDefault": false},
             {"id": "gpt-5.6-luna", "hidden": false, "isDefault": false}
         ]});
-        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6.3-astra");
-    }
-
-    #[test]
-    fn pick_model_ignores_hidden_default() {
-        let resp = json!({"data": [
-            {"id": "gpt-7-secret", "hidden": true, "isDefault": true},
-            {"id": "gpt-5.6-luna", "isDefault": false},
-            {"id": "gpt-6.1-terra", "isDefault": false}
-        ]});
-        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6.1-terra");
-    }
-
-    #[test]
-    fn pick_model_heuristic_ranks_gpt6_above_gpt5() {
-        let resp = json!({"data": [
-            {"id": "gpt-5.6-luna"}, {"id": "o3-mini"},
-            {"id": "gpt-6-sol"}, {"id": "gpt-4.1"}
-        ]});
-        assert_eq!(pick_model_from_list(&resp).unwrap(), "gpt-6-sol");
-    }
-
-    #[test]
-    fn pick_model_empty_list_errors() {
-        assert!(pick_model_from_list(&json!({"data": []})).is_err());
+        let (catalog, _) = crate::llm_models::parse_catalog_page(&resp);
+        let prefs = crate::llm_models::ModelPreferences {
+            explicit: vec![],
+            configured: Some("gpt-5.3-codex".into()),
+            migrations: [("gpt-5.3-codex".to_string(), "gpt-5.4".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let ordered = crate::llm_models::order_candidates(&prefs, &catalog);
+        assert_eq!(ordered[0], "gpt-6.3-astra");
+        assert!(!ordered.iter().any(|m| m == "gpt-5.3-codex" || m == "gpt-5.4"));
+        // Heuristic fallback after the default: gpt-6.x ahead of gpt-5.x.
+        let luna5 = ordered.iter().position(|m| m == "gpt-5.6-luna").unwrap();
+        let terra6 = ordered.iter().position(|m| m == "gpt-6.1-terra").unwrap();
+        assert!(terra6 < luna5);
     }
 
     // ── Bundled codex path resolution (MAC-1) ────────────────────────

@@ -754,10 +754,7 @@ fn acquire_run_session_or_bail() -> Result<()> {
                 success.runs_this_week,
                 success.tier,
             ));
-            crate::alfred_api_client::set_active_run_session(
-                success.run_session_id,
-                success.expires_at,
-            );
+            crate::alfred_api_client::activate_run_session(&success);
             Ok(())
         }
         Ok(crate::alfred_api_client::RunStartOutcome::QuotaExhausted(info)) => {

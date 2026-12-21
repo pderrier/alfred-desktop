@@ -388,10 +388,150 @@ pub fn set_active_run_session(session_id: impl Into<String>, expires_at: u64) {
 /// the disk bridge file too, so the MCP subprocess stops reading a dead
 /// session.
 pub fn clear_active_run_session() {
+    // Retire any renewal keeper of the session being cleared.
+    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut slot) = session_slot().lock() {
         *slot = None;
     }
     remove_session_file();
+}
+
+// ── Run-session renewal (2026-12) ───────────────────────────────────
+//
+// `/run/start` sessions live `RUN_SESSION_TTL_SECS` (600 s) server-side and
+// there is no extend endpoint. A run longer than that used to lose every
+// collective-memory write after minute 10 (401 `run_session_invalid`) while
+// the run statistics still counted them as persisted. The main process now
+// keeps the session alive: shortly before `expires_at` it re-issues one via
+// `/run/start` and swaps it in (memory slot + bridge file, so the codex MCP
+// subprocess picks it up on its next write).
+//
+// A re-issue goes through the same quota as a run start, so it is only
+// done when it is free: on the paid tier (no cap). On the free tier a
+// re-issue would consume one of the user's weekly runs — the session is
+// left to expire and later writes fail (logged, counted as failed in the
+// run statistics). Lifting that needs a quota-neutral extend endpoint
+// server-side.
+
+/// Renew this long before the server-side expiry.
+const SESSION_RENEW_MARGIN_SECS: u64 = 90;
+/// Wait between renewal attempts after a failed `/run/start`.
+const SESSION_RENEW_RETRY: Duration = Duration::from_secs(30);
+
+/// Bumped by every session acquisition and clear: a keeper whose generation
+/// is no longer current stops.
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the renewal keeper needs from the outside world (injected so the
+/// policy is testable without a server or a clock).
+pub(crate) trait SessionRenewalHost {
+    fn now_secs(&self) -> u64;
+    fn sleep(&self, d: Duration);
+    /// The run that owns the session is still in progress.
+    fn still_current(&self) -> bool;
+    fn issue(&self) -> Result<RunStartOutcome>;
+    fn adopt(&self, session: &RunStartSuccess);
+}
+
+/// Whether re-issuing a session costs the user nothing (no run cap).
+fn renewal_is_free(tier: &str) -> bool {
+    tier == "paid"
+}
+
+/// Keep the session expiring at `expires_at` alive until the run ends:
+/// re-issue it `SESSION_RENEW_MARGIN_SECS` before expiry; on failure retry
+/// every `SESSION_RENEW_RETRY` until the session is gone. Returns how many
+/// sessions were adopted.
+pub(crate) fn keep_session_alive(mut expires_at: u64, host: &dyn SessionRenewalHost) -> u32 {
+    let mut renewed = 0;
+    let mut renew_at = expires_at.saturating_sub(SESSION_RENEW_MARGIN_SECS);
+    loop {
+        while host.still_current() && host.now_secs() < renew_at {
+            host.sleep(Duration::from_secs(1));
+        }
+        if !host.still_current() {
+            return renewed;
+        }
+        if host.now_secs() >= expires_at {
+            crate::debug_log(
+                "alfred-api: run session expired before it could be renewed — collective-memory writes will fail until the run ends",
+            );
+            return renewed;
+        }
+        match host.issue() {
+            Ok(RunStartOutcome::Ok(session)) => {
+                host.adopt(&session);
+                renewed += 1;
+                crate::debug_log(&format!(
+                    "alfred-api: run session renewed (#{renewed}) — expires_at={}",
+                    session.expires_at
+                ));
+                expires_at = session.expires_at;
+                renew_at = expires_at.saturating_sub(SESSION_RENEW_MARGIN_SECS);
+            }
+            Ok(RunStartOutcome::QuotaExhausted(info)) => {
+                crate::debug_log(&format!(
+                    "alfred-api: run session renewal refused (quota exhausted, limit={}) — session expires at {expires_at}",
+                    info.limit
+                ));
+                return renewed;
+            }
+            Err(e) => {
+                crate::debug_log(&format!("alfred-api: run session renewal failed: {e} — retrying"));
+                renew_at = host.now_secs() + SESSION_RENEW_RETRY.as_secs();
+            }
+        }
+    }
+}
+
+struct LiveRenewalHost {
+    generation: u64,
+}
+
+impl SessionRenewalHost for LiveRenewalHost {
+    fn now_secs(&self) -> u64 {
+        now_epoch_secs()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+    fn still_current(&self) -> bool {
+        SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == self.generation
+    }
+    fn issue(&self) -> Result<RunStartOutcome> {
+        start_run_session()
+    }
+    fn adopt(&self, session: &RunStartSuccess) {
+        // A run that ended while `/run/start` was in flight must not get its
+        // cleared slot refilled.
+        if self.still_current() {
+            set_active_run_session(session.run_session_id.clone(), session.expires_at);
+        }
+    }
+}
+
+/// Make `session` the active run session and keep it alive for the run
+/// (paid tier; see the section comment). Called once per run by
+/// `analysis_ops` after `/run/start` succeeded.
+pub fn activate_run_session(session: &RunStartSuccess) {
+    let generation = SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    set_active_run_session(session.run_session_id.clone(), session.expires_at);
+    if !renewal_is_free(&session.tier) {
+        crate::debug_log(&format!(
+            "alfred-api: run session valid until {} — not renewed on the {} tier (a re-issue would consume a run)",
+            session.expires_at, session.tier
+        ));
+        return;
+    }
+    let expires_at = session.expires_at;
+    let spawned = std::thread::Builder::new()
+        .name("run-session-keeper".into())
+        .spawn(move || {
+            keep_session_alive(expires_at, &LiveRenewalHost { generation });
+        });
+    if let Err(e) = spawned {
+        crate::debug_log(&format!("alfred-api: could not start the run-session keeper: {e}"));
+    }
 }
 
 /// Read the active run-session ID (cloned to avoid holding the lock
@@ -867,25 +1007,30 @@ fn api_get(path: &str, timeout: u64) -> Result<Value> {
     api_get_with_retry(&fetcher, &default_sleep)
 }
 
-/// Authenticated POST request to the API (fire-and-forget).
+/// Authenticated POST request to the API. Returns whether the server stored
+/// it (2xx).
 ///
-/// Stays fire-and-forget by contract (`-> ()`, never propagates to callers —
-/// the `persist_*` writes are best-effort enrichment, not a reason to fail a
-/// run). But the result is NO LONGER silently discarded: non-2xx statuses and
-/// transport errors are logged via `crate::debug_log`. This visibility is
+/// Never propagates an error — the `persist_*` writes are best-effort
+/// enrichment, not a reason to fail a run — but the outcome is reported
+/// (callers count only stored writes in the run statistics) and non-2xx
+/// statuses / transport errors are logged via `crate::debug_log`. This visibility is
 /// exactly what was missing for ~3 weeks — the codex MCP subprocess was
 /// 401'ing on every `persist_*` write (no `X-Run-Session`) and the
 /// `let _ = req.send_string(...)` swallowed it, so the desktop logged
 /// "persisted" while the server never stored anything.
-fn api_post(path: &str, body: &Value) {
-    let base = match api_url() { Some(u) => u, None => return };
+fn api_post(path: &str, body: &Value) -> bool {
+    let Some(base) = api_url() else { return false };
     let url = format!("{base}{path}");
     let req = apply_auth(ureq::post(&url), path)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(5));
     let outcome = req.send_string(&serde_json::to_string(body).unwrap_or_default());
-    if let Some(msg) = classify_post_outcome(path, outcome) {
-        crate::debug_log(&msg);
+    match classify_post_outcome(path, outcome) {
+        None => true,
+        Some(msg) => {
+            crate::debug_log(&msg);
+            false
+        }
     }
 }
 
@@ -1576,8 +1721,10 @@ pub(crate) fn classify_503_body(body: &Value) -> String {
 
 /// Persist shared insights (generic analysis) back to the API for other users.
 /// Optionally includes sector classification and sector analysis memo.
-pub fn persist_shared_insights(ticker: &str, isin: &str, insights: &Value, sector: Option<&str>, sector_analysis: Option<&str>) {
-    if !insights.is_object() || insights.as_object().map(|o| o.is_empty()).unwrap_or(true) { return; }
+/// Returns whether the server stored them (`false` when there was nothing to
+/// write).
+pub fn persist_shared_insights(ticker: &str, isin: &str, insights: &Value, sector: Option<&str>, sector_analysis: Option<&str>) -> bool {
+    if !insights.is_object() || insights.as_object().map(|o| o.is_empty()).unwrap_or(true) { return false; }
     let mut body = serde_json::json!({ "ticker": ticker, "isin": isin, "insights": insights });
     if let Some(s) = sector {
         body["sector"] = serde_json::json!(s);
@@ -1585,35 +1732,46 @@ pub fn persist_shared_insights(ticker: &str, isin: &str, insights: &Value, secto
     if let Some(sa) = sector_analysis {
         body["sector_analysis"] = serde_json::json!(sa);
     }
-    api_post("/api/insights", &body);
-    crate::debug_log(&format!("alfred-api: persisted shared insights for {ticker}"));
+    let stored = api_post("/api/insights", &body);
+    if stored {
+        crate::debug_log(&format!("alfred-api: persisted shared insights for {ticker}"));
+    }
+    stored
 }
 
 /// Persist LLM-extracted fundamental values back to the API cache.
-pub fn persist_extracted_fundamentals(ticker: &str, isin: &str, extracted: &Value) {
-    if !extracted.is_object() || extracted.as_object().map(|o| o.is_empty()).unwrap_or(true) { return; }
-    api_post("/api/market/extracted", &serde_json::json!({ "ticker": ticker, "isin": isin, "extracted_fundamentals": extracted }));
-    crate::debug_log(&format!("alfred-api: persisted extracted fundamentals for {ticker}"));
+/// Returns whether the server stored them.
+pub fn persist_extracted_fundamentals(ticker: &str, isin: &str, extracted: &Value) -> bool {
+    if !extracted.is_object() || extracted.as_object().map(|o| o.is_empty()).unwrap_or(true) { return false; }
+    let stored = api_post("/api/market/extracted", &serde_json::json!({ "ticker": ticker, "isin": isin, "extracted_fundamentals": extracted }));
+    if stored {
+        crate::debug_log(&format!("alfred-api: persisted extracted fundamentals for {ticker}"));
+    }
+    stored
 }
 
 /// Persist a deep news summary for a specific article URL to the API cache.
+/// Returns whether the server stored it.
 pub fn persist_deep_news_summary(
     ticker: &str, isin: &str,
     article_url: &str, title: &str, summary: &str,
     quality_score: u64, relevance: &str, staleness: &str,
-) {
-    if summary.is_empty() || article_url.is_empty() { return; }
-    api_post("/api/deep-news", &serde_json::json!({
+) -> bool {
+    if summary.is_empty() || article_url.is_empty() { return false; }
+    let stored = api_post("/api/deep-news", &serde_json::json!({
         "ticker": ticker, "isin": isin, "url": article_url, "title": title,
         "summary": summary, "quality_score": quality_score, "relevance": relevance, "staleness": staleness,
     }));
-    crate::debug_log(&format!("alfred-api: persisted deep news for {ticker}"));
+    if stored {
+        crate::debug_log(&format!("alfred-api: persisted deep news for {ticker}"));
+    }
+    stored
 }
 
-/// Ban a news URL as noise for a ticker.
-pub fn ban_deep_news_url(ticker: &str, isin: &str, article_url: &str, reason: &str) {
-    if article_url.is_empty() { return; }
-    api_post("/api/deep-news/ban", &serde_json::json!({ "ticker": ticker, "isin": isin, "url": article_url, "reason": reason }));
+/// Ban a news URL as noise for a ticker. Returns whether the server stored it.
+pub fn ban_deep_news_url(ticker: &str, isin: &str, article_url: &str, reason: &str) -> bool {
+    if article_url.is_empty() { return false; }
+    api_post("/api/deep-news/ban", &serde_json::json!({ "ticker": ticker, "isin": isin, "url": article_url, "reason": reason }))
 }
 
 // ── /run/start client (v0.4.0 P0-11) ─────────────────────────────────
@@ -2966,5 +3124,130 @@ mod tests {
             classify_503_body(&serde_json::json!({"error": "service_unavailable"})),
             "alfred_api_http_error:503",
         );
+    }
+
+    // ── Run-session renewal keeper ──────────────────────────────────────
+
+    /// Scripted `/run/start` + virtual clock: `sleep` advances the clock,
+    /// `issue` pops the next scripted outcome.
+    struct FakeRenewalHost {
+        now: std::cell::Cell<u64>,
+        stop_at: u64,
+        outcomes: std::cell::RefCell<Vec<Result<RunStartOutcome>>>,
+        issued_at: std::cell::RefCell<Vec<u64>>,
+        adopted: std::cell::RefCell<Vec<(String, u64)>>,
+    }
+
+    impl FakeRenewalHost {
+        fn new(stop_at: u64, outcomes: Vec<Result<RunStartOutcome>>) -> Self {
+            Self {
+                now: std::cell::Cell::new(0),
+                stop_at,
+                outcomes: std::cell::RefCell::new(outcomes.into_iter().rev().collect()),
+                issued_at: Default::default(),
+                adopted: Default::default(),
+            }
+        }
+    }
+
+    impl SessionRenewalHost for FakeRenewalHost {
+        fn now_secs(&self) -> u64 {
+            self.now.get()
+        }
+        fn sleep(&self, d: Duration) {
+            self.now.set(self.now.get() + d.as_secs().max(1));
+        }
+        fn still_current(&self) -> bool {
+            self.now.get() < self.stop_at
+        }
+        fn issue(&self) -> Result<RunStartOutcome> {
+            self.issued_at.borrow_mut().push(self.now.get());
+            self.outcomes.borrow_mut().pop().unwrap_or_else(|| Err(anyhow!("alfred_api_request_failed:script exhausted")))
+        }
+        fn adopt(&self, session: &RunStartSuccess) {
+            self.adopted.borrow_mut().push((session.run_session_id.clone(), session.expires_at));
+        }
+    }
+
+    fn issued(id: &str, expires_at: u64) -> Result<RunStartOutcome> {
+        Ok(RunStartOutcome::Ok(RunStartSuccess {
+            run_session_id: id.into(),
+            expires_at,
+            runs_this_week: 1,
+            limit: None,
+            tier: "paid".into(),
+        }))
+    }
+
+    #[test]
+    fn keeper_renews_before_each_expiry_until_the_run_ends() {
+        // Run lasts 1500 s: renew 90 s before each expiry (600 -> 510, 1110 -> 1020).
+        let host = FakeRenewalHost::new(1500, vec![issued("s2", 1110), issued("s3", 1710)]);
+        assert_eq!(keep_session_alive(600, &host), 2);
+        assert_eq!(*host.issued_at.borrow(), vec![510, 1020]);
+        assert_eq!(*host.adopted.borrow(), vec![("s2".to_string(), 1110), ("s3".to_string(), 1710)]);
+    }
+
+    #[test]
+    fn keeper_does_nothing_for_a_run_that_ends_before_the_renewal_point() {
+        let host = FakeRenewalHost::new(300, vec![issued("never", 1200)]);
+        assert_eq!(keep_session_alive(600, &host), 0);
+        assert!(host.issued_at.borrow().is_empty());
+    }
+
+    #[test]
+    fn keeper_retries_a_failed_renewal_then_adopts() {
+        let host = FakeRenewalHost::new(
+            1000,
+            vec![Err(anyhow!("alfred_api_request_failed:timeout")), issued("s2", 1140)],
+        );
+        assert_eq!(keep_session_alive(600, &host), 1);
+        assert_eq!(*host.issued_at.borrow(), vec![510, 540]);
+        assert_eq!(host.adopted.borrow()[0].0, "s2");
+    }
+
+    #[test]
+    fn keeper_gives_up_once_the_session_is_gone_or_quota_refuses() {
+        let failing = FakeRenewalHost::new(5000, Vec::new());
+        assert_eq!(keep_session_alive(600, &failing), 0);
+        assert_eq!(*failing.issued_at.borrow(), vec![510, 540, 570], "stops at expiry (600)");
+
+        let refused = FakeRenewalHost::new(
+            5000,
+            vec![Ok(RunStartOutcome::QuotaExhausted(QuotaExhaustedInfo {
+                retry_after: 60,
+                runs_this_week: 3,
+                limit: 3,
+                period: "rolling_7d".into(),
+            }))],
+        );
+        assert_eq!(keep_session_alive(600, &refused), 0);
+        assert_eq!(refused.issued_at.borrow().len(), 1);
+    }
+
+    #[test]
+    fn only_the_paid_tier_renews_for_free() {
+        assert!(renewal_is_free("paid"));
+        assert!(!renewal_is_free("free"), "a free-tier re-issue would consume a weekly run");
+        assert!(!renewal_is_free(""));
+    }
+
+    #[test]
+    fn clearing_the_session_retires_its_keeper() {
+        let _guard = run_session_test_lock();
+        redirect_session_bridge_to_temp_dir();
+        let generation = SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let host = LiveRenewalHost { generation };
+        assert!(host.still_current());
+        clear_active_run_session();
+        assert!(!host.still_current());
+        host.adopt(&RunStartSuccess {
+            run_session_id: "late".into(),
+            expires_at: u64::MAX,
+            runs_this_week: 1,
+            limit: None,
+            tier: "paid".into(),
+        });
+        assert!(active_run_session().is_none(), "a renewal landing after the run ended is dropped");
     }
 }

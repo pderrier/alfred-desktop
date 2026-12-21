@@ -76,6 +76,7 @@ mod run_state_cache;
 mod run_stats;
 mod runtime_settings;
 mod siwc;
+mod slot_gate;
 mod storage;
 mod storage_cleanup;
 mod updater;

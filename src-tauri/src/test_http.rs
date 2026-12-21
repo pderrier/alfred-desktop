@@ -45,17 +45,24 @@ pub struct MockResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// Extra response headers (e.g. `Retry-After`).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl MockResponse {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
-        Self { status, content_type: "application/json", body: body.to_string() }
+        Self { status, content_type: "application/json", body: body.to_string(), headers: Vec::new() }
+    }
+
+    pub fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_string()));
+        self
     }
 
     /// An SSE stream made of `data: <event>` blocks.
     pub fn sse(events: &[serde_json::Value]) -> Self {
         let body: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("message"))).collect();
-        Self { status: 200, content_type: "text/event-stream", body }
+        Self { status: 200, content_type: "text/event-stream", body, headers: Vec::new() }
     }
 }
 
@@ -138,9 +145,10 @@ fn serve_inner(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Recorded>>)
     // client returns always sees this request.
     log.lock().unwrap().push(rec);
     let mut out = stream;
+    let extra: String = resp.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let _ = write!(
         out,
-        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{}",
         resp.status,
         resp.content_type,
         resp.body.len(),

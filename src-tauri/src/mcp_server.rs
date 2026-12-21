@@ -348,14 +348,14 @@ pub(crate) fn count_covered_lines(run_state: &Value) -> usize {
 // to keep the coverage contract DRY — `tool_check_coverage` now delegates to
 // the shared helper.
 
-// ── Alfred API client (delegates to alfred_api_client with HMAC auth) ───────
+// ── Collective-memory writes ────────────────────────────────────────────────
 
-fn api_persist_extracted_fundamentals(ticker: &str, isin: &str, extracted: &Value) {
-    crate::alfred_api_client::persist_extracted_fundamentals(ticker, isin, extracted);
-}
-
-fn api_persist_shared_insights(ticker: &str, isin: &str, insights: &Value, sector: Option<&str>, sector_analysis: Option<&str>) {
-    crate::alfred_api_client::persist_shared_insights(ticker, isin, insights, sector, sector_analysis);
+/// Record the outcome of one collective-memory write (`stored` = the Alfred
+/// API accepted it) for the run statistics, which count only stored writes.
+fn record_memory_write(data_dir: &Path, run_id: &str, kind: &str, ticker: &str, stored: bool) {
+    if !run_id.is_empty() {
+        append_progress(data_dir, run_id, &crate::run_stats::memory_write_event(kind, ticker, stored));
+    }
 }
 
 // ── JSON-RPC 2.0 helpers ────────────────────────────────────────────────────
@@ -1120,10 +1120,15 @@ fn build_collection_quality(
 ///   - Hard (rejects + retries up to `MAX_VALIDATION_RETRIES`):
 ///       `synthese_too_short` — under 80 chars
 ///       `invalid_conviction` — not in {faible, moderee, forte}
-///       `invalid_signal`     — not in the 7-signal enum
+///       `invalid_signal`     — not in the line kind's signal set
+///                              (`llm_prompts::line_signals`: held enum for
+///                              `position:`, verdict enum for `watchlist:`)
 ///       `invalid_line_id_format` — missing or no `:` separator
 ///       `invalid_target_weight_pct` — present, non-null, outside `[0, 100]`
 ///   - Soft (stored, surfaced in `warnings`):
+///       `verdict_validation_mismatch` — watchlist line whose
+///                              `verdict_validation` is missing or does not
+///                              match its signal
 ///       `analyse_technique_empty` / `analyse_fondamentale_empty` / `analyse_sentiment_empty`
 ///       `raisons_principales_insufficient` — under 2 entries
 ///       `action_recommandee_empty`
@@ -1147,18 +1152,25 @@ pub(crate) fn classify_recommendation_issues(rec: &Value) -> (Vec<String>, Vec<S
         hard_issues.push("invalid_conviction".to_string());
     }
 
-    let signal = as_text(rec.get("signal")).to_ascii_uppercase();
-    let valid_signals = [
-        "ACHAT_FORT", "ACHAT", "RENFORCEMENT", "CONSERVER",
-        "ALLEGEMENT", "VENTE", "SURVEILLANCE",
-    ];
-    if !valid_signals.contains(&signal.as_str()) {
-        hard_issues.push("invalid_signal".to_string());
-    }
-
     let line_id = as_text(rec.get("line_id"));
     if line_id.is_empty() || !line_id.contains(':') {
         hard_issues.push("invalid_line_id_format".to_string());
+    }
+
+    // The signal vocabulary depends on the line kind: a watchlist proposal
+    // carries a verdict (ENTRER…ECARTER), a held position a held signal —
+    // the same sets the line prompts render (`llm_prompts::line_signals`).
+    let is_watchlist = crate::llm_prompts::is_watchlist_line_id(&line_id);
+    let signal = as_text(rec.get("signal")).to_ascii_uppercase();
+    if !crate::llm_prompts::line_signals(is_watchlist).contains(&signal.as_str()) {
+        hard_issues.push("invalid_signal".to_string());
+    }
+    if is_watchlist {
+        let expected = crate::llm_prompts::watchlist_verdict_for_signal(&signal);
+        let verdict = as_text(rec.get("verdict_validation")).to_ascii_lowercase();
+        if expected.is_some() && expected != Some(verdict.as_str()) {
+            warnings.push("verdict_validation_mismatch".to_string());
+        }
     }
 
     // P1-61 — target_weight_pct range validation.
@@ -1223,7 +1235,6 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
     }
 
     let line_id = as_text(rec.get("line_id"));
-    let _is_watchlist = line_id.starts_with("watchlist:");
 
     // Track validation attempts per line — accept with warnings after max retries
     static ATTEMPT_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::OnceLock::new();
@@ -1637,9 +1648,10 @@ fn tool_persist_extracted_fundamentals(data_dir: &Path, params: &Value) -> Resul
         }));
     }
 
-    api_persist_extracted_fundamentals(&ticker, &isin, &fundamentals);
+    let stored = crate::alfred_api_client::persist_extracted_fundamentals(&ticker, &isin, &fundamentals);
+    record_memory_write(data_dir, &run_id, "fundamentals", &ticker, stored);
 
-    Ok(json!({ "ok": true }))
+    Ok(json!({ "ok": true, "stored": stored }))
 }
 
 fn tool_persist_shared_insights(data_dir: &Path, params: &Value) -> Result<Value> {
@@ -1660,9 +1672,10 @@ fn tool_persist_shared_insights(data_dir: &Path, params: &Value) -> Result<Value
     // Extract optional sector fields from params
     let sector = params.get("sector").and_then(|v| v.as_str());
     let sector_analysis = params.get("sector_analysis").and_then(|v| v.as_str());
-    api_persist_shared_insights(&ticker, &isin, &insights, sector, sector_analysis);
+    let stored = crate::alfred_api_client::persist_shared_insights(&ticker, &isin, &insights, sector, sector_analysis);
+    record_memory_write(data_dir, &run_id, "insights", &ticker, stored);
 
-    Ok(json!({ "ok": true }))
+    Ok(json!({ "ok": true, "stored": stored }))
 }
 
 fn tool_persist_deep_news(data_dir: &Path, arguments: &Value) -> Result<Value> {
@@ -1687,13 +1700,14 @@ fn tool_persist_deep_news(data_dir: &Path, arguments: &Value) -> Result<Value> {
         }));
     }
 
-    crate::alfred_api_client::persist_deep_news_summary(
+    let stored = crate::alfred_api_client::persist_deep_news_summary(
         &ticker, &isin, &url, &title, &summary,
         quality_score,
         if relevance.is_empty() { "medium" } else { &relevance },
         if staleness.is_empty() { "recent" } else { &staleness },
     );
-    Ok(json!({ "ok": true }))
+    record_memory_write(data_dir, &run_id, "deep_news", &ticker, stored);
+    Ok(json!({ "ok": true, "stored": stored }))
 }
 
 fn tool_ban_deep_news(data_dir: &Path, arguments: &Value) -> Result<Value> {
@@ -1716,8 +1730,9 @@ fn tool_ban_deep_news(data_dir: &Path, arguments: &Value) -> Result<Value> {
         }));
     }
 
-    crate::alfred_api_client::ban_deep_news_url(&ticker, &isin, &url, ban_reason);
-    Ok(json!({ "ok": true }))
+    let stored = crate::alfred_api_client::ban_deep_news_url(&ticker, &isin, &url, ban_reason);
+    record_memory_write(data_dir, &run_id, "deep_news_ban", &ticker, stored);
+    Ok(json!({ "ok": true, "stored": stored }))
 }
 
 // ── Tool dispatch ───────────────────────────────────────────────────────────

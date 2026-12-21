@@ -554,7 +554,7 @@ fn run_native_line_analysis(
     line_type: &str,
     line_data: &Value,
     data_dir: &std::path::Path,
-    mut on_progress: Option<crate::llm_backend::ProgressFn>,
+    on_progress: Option<crate::llm_backend::SharedProgressFn>,
 ) -> Result<()> {
     let prompt = build_native_line_prompt(run_id, ticker, nom, line_type, line_data);
     let timeout_ms = 180_000u64;
@@ -576,10 +576,15 @@ fn run_native_line_analysis(
             )
         };
 
-        // Call LLM — model returns JSON (+ optional web search)
-        // Progress callback only on first attempt
-        let cb = if attempt == 0 { on_progress.take() } else { None };
-        let result = crate::llm_backend::run_prompt(&retry_prompt, timeout_ms, cb)?;
+        // Call LLM — model returns JSON (+ optional hosted web search, no
+        // function tool: validation and persistence happen here, in Rust).
+        // Every attempt reports progress + telemetry, so retries are counted.
+        let result = crate::llm_backend::run_prompt_scoped(
+            &retry_prompt,
+            timeout_ms,
+            on_progress.as_ref().map(crate::llm_backend::forward_progress),
+            crate::llm_backend::ToolScope::WebSearchOnly,
+        )?;
 
         // Extract JSON from response
         let rec = match extract_recommendation_json(&result) {
@@ -2433,12 +2438,47 @@ fn codex_line_isin_and_news(state: &Value, ticker: &str) -> (String, Value) {
     (isin, news)
 }
 
+/// Per-line-kind schema rules of the codex batch prompt: one block per line
+/// kind present in the batch (held positions, watchlist proposals), rendered
+/// from the same `LineSchemaFrame` as the native and repair line builders so
+/// the signal vocabulary is identical across engines (parity contract).
+fn batch_line_kind_rules(tickers: &[(String, String, String)]) -> String {
+    let has = |watchlist: bool| tickers.iter().any(|(_, _, lt)| (lt == "watchlist") == watchlist);
+    let mut blocks = Vec::new();
+    for (watchlist, title) in [
+        (false, "Lignes detenues (line_id \"position:...\")"),
+        (true, "Lignes watchlist (line_id \"watchlist:...\") : propositions NON detenues"),
+    ] {
+        if !has(watchlist) {
+            continue;
+        }
+        let frame = crate::llm_prompts::LineSchemaFrame::for_line(watchlist);
+        let mut rules = vec![format!("{title} :")];
+        if !frame.framing_intro.is_empty() {
+            rules.push(format!("   {}", frame.framing_intro));
+        }
+        rules.push(format!("   - signal: {}", frame.signal_enum.replace('|', " | ")));
+        if watchlist {
+            rules.push(format!(
+                "   - verdict_validation: {}",
+                crate::llm_prompts::WATCHLIST_VERDICT_VALIDATION_ENUM.replace('|', " | ")
+            ));
+            rules.push(format!("   - {}", frame.verdict_coherence_rule));
+        }
+        rules.push(format!("   - {}", frame.action_rule_line));
+        rules.push(format!("   - {}", frame.insufficient_data_rule));
+        blocks.push(rules.join("\n"));
+    }
+    blocks.join("\n\n")
+}
+
 fn build_batch_prompt(run_id: &str, tickers: &[(String, String, String)]) -> String {
     let lines_list = tickers
         .iter()
         .map(|(t, n, lt)| format!("  - {lt}:{t} ({n})"))
         .collect::<Vec<_>>()
         .join("\n");
+    let line_kind_rules = batch_line_kind_rules(tickers);
 
     format!(
         r#"Tu es Alfred, un conseiller financier bienveillant. Analyse ces {count} lignes pour le run "{run_id}".
@@ -2451,14 +2491,14 @@ Pour CHAQUE ligne ci-dessus :
 2. Analyse et produis un JSON de recommandation avec :
    - line_id: "type:ticker" (ex: "position:MC")
    - ticker, type, nom
-   - signal: ACHAT_FORT | ACHAT | RENFORCEMENT | CONSERVER | ALLEGEMENT | VENTE | SURVEILLANCE
+   - signal (+ verdict_validation pour une ligne watchlist) : selon le type de ligne, voir "Vocabulaire par type de ligne"
    - conviction: faible | moderee | forte
    - synthese: minimum 150 caracteres (explique comme a un ami)
    - memory_narrative: 4-8 phrases, narratif historique qui relie les runs precedents, les nouveaux signaux, et l'historique des operations (transactions/orders)
    - analyse_technique, analyse_fondamentale, analyse_sentiment
    - raisons_principales: 3-5 raisons (array)
    - risques, catalyseurs, badges_keywords: arrays
-   - action_recommandee: instruction CHIFFREE (nb titres, montant €, prix)
+   - action_recommandee: selon le type de ligne, voir "Vocabulaire par type de ligne"
    - deep_news_summary: synthese 100-500 chars des actualites cles (OBLIGATOIRE si news disponibles)
    - deep_news_memory_summary: memoire evolutive 140-700 chars (OBLIGATOIRE) qui integre memoire precedente + nouveaux insights, sans duplication mot-a-mot
    - deep_news_quality_score: 0-100 (recence 0-35 + pertinence 0-35 + diversite 0-20 + utilite 0-10)
@@ -2478,6 +2518,9 @@ Pour CHAQUE ligne ci-dessus :
 7. Si fondamentaux manquants trouves, appelle `persist_extracted_fundamentals`.
 8. Appelle `persist_shared_insights` avec tes analyses generiques.
 
+Vocabulaire par type de ligne :
+{line_kind_rules}
+
 Regles :
 - Analyse CHAQUE ligne. Ne saute aucune.
 - Toujours appeler validate_recommendation — ne presume pas que ton output est valide.
@@ -2489,6 +2532,7 @@ Regles :
         count = tickers.len(),
         run_id = run_id,
         lines_list = lines_list,
+        line_kind_rules = line_kind_rules,
     )
 }
 
@@ -2760,6 +2804,31 @@ fn is_batch_noise_label(label: &str) -> bool {
     label.starts_with("writing (") || label.starts_with("round ") || label.starts_with('\u{2026}')
 }
 
+/// Progress callback of one native LLM call made for `line` (a ticker, or
+/// `run_stats::SYNTHESIS_LINE`): telemetry labels become per-line
+/// `token_usage` / `llm_retry` events, human labels the line's progress
+/// (`status`). Shared across the call's validation retries so every attempt
+/// is measured.
+fn native_progress_callback(
+    data_dir: &std::path::Path,
+    run_id: &str,
+    line: &str,
+    status: &'static str,
+) -> crate::llm_backend::SharedProgressFn {
+    let (data_dir, run_id, line) = (data_dir.to_path_buf(), run_id.to_string(), line.to_string());
+    std::sync::Arc::new(move |_bytes, _lines, label| {
+        if crate::llm_backend::is_telemetry_label(label) {
+            crate::run_stats::append_line_telemetry_event(&data_dir, &run_id, &line, label, "native");
+            return;
+        }
+        if !line.is_empty() && !is_batch_noise_label(label) {
+            crate::mcp_progress_relay::write_progress_event(
+                &data_dir, &run_id, &line, status, &label.replace('\u{2026}', "..."),
+            );
+        }
+    })
+}
+
 /// Per-attempt LLM timeout for a batch of `lines` lines.
 fn batch_attempt_timeout_ms(lines: usize) -> u64 {
     180_000 + lines as u64 * 30_000
@@ -2827,6 +2896,11 @@ pub struct McpBatchDispatchQueue {
     next_batch_id: usize,
     completed_tickers: Vec<String>,
     relay_stop_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Bounds the native per-line LLM calls in flight across every batch of
+    /// this pass (`line_analysis_concurrency`). Batches are dispatched as soon
+    /// as they fill, so without it a 35-line portfolio sent 35 requests at
+    /// once (ChatGPT-plan 429s).
+    line_gate: std::sync::Arc<crate::slot_gate::SlotGate>,
 }
 
 impl McpBatchDispatchQueue {
@@ -2851,6 +2925,9 @@ impl McpBatchDispatchQueue {
             next_batch_id: 0,
             completed_tickers: completed,
             relay_stop_flags: Vec::new(),
+            line_gate: std::sync::Arc::new(crate::slot_gate::SlotGate::new(
+                crate::llm_backend::line_analysis_concurrency(),
+            )),
         }
     }
 
@@ -3042,6 +3119,7 @@ impl McpBatchDispatchQueue {
         let progress_data_dir = data_dir.clone();
         let progress_tickers = batch_tickers.clone();
         let budget = batch_wait_budget(batch_tickers.len());
+        let line_gate = self.line_gate.clone();
 
         self.spawn_batch(batch_tickers.clone(), budget, move || {
             if is_native {
@@ -3083,30 +3161,21 @@ impl McpBatchDispatchQueue {
                     (ticker.clone(), nom.clone(), line_type.clone(), line_data)
                 }).collect();
 
-                // Spawn one thread per line
+                // One thread per line; at most `line_analysis_concurrency`
+                // of them (across all batches) call the LLM at a time.
                 let handles: Vec<_> = line_data_vec.into_iter().map(|(ticker, nom, line_type, line_data)| {
                     let rid = progress_run_id.clone();
                     let pdd = dd.clone();
                     let tk = ticker.clone();
+                    let gate = line_gate.clone();
 
                     thread::spawn(move || {
-                        let prid = rid.clone();
-                        let pdd2 = pdd.clone();
-                        let tk2 = tk.clone();
-
-                        let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-                            if crate::llm_backend::is_telemetry_label(label) {
-                                crate::run_stats::append_telemetry_event(&pdd2, &prid, label, "native");
-                                return;
-                            }
-                            if !tk2.is_empty() && !is_batch_noise_label(label) {
-                                crate::mcp_progress_relay::write_progress_event(
-                                    &pdd2, &prid, &tk2, "analyzing", &label.replace('\u{2026}', "..."),
-                                );
-                            }
-                        }));
-
-                        match run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, progress_cb) {
+                        let _slot = gate.acquire();
+                        if crate::analysis_ops::is_any_operation_cancelled_for_run(&rid) {
+                            return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
+                        }
+                        let progress_cb = native_progress_callback(&pdd, &rid, &tk, "analyzing");
+                        match run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, Some(progress_cb)) {
                             Ok(()) => Ok(tk.clone()),
                             Err(e) => {
                                 eprintln!("[mcp-native] line {tk} failed: {e}");
@@ -3599,6 +3668,12 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
 
     const MAX_RETRIES: u32 = 2;
     let mut last_issues: Vec<String> = Vec::new();
+    let progress = native_progress_callback(
+        dd,
+        run_id,
+        crate::run_stats::SYNTHESIS_LINE,
+        "generating",
+    );
 
     for attempt in 0..=MAX_RETRIES {
         let retry_prompt = if attempt == 0 {
@@ -3613,21 +3688,12 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
             )
         };
 
-        let prid = run_id.to_string();
-        let pdd = std::path::PathBuf::from(data_dir);
-        let cb: Option<crate::llm_backend::ProgressFn> = if attempt == 0 {
-            Some(Box::new(move |_bytes, _lines, label| {
-                if !is_batch_noise_label(label) {
-                    crate::mcp_progress_relay::write_progress_event(
-                        &pdd, &prid, "__synthesis__", "generating", &label.replace('\u{2026}', "..."),
-                    );
-                }
-            }))
-        } else {
-            None
-        };
-
-        let result = crate::llm_backend::run_prompt(&retry_prompt, 300_000, cb)?;
+        let result = crate::llm_backend::run_prompt_scoped(
+            &retry_prompt,
+            300_000,
+            Some(crate::llm_backend::forward_progress(&progress)),
+            crate::llm_backend::ToolScope::WebSearchOnly,
+        )?;
 
         // Extract synthesis JSON
         let draft = if result.get("synthese_marche").is_some() {
@@ -4243,5 +4309,108 @@ mod tests {
         });
         assert_eq!(join_all_within(q, std::time::Duration::from_secs(10)), Ok(Vec::new()));
         assert_eq!(take_run_fatal_llm_error(&transient_run), None);
+    }
+
+    // ── Signal vocabulary parity (watchlist verdict frame) ──────────────
+    //
+    // Per line kind, the signal set rendered by the native line prompt, the
+    // codex batch prompt and the shared `LineSchemaFrame` (codex MCP + repair
+    // builders) must be exactly the set `validate_recommendation` accepts —
+    // a watchlist verdict the prompt asks for and the validator rejected cost
+    // two retries per watchlist line on every native run.
+
+    /// The `|`-separated values after the first `signal:` occurrence in
+    /// `prompt` (up to the end of that line).
+    fn signal_set_in(prompt: &str) -> Vec<String> {
+        let line = prompt
+            .lines()
+            .find(|l| l.trim_start().starts_with("- signal:"))
+            .unwrap_or_else(|| panic!("no signal line in prompt:\n{prompt}"));
+        line.split_once("signal:")
+            .unwrap()
+            .1
+            .split('|')
+            .map(|v| v.trim().to_string())
+            .collect()
+    }
+
+    fn rec_with_signal(line_id: &str, signal: &str) -> Value {
+        let verdict = crate::llm_prompts::watchlist_verdict_for_signal(signal).unwrap_or("");
+        json!({
+            "line_id": line_id,
+            "signal": signal,
+            "verdict_validation": verdict,
+            "conviction": "moderee",
+            "synthese": "x".repeat(120),
+            "analyse_technique": "t", "analyse_fondamentale": "f", "analyse_sentiment": "s",
+            "raisons_principales": ["a", "b"],
+            "action_recommandee": "plan",
+            "deep_news_summary": "n",
+        })
+    }
+
+    #[test]
+    fn signal_sets_are_identical_across_prompts_and_validator_per_line_kind() {
+        use crate::llm_prompts::{line_signals, LineSchemaFrame};
+        for (line_type, watchlist) in [("position", false), ("watchlist", true)] {
+            let expected: Vec<String> = line_signals(watchlist).iter().map(|s| s.to_string()).collect();
+            let other: Vec<&str> = line_signals(!watchlist).to_vec();
+
+            let frame: Vec<String> = LineSchemaFrame::for_line(watchlist)
+                .signal_enum
+                .split('|')
+                .map(str::to_string)
+                .collect();
+            assert_eq!(frame, expected, "{line_type}: LineSchemaFrame (codex MCP + repair builders)");
+
+            let native = build_native_line_prompt("r", "MC", "LVMH", line_type, &json!({}));
+            assert_eq!(signal_set_in(&native), expected, "{line_type}: native line prompt");
+
+            let batch = build_batch_prompt(
+                "r",
+                &[("MC".to_string(), "LVMH".to_string(), line_type.to_string())],
+            );
+            let rules = batch.split("Vocabulaire par type de ligne :").nth(1).expect("rules section");
+            assert_eq!(signal_set_in(rules), expected, "{line_type}: codex batch prompt");
+
+            let line_id = format!("{line_type}:MC");
+            for signal in &expected {
+                let (hard, soft) = crate::mcp_server::classify_recommendation_issues(&rec_with_signal(&line_id, signal));
+                assert!(hard.is_empty(), "{line_id} {signal} must validate: {hard:?}");
+                assert!(!soft.contains(&"verdict_validation_mismatch".to_string()), "{line_id} {signal}: {soft:?}");
+            }
+            for signal in other {
+                let (hard, _) = crate::mcp_server::classify_recommendation_issues(&rec_with_signal(&line_id, signal));
+                assert_eq!(hard, vec!["invalid_signal".to_string()], "{line_id} must reject {signal}");
+            }
+        }
+    }
+
+    #[test]
+    fn watchlist_verdict_mismatch_is_a_soft_warning_only() {
+        let mut rec = rec_with_signal("watchlist:ASML", "SURVEILLER");
+        rec["verdict_validation"] = json!("valide");
+        let (hard, soft) = crate::mcp_server::classify_recommendation_issues(&rec);
+        assert!(hard.is_empty(), "{hard:?}");
+        assert!(soft.contains(&"verdict_validation_mismatch".to_string()));
+    }
+
+    #[test]
+    fn codex_batch_prompt_renders_only_the_line_kinds_present() {
+        let held = build_batch_prompt("r", &[("MC".into(), "LVMH".into(), "position".into())]);
+        assert!(!held.contains("ENTRER"), "no watchlist frame for a held-only batch");
+        assert!(!held.contains("verdict_validation:"));
+
+        let mixed = build_batch_prompt(
+            "r",
+            &[
+                ("MC".into(), "LVMH".into(), "position".into()),
+                ("ASML".into(), "ASML".into(), "watchlist".into()),
+            ],
+        );
+        assert!(mixed.contains(crate::llm_prompts::WATCHLIST_FRAMING_INTRO));
+        assert!(mixed.contains("ENTRER | ACHAT_SUR_REPLI | SURVEILLER | ECARTER"));
+        assert!(mixed.contains("ACHAT_FORT | ACHAT | RENFORCEMENT"));
+        assert!(mixed.contains("verdict_validation: valide | a_surveiller | ecartee"));
     }
 }

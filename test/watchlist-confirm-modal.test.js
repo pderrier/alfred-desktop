@@ -19,6 +19,13 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const MODAL_SRC = readFileSync(
+  fileURLToPath(new URL("../src/desktop-shell/app-watchlist-confirm-modal.js", import.meta.url)),
+  "utf8",
+);
 
 // ── Replicated pure logic from app-watchlist-confirm-modal.js ───────
 
@@ -36,10 +43,10 @@ function parseAddedTickers(raw) {
 
 function buildConfirmPayload({ runId, account, checklist, added, feedback }) {
   return {
-    run_id: String(runId || ""),
+    runId: String(runId || ""),
     account: String(account || ""),
-    confirmed_items: Array.isArray(checklist) ? checklist : [],
-    added_tickers: Array.isArray(added) ? added : [],
+    confirmedItems: Array.isArray(checklist) ? checklist : [],
+    addedTickers: Array.isArray(added) ? added : [],
     feedback: typeof feedback === "string" ? feedback : "",
   };
 }
@@ -88,9 +95,19 @@ test("parseAddedTickers returns [] for empty/blank/nullish input", () => {
   assert.deepEqual(parseAddedTickers(undefined), []);
 });
 
+// ── Replica drift guard ─────────────────────────────────────────────
+
+test("replicated pure functions are byte-identical to the modal source", () => {
+  // A stale replica let the snake_case payload bug pass this suite: the copy
+  // pinned the wrong shape. Fail as soon as source and replica diverge.
+  for (const fn of [parseAddedTickers, buildConfirmPayload]) {
+    assert.ok(MODAL_SRC.includes(fn.toString()), `${fn.name} replica differs from app-watchlist-confirm-modal.js`);
+  }
+});
+
 // ── buildConfirmPayload ─────────────────────────────────────────────
 
-test("buildConfirmPayload assembles the exact RPC argument shape", () => {
+test("buildConfirmPayload assembles the exact RPC argument shape (Tauri camelCase keys)", () => {
   const payload = buildConfirmPayload({
     runId: "run-123",
     account: "PEA",
@@ -99,10 +116,10 @@ test("buildConfirmPayload assembles the exact RPC argument shape", () => {
     feedback: "ETF only",
   });
   assert.deepEqual(payload, {
-    run_id: "run-123",
+    runId: "run-123",
     account: "PEA",
-    confirmed_items: [{ ticker: "MC", nom: "LVMH", isin: "FR0000121014" }],
-    added_tickers: [{ ticker: "AAPL" }],
+    confirmedItems: [{ ticker: "MC", nom: "LVMH", isin: "FR0000121014" }],
+    addedTickers: [{ ticker: "AAPL" }],
     feedback: "ETF only",
   });
 });
@@ -110,10 +127,10 @@ test("buildConfirmPayload assembles the exact RPC argument shape", () => {
 test("buildConfirmPayload coerces missing fields to safe defaults", () => {
   const payload = buildConfirmPayload({});
   assert.deepEqual(payload, {
-    run_id: "",
+    runId: "",
     account: "",
-    confirmed_items: [],
-    added_tickers: [],
+    confirmedItems: [],
+    addedTickers: [],
     feedback: "",
   });
 });
@@ -126,8 +143,8 @@ test("buildConfirmPayload normalises non-array checklist/added to []", () => {
     added: "nope",
     feedback: 42,
   });
-  assert.deepEqual(payload.confirmed_items, []);
-  assert.deepEqual(payload.added_tickers, []);
+  assert.deepEqual(payload.confirmedItems, []);
+  assert.deepEqual(payload.addedTickers, []);
   // feedback only kept when it's actually a string.
   assert.equal(payload.feedback, "");
 });

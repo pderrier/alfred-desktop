@@ -25,6 +25,7 @@
  */
 
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
+import { logInvokeFailure } from "/desktop-shell/debug-log.js";
 
 const tauriInvoke = () => window?.__TAURI__?.core?.invoke;
 
@@ -270,13 +271,17 @@ function parseAddedTickers(raw) {
 /**
  * Pure shape builder for the `watchlist_confirm_local` RPC arguments. Extracted
  * so the payload contract is testable without driving the live DOM.
+ *
+ * Keys are the camelCase form of the Rust command's parameter names
+ * (`run_id` → `runId`, …): Tauri v2 rejects snake_case keys before the command
+ * runs. Pinned by test/tauri-invoke-args-contract.test.js.
  */
 function buildConfirmPayload({ runId, account, checklist, added, feedback }) {
   return {
-    run_id: String(runId || ""),
+    runId: String(runId || ""),
     account: String(account || ""),
-    confirmed_items: Array.isArray(checklist) ? checklist : [],
-    added_tickers: Array.isArray(added) ? added : [],
+    confirmedItems: Array.isArray(checklist) ? checklist : [],
+    addedTickers: Array.isArray(added) ? added : [],
     feedback: typeof feedback === "string" ? feedback : "",
   };
 }
@@ -292,11 +297,15 @@ function buildConfirmPayload({ runId, account, checklist, added, feedback }) {
  */
 async function callWatchlistConfirm(args) {
   const inv = tauriInvoke();
-  if (!inv) return false;
+  if (!inv) {
+    logInvokeFailure("watchlist_confirm_local", "tauri_bridge_unavailable");
+    return false;
+  }
   try {
     await inv("watchlist_confirm_local", args);
     return true;
-  } catch {
+  } catch (error) {
+    logInvokeFailure("watchlist_confirm_local", error);
     return false;
   }
 }

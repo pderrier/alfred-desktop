@@ -872,6 +872,14 @@ export function initBootstrap(deps) {
         if (splashApikeyHint) splashApikeyHint.textContent = "";
 
         try {
+          // Validating an API key is an explicit switch to the API key: while
+          // a ChatGPT sign-in is selected it stays authoritative for the
+          // native backend, so sign out of it first (revokes the session).
+          if (chatgptSelected) {
+            await bridge.chatgptLogout();
+            chatgptSelected = false;
+            showToast(CHATGPT_COPY.logoutDone);
+          }
           // Save backend + key to settings, then validate.
           // Manual user action — clear BOTH auto-fallback flags so we don't
           // try to auto-restore on the next launch.

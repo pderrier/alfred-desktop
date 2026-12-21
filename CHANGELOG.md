@@ -8,7 +8,9 @@
 
 - **Codex connection restored.** The newer Codex runtime shipped in v0.4.16 rejected a setting Alfred used to start it, so the app reported OpenAI as disconnected even though you were signed in. Alfred now uses the current setting.
 - **Analyses can use their tools again.** The newer Codex runtime needs a companion program to run Alfred's tools, and v0.4.16 did not include it. It is now bundled, and the build fails if it is ever missing.
-- **Uses your account's default model.** Alfred now picks the model your Codex account marks as default, and recognises newer GPT versions (such as GPT-6) instead of preferring an older GPT-5 model.
+- **Uses a model your account can actually run.** Alfred now follows the model set in your Codex configuration, then the one your account marks as default, and recognises newer GPT versions (such as GPT-6). If OpenAI refuses a model, Alfred switches to the next available one automatically.
+- **No more analysis stuck on "Analysis running".** An analysis could freeze for good just before the final synthesis, and the Stop button could not interrupt it. Runs now always end, and Stop works at every stage.
+- **Clear failure instead of endless retries.** When no usable model is available, the analysis stops right away with an explicit message instead of retrying every line.
 
 ### Compatibility
 

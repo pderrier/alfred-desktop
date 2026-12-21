@@ -112,6 +112,11 @@ async function check(page, errors, name, selector) {
 
 for (const theme of ["light", "dark"]) {
   const { page, errors } = await openApp(theme, 1440, 1000);
+  // Home, then the settings panel (pre-0.5 surfaces re-skinned on the tokens).
+  await shot(page, `00-home-${theme}`);
+  await page.click("#gear-btn");
+  await shot(page, `08-settings-${theme}`);
+  await page.click("#gear-close-btn");
   // Result view of the account.
   await page.click(`[data-account="${FIXTURE.account}"]`);
   await page.waitForSelector("#positions-list .prow");

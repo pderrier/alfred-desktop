@@ -1011,7 +1011,8 @@ async function refreshDashboardInner() {
   // New layout renders
   renderSidebar(latestDashboardPayload);
   // During active run, positions are managed by push events — don't overwrite with stale disk data
-  if (!activeRunRefresh && showsLatestRun && snapshot.latest_run) {
+  // Nothing selected yet (startup): the home stays on screen.
+  if (!activeRunRefresh && showsLatestRun && snapshot.latest_run && getSelectedAccount()) {
     renderMainPanel(latestReportModel, latestDashboardPayload);
   }
   renderStatusPill(null, latestFinarySessionPayload, snapshot.latest_run_summary || null);

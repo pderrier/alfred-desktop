@@ -217,7 +217,8 @@ body {
 }
 .splash-backend-options {
   display: flex;
-  gap: 0.8rem;
+  flex-direction: column;
+  gap: 0.25rem;
 }
 .splash-backend-option {
   display: flex;
@@ -230,6 +231,46 @@ body {
 .splash-backend-option input[type="radio"] {
   accent-color: #2f8f5d;
 }
+.splash-llm-section {
+  margin: 0.2rem 0 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.75);
+}
+.splash-llm-note {
+  margin: 0.2rem 0 0.3rem;
+  font-size: 0.68rem;
+  color: rgba(255, 255, 255, 0.45);
+}
+.splash-llm-beta {
+  margin-top: 0.45rem;
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.6);
+}
+.splash-llm-beta > summary { cursor: pointer; }
+
+/* "Connexion à OpenAI" choice (Settings): radio + title + one-line note,
+   the selected choice's fields right below it. */
+.llm-choice-section {
+  margin: 0.6rem 0 0.3rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.llm-choice-option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.15rem 0.5rem;
+  align-items: start;
+  padding: 0.35rem 0;
+  cursor: pointer;
+}
+.llm-choice-option input[type="radio"] { margin-top: 0.2rem; accent-color: #2f8f5d; }
+.llm-choice-title { font-size: 0.82rem; color: var(--text-strong); }
+.llm-choice-note { grid-column: 2; margin: 0; font-size: 0.72rem; color: var(--sea-muted); }
+.llm-choice-fields { margin: 0.2rem 0 0.5rem 1.6rem; display: grid; gap: 0.4rem; }
+.llm-choice-beta { margin-top: 0.6rem; }
+.llm-choice-beta > summary { cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-strong); }
 
 @media (max-height: 700px) {
   .splash-content { gap: 1rem; padding: 1.5rem 1rem; }

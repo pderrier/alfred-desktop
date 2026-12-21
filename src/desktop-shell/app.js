@@ -22,6 +22,17 @@ import {
   describeChatgptAuth,
   isNativeCredentialReady,
 } from "/desktop-shell/chatgpt-auth-view.js";
+import {
+  LLM_CONNECTION,
+  LLM_CONNECTION_COPY,
+  applyLlmConnectionPlan,
+  connectionBackend,
+  connectionUsesApiKey,
+  deriveLlmConnection,
+  fillLlmConnectionCopy,
+  llmConnectionLabel,
+  planLlmConnection,
+} from "/desktop-shell/llm-connection.js";
 import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
 import {
   resolveAgentGuidanceInputValue
@@ -120,8 +131,11 @@ const settingsShellThemeNode = document.getElementById("settings-shell-theme");
 const settingsCredentialsNode = document.getElementById("settings-credentials");
 const settingsSaveBtn = document.getElementById("settings-save-btn");
 const settingsResetBtn = document.getElementById("settings-reset-btn");
-const settingsLlmBackendNode = document.getElementById("settings-llm-backend");
-const settingsNativeFieldsNode = document.getElementById("settings-native-fields");
+const settingsLlmCardNode = document.getElementById("settings-llm-connection");
+const settingsLlmRadios = Array.from(document.querySelectorAll('input[name="settings-llm-connection"]'));
+const settingsLlmBetaNode = document.getElementById("settings-llm-beta");
+const settingsApikeyFieldsNode = document.getElementById("settings-apikey-fields");
+const settingsCodexChatgptStatusNode = document.getElementById("settings-codex-chatgpt-status");
 const settingsOpenaiApiKeyNode = document.getElementById("settings-openai-api-key");
 const settingsOpenaiModelNode = document.getElementById("settings-openai-model");
 const settingsOpenaiApiBaseNode = document.getElementById("settings-openai-api-base");
@@ -1564,8 +1578,8 @@ function collectRuntimeSettingsFormValues() {
   return {
     default_run_mode: settingsDefaultRunModeNode?.value || "finary_resync",
     shell_theme: settingsShellThemeNode?.value || "dark",
-    llm_backend: settingsLlmBackendNode?.value || "codex",
-    openai_api_key: settingsOpenaiApiKeyNode?.value || "",
+    // llm_backend / openai_api_key are written by the "Connexion à OpenAI"
+    // plan (applySettingsLlmConnection), never blindly from the form.
     openai_model: settingsOpenaiModelNode?.value || "",
     openai_api_base: settingsOpenaiApiBaseNode?.value || "",
   };
@@ -1576,11 +1590,10 @@ function renderRuntimeSettings(settings) {
   const values = settings?.values || {};
   if (settingsDefaultRunModeNode) settingsDefaultRunModeNode.value = values.default_run_mode || "finary_resync";
   if (settingsShellThemeNode) settingsShellThemeNode.value = values.shell_theme || "dark";
-  if (settingsLlmBackendNode) settingsLlmBackendNode.value = values.llm_backend || "codex";
   if (settingsOpenaiApiKeyNode) settingsOpenaiApiKeyNode.value = values.openai_api_key || "";
   if (settingsOpenaiModelNode) settingsOpenaiModelNode.value = values.openai_model || "gpt-4.1";
   if (settingsOpenaiApiBaseNode) settingsOpenaiApiBaseNode.value = values.openai_api_base || "";
-  toggleNativeFields();
+  void refreshLlmConnectionChoice(values);
   const credentials = Array.isArray(settings?.credentials) ? settings.credentials : [];
   if (settingsCredentialsNode) {
     settingsCredentialsNode.innerHTML = credentials.length === 0 ? "<li class=\"empty-hint\">No credentials.</li>" : "";
@@ -1656,10 +1669,110 @@ async function refreshCashLinksSettings() {
   }
 }
 
-function toggleNativeFields() {
-  const isNative = settingsLlmBackendNode?.value === "native";
-  if (settingsNativeFieldsNode) settingsNativeFieldsNode.classList.toggle("hidden", !isNative);
-  if (isNative) void refreshChatgptAuth();
+// ── Connexion à OpenAI (choices + plan: llm-connection.js) ─────────
+
+/** Choice derived from the persisted facts at the last settings render. */
+let currentLlmConnection = LLM_CONNECTION.CODEX_CHATGPT;
+let latestCodexAuthMode = "none";
+
+fillLlmConnectionCopy(settingsLlmCardNode);
+
+function selectedLlmConnection() {
+  return settingsLlmRadios.find((r) => r.checked)?.value || currentLlmConnection;
+}
+
+/** Show the selected choice's fields (the shared API-key field moves under it). */
+function showLlmConnectionFields() {
+  const selected = selectedLlmConnection();
+  settingsLlmCardNode?.querySelectorAll("[data-llm-fields]").forEach((node) => {
+    node.classList.toggle("hidden", node.dataset.llmFields !== selected);
+  });
+  if (settingsLlmBetaNode && connectionBackend(selected) === "native") settingsLlmBetaNode.open = true;
+  const keyHost = connectionUsesApiKey(selected)
+    ? settingsLlmCardNode?.querySelector(`[data-llm-fields="${selected}"]`)
+    : null;
+  if (settingsApikeyFieldsNode) {
+    if (keyHost) keyHost.prepend(settingsApikeyFieldsNode);
+    settingsApikeyFieldsNode.classList.toggle("hidden", !keyHost);
+  }
+  if (settingsCodexChatgptStatusNode) {
+    const signedIn = currentLlmConnection === LLM_CONNECTION.CODEX_CHATGPT && latestCodexAuthMode === "chatgpt";
+    settingsCodexChatgptStatusNode.textContent = signedIn
+      ? LLM_CONNECTION_COPY.codexConnected
+      : LLM_CONNECTION_COPY.codexSignInOnSave;
+  }
+  if (selected === LLM_CONNECTION.NATIVE_CHATGPT) void refreshChatgptAuth();
+}
+
+async function fetchCodexAuthMode() {
+  const tauriInv = window?.__TAURI__?.core?.invoke;
+  if (!tauriInv) return "none";
+  try {
+    const envelope = await tauriInv("codex_auth_mode_local");
+    return (envelope?.result || envelope)?.mode || "none";
+  } catch {
+    return "none";
+  }
+}
+
+async function fetchCodexHasOauthBackup() {
+  const tauriInv = window?.__TAURI__?.core?.invoke;
+  if (!tauriInv) return false;
+  try {
+    const envelope = await tauriInv("codex_has_oauth_backup_local");
+    return (envelope?.result || envelope)?.has_backup === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Current choice from persisted facts (backend, codex credential, SIWC). */
+async function resolveCurrentLlmConnection(values) {
+  const [codexAuthMode, chatgptStatus] = await Promise.all([fetchCodexAuthMode(), fetchChatgptAuthStatus()]);
+  latestCodexAuthMode = codexAuthMode;
+  return { connection: deriveLlmConnection({ llmBackend: values?.llm_backend, codexAuthMode, chatgptStatus }), chatgptStatus };
+}
+
+async function refreshLlmConnectionChoice(values) {
+  const { connection, chatgptStatus } = await resolveCurrentLlmConnection(values);
+  currentLlmConnection = connection;
+  renderChatgptAuth(chatgptStatus);
+  for (const radio of settingsLlmRadios) radio.checked = radio.value === connection;
+  showLlmConnectionFields();
+}
+
+/**
+ * Apply the selected "Connexion à OpenAI" choice when it differs from the
+ * current one (or its API key changed). Returns the updated settings
+ * payload, or null when nothing had to change. Throws the plan's error.
+ */
+async function applySettingsLlmConnection(values) {
+  const target = selectedLlmConnection();
+  const apiKey = settingsOpenaiApiKeyNode?.value || "";
+  const savedApiKey = values?.openai_api_key || "";
+  const keyChanged = connectionUsesApiKey(target) && apiKey.trim() !== savedApiKey.trim();
+  if (target === currentLlmConnection && !keyChanged) return null;
+  const plan = planLlmConnection({
+    target,
+    apiKey,
+    savedApiKey,
+    codexAuthMode: latestCodexAuthMode,
+    codexLoggedIn: latestCodexAuthMode === "chatgpt",
+    codexHasOauthBackup: await fetchCodexHasOauthBackup(),
+    chatgptStatus: await fetchChatgptAuthStatus(),
+  });
+  if (plan.error) throw new Error(plan.error);
+  if (plan.steps.some((step) => step === "codex-login" || step === "codex-oauth")) {
+    setSettingsStatus(CHATGPT_COPY.loginHint);
+  }
+  const { settings } = await applyLlmConnectionPlan(plan, {
+    invoke: window?.__TAURI__?.core?.invoke,
+    bridge,
+  });
+  setSettingsStatus("");
+  if (plan.steps.includes("chatgpt-logout")) showToast(CHATGPT_COPY.logoutDone, "info");
+  showToast(LLM_CONNECTION_COPY.savedSwitch(target), "success");
+  return settings;
 }
 
 // ── Sign in with ChatGPT (native backend) ──────────────────────────
@@ -1699,12 +1812,8 @@ settingsChatgptLoginBtn?.addEventListener("click", async () => {
   try {
     const view = renderChatgptAuth(await bridge.chatgptLogin());
     // Signing in is an explicit choice of the native backend.
-    await bridge.updateRuntimeSettings({
-      llm_backend: "native",
-      llm_backend_auto_fallback: 0,
-      codex_auth_auto_fallback: 0,
-    });
-    if (settingsLlmBackendNode) settingsLlmBackendNode.value = "native";
+    const updated = await bridge.updateRuntimeSettings({ llm_backend: "native" });
+    await refreshLlmConnectionChoice(updated?.values);
     setSettingsStatus("");
     if (view.connected) {
       showToast(CHATGPT_COPY.loginSuccess, "success");
@@ -1748,15 +1857,14 @@ settingsChatgptUsageBtn?.addEventListener("click", async () => {
   }
 });
 
-// Backend selector toggle
-settingsLlmBackendNode?.addEventListener("change", toggleNativeFields);
+for (const radio of settingsLlmRadios) radio.addEventListener("change", showLlmConnectionFields);
 
 // API key show/hide toggle
 settingsApikeyToggleNode?.addEventListener("click", () => {
   if (!settingsOpenaiApiKeyNode) return;
   const isPassword = settingsOpenaiApiKeyNode.type === "password";
   settingsOpenaiApiKeyNode.type = isPassword ? "text" : "password";
-  settingsApikeyToggleNode.textContent = isPassword ? "Hide" : "Show";
+  settingsApikeyToggleNode.textContent = isPassword ? "Masquer" : "Afficher";
 });
 
 async function refreshRuntimeSettings() {
@@ -2160,7 +2268,9 @@ initEvents({
 settingsSaveBtn?.addEventListener("click", async () => {
   try {
     const updated = await bridge.updateRuntimeSettings(collectRuntimeSettingsFormValues());
-    renderRuntimeSettings(updated);
+    const switched = await applySettingsLlmConnection(updated?.values);
+    renderRuntimeSettings(switched || updated);
+    if (switched) await refreshAccountStatus();
     // Phase C: save Alfred suggestions preference
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (tauriInv && settingsAlfredSuggestionsNode) {
@@ -2259,12 +2369,20 @@ const authPopoverFinaryConnect = document.getElementById("auth-popover-finary-co
 
 let lastOpenaiOk = false;
 let lastFinaryOk = false;
+/** "Connexion à OpenAI" choice shown on the account row / pill / popover. */
+let accountLlmConnection = LLM_CONNECTION.CODEX_CHATGPT;
+const settingsOpenaiLabel = document.getElementById("settings-openai-label");
+const authPopoverOpenaiLabel = document.getElementById("auth-popover-openai-label");
 
 function updateAuthPills() {
   // OpenAI pill
+  const connectionLabel = llmConnectionLabel(accountLlmConnection);
   if (authPillOpenai) {
     authPillOpenai.className = lastOpenaiOk ? "auth-pill tone-ok" : "auth-pill tone-error";
+    authPillOpenai.title = `OpenAI — ${connectionLabel}`;
   }
+  if (settingsOpenaiLabel) settingsOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
+  if (authPopoverOpenaiLabel) authPopoverOpenaiLabel.textContent = `OpenAI · ${connectionLabel}`;
   // Finary pill
   if (authPillFinary) {
     authPillFinary.className = lastFinaryOk ? "auth-pill tone-ok" : "auth-pill tone-error";
@@ -2282,7 +2400,10 @@ function updateAuthPills() {
     authPopoverOpenaiStatus.style.color = lastOpenaiOk ? "#2f8f5d" : "#ba4b3a";
   }
   if (authPopoverOpenaiLogin) authPopoverOpenaiLogin.classList.toggle("hidden", lastOpenaiOk);
-  if (authPopoverOpenaiLogout) authPopoverOpenaiLogout.classList.toggle("hidden", !lastOpenaiOk);
+  // An API key has no session to sign out of (it is changed in Settings).
+  if (authPopoverOpenaiLogout) {
+    authPopoverOpenaiLogout.classList.toggle("hidden", !lastOpenaiOk || accountLlmConnection === LLM_CONNECTION.NATIVE_APIKEY);
+  }
   if (authPopoverFinaryStatus) {
     authPopoverFinaryStatus.textContent = lastFinaryOk ? "connected" : "session expired";
     authPopoverFinaryStatus.style.color = lastFinaryOk ? "#2f8f5d" : "#ba4b3a";
@@ -2330,6 +2451,7 @@ async function refreshAccountStatus() {
     } catch { runtimeValues = null; }
   }
   // OpenAI status
+  accountLlmConnection = (await resolveCurrentLlmConnection(runtimeValues)).connection;
   if (runtimeValues?.llm_backend === "native") {
     await refreshNativeAccountStatus(runtimeValues);
   } else {
@@ -2385,13 +2507,27 @@ document.addEventListener("click", (e) => {
 
 // Auth popover actions
 authPopoverOpenaiLogin?.addEventListener("click", async () => {
+  // API-key choices are fixed in Settings (the key field lives there).
+  if (connectionUsesApiKey(accountLlmConnection)) {
+    authPopover?.classList.add("hidden");
+    document.getElementById("gear-btn")?.click();
+    return;
+  }
   authPopoverOpenaiLogin.disabled = true;
   authPopoverOpenaiLogin.textContent = "Signing in...";
   try {
-    await bridge.codexSessionLogin();
-    showToast("OpenAI connected", "success");
+    if (accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT) {
+      const view = describeChatgptAuth(await bridge.chatgptLogin());
+      showToast(view.connected ? CHATGPT_COPY.loginSuccess : view.label, view.connected ? "success" : "warning");
+    } else {
+      await bridge.codexSessionLogin();
+      showToast("OpenAI connected", "success");
+    }
   } catch (error) {
-    showToast(`Sign-in failed: ${formatBridgeError(error)}`, "error");
+    const message = accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT
+      ? chatgptLoginErrorMessage(error)
+      : `Sign-in failed: ${formatBridgeError(error)}`;
+    showToast(message, "error");
   }
   authPopoverOpenaiLogin.textContent = "Sign in";
   authPopoverOpenaiLogin.disabled = false;
@@ -2400,7 +2536,11 @@ authPopoverOpenaiLogin?.addEventListener("click", async () => {
 authPopoverOpenaiLogout?.addEventListener("click", async () => {
   authPopoverOpenaiLogout.disabled = true;
   try {
-    await bridge.codexSessionLogout();
+    if (accountLlmConnection === LLM_CONNECTION.NATIVE_CHATGPT) {
+      await bridge.chatgptLogout();
+    } else {
+      await bridge.codexSessionLogout();
+    }
     lastOpenaiOk = false;
     updateAuthPills();
     showToast("OpenAI signed out", "warning");
@@ -3194,16 +3334,10 @@ async function processOnboardingResult(history) {
   // 1. Save API key if provided
   if (apiKeyProvided && tauriInvoke) {
     try {
-      await tauriInvoke("runtime_settings_update_local", {
-        settings: {
-          llm_backend: "native",
-          openai_api_key: apiKeyProvided,
-          // Manual switch via chat wizard — clear both auto-fallback flags.
-          llm_backend_auto_fallback: 0,
-          codex_auth_auto_fallback: 0,
-        }
-      });
-      showToast("API key saved", "success");
+      // A pasted key goes to the recommended engine: Codex with an API key.
+      const plan = planLlmConnection({ target: LLM_CONNECTION.CODEX_APIKEY, apiKey: apiKeyProvided });
+      await applyLlmConnectionPlan(plan, { invoke: tauriInvoke, bridge });
+      showToast(LLM_CONNECTION_COPY.savedSwitch(LLM_CONNECTION.CODEX_APIKEY), "success");
       await refreshRuntimeSettings();
       await refreshAccountStatus();
       updateAuthPills();

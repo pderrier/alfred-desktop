@@ -50,31 +50,46 @@
 
           <!-- Unified connection check -->
           <div id="splash-connect" class="splash-setup hidden">
-            <!-- Backend selector (shown when OpenAI not connected) -->
+            <!-- "Connexion à OpenAI" (shown when OpenAI is not connected).
+                 Choices + copy: llm-connection.js; labels are filled from
+                 LLM_CONNECTION_COPY by app-bootstrap.js. -->
             <div id="splash-backend-selector" class="splash-backend-selector hidden">
-              <label class="splash-setup-label" style="margin-bottom:0.3rem">LLM Backend</label>
+              <label class="splash-setup-label" style="margin-bottom:0.3rem" data-llm-copy="title">Connexion à OpenAI</label>
+              <p class="splash-llm-section" data-llm-copy="codexSection">Moteur Codex (recommandé)</p>
               <div class="splash-backend-options">
                 <label class="splash-backend-option">
-                  <input type="radio" name="splash-backend" value="codex" checked />
-                  <span>Codex <em style="color:rgba(255,255,255,0.4)">(free — AI-orchestrated)</em></span>
+                  <input type="radio" name="splash-llm-connection" value="codex_chatgpt" checked />
+                  <span data-llm-option="codex_chatgpt"></span>
                 </label>
                 <label class="splash-backend-option">
-                  <input type="radio" name="splash-backend" value="native-oauth" />
-                  <span>Native+OAuth <em style="color:rgba(255,255,255,0.4)">(free — optimized)</em></span>
-                </label>
-                <label class="splash-backend-option">
-                  <input type="radio" name="splash-backend" value="native" />
-                  <span>Natif <em style="color:rgba(255,255,255,0.4)">(forfait ChatGPT ou clé API)</em></span>
+                  <input type="radio" name="splash-llm-connection" value="codex_apikey" />
+                  <span data-llm-option="codex_apikey"></span>
                 </label>
               </div>
-              <div id="splash-native-fields" class="hidden" style="margin-top:0.4rem">
+              <details id="splash-llm-beta" class="splash-llm-beta">
+                <summary data-llm-copy="betaSection">Bêta — moteur d'analyse natif d'Alfred</summary>
+                <p class="splash-llm-note" data-llm-copy="betaIntro"></p>
+                <div class="splash-backend-options">
+                  <label class="splash-backend-option">
+                    <input type="radio" name="splash-llm-connection" value="native_chatgpt" />
+                    <span data-llm-option="native_chatgpt"></span>
+                  </label>
+                  <label class="splash-backend-option">
+                    <input type="radio" name="splash-llm-connection" value="native_apikey" />
+                    <span data-llm-option="native_apikey"></span>
+                  </label>
+                </div>
+              </details>
+              <div id="splash-chatgpt-fields" class="hidden" style="margin-top:0.4rem">
                 <button id="splash-chatgpt-btn" class="cmd-btn cmd-btn-sm" type="button" style="width:100%">Se connecter avec ChatGPT</button>
-                <p id="splash-chatgpt-hint" style="font-size:0.68rem;color:rgba(255,255,255,0.4);margin:0.2rem 0 0.3rem">Utilise ton forfait ChatGPT (Plus ou Pro) — ou ta clé API OpenAI :</p>
+                <p id="splash-chatgpt-hint" class="splash-llm-note"></p>
+              </div>
+              <div id="splash-apikey-fields" class="hidden" style="margin-top:0.4rem">
                 <input id="splash-api-key" type="password" placeholder="sk-..." autocomplete="off"
                   style="width:100%;padding:0.35rem 0.5rem;border-radius:6px;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.3);color:#fff;font-size:0.78rem" />
-                <input id="splash-api-base" type="text" placeholder="https://api.openai.com/v1 (optional)"
+                <input id="splash-api-base" class="hidden" type="text" placeholder="https://api.openai.com/v1 (optionnel)"
                   style="width:100%;padding:0.35rem 0.5rem;border-radius:6px;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.3);color:rgba(255,255,255,0.6);font-size:0.72rem;margin-top:0.3rem" />
-                <p id="splash-apikey-hint" style="font-size:0.68rem;color:rgba(255,255,255,0.4);margin:0.2rem 0 0"></p>
+                <p id="splash-apikey-hint" class="splash-llm-note"></p>
               </div>
             </div>
 
@@ -146,7 +161,7 @@
     <!-- ── Auth popover (opens on auth pill click) ─────────────────── -->
     <div id="auth-popover" class="status-popover hidden">
       <div class="auth-popover-row">
-        <span class="auth-popover-label">OpenAI / Codex</span>
+        <span id="auth-popover-openai-label" class="auth-popover-label">OpenAI</span>
         <span id="auth-popover-openai-status" class="auth-popover-status">checking...</span>
         <button id="auth-popover-openai-login" class="ghost-btn popover-btn" type="button">Sign in</button>
         <button id="auth-popover-openai-logout" class="ghost-btn popover-btn danger-btn hidden" type="button">Sign out</button>
@@ -520,7 +535,7 @@
           <h3>Accounts</h3>
           <div class="settings-accounts-row">
             <div class="settings-account-item">
-              <span class="settings-account-label">OpenAI / Codex</span>
+              <span id="settings-openai-label" class="settings-account-label">OpenAI</span>
               <span id="settings-openai-status" class="settings-account-status">checking...</span>
               <button id="settings-openai-login-btn" class="ghost-btn" type="button">Sign in</button>
               <button id="settings-openai-logout-btn" class="ghost-btn danger-btn" type="button">Sign out</button>
@@ -576,40 +591,67 @@
           </div>
         </article>
 
-        <!-- LLM Backend -->
-        <article class="settings-card">
-          <h3>LLM Backend</h3>
-          <div class="settings-field">
-            <label for="settings-llm-backend">Backend</label>
-            <select id="settings-llm-backend">
-              <option value="codex">Codex (free tier — OpenAI OAuth)</option>
-              <option value="native">Natif (forfait ChatGPT ou clé API)</option>
-            </select>
+        <!-- Connexion à OpenAI — choices and copy: llm-connection.js
+             (titles/notes are filled from LLM_CONNECTION_COPY by app.js). -->
+        <article class="settings-card" id="settings-llm-connection">
+          <h3 data-llm-copy="title">Connexion à OpenAI</h3>
+          <p class="llm-choice-section" data-llm-copy="codexSection">Moteur Codex (recommandé)</p>
+          <p class="settings-note" data-llm-copy="codexIntro"></p>
+          <label class="llm-choice-option">
+            <input type="radio" name="settings-llm-connection" value="codex_chatgpt" />
+            <span class="llm-choice-title" data-llm-title="codex_chatgpt"></span>
+            <span class="llm-choice-note" data-llm-note="codex_chatgpt"></span>
+          </label>
+          <div class="llm-choice-fields hidden" data-llm-fields="codex_chatgpt">
+            <p id="settings-codex-chatgpt-status" class="settings-note"></p>
           </div>
-          <div id="settings-native-fields" class="hidden">
-            <div id="settings-chatgpt-auth" class="settings-field">
-              <label>Forfait ChatGPT</label>
-              <p id="settings-chatgpt-status" class="settings-note">Non connecté à ChatGPT</p>
-              <div class="settings-storage-actions">
-                <button id="settings-chatgpt-login-btn" class="ghost-btn" type="button">Se connecter avec ChatGPT</button>
-                <button id="settings-chatgpt-logout-btn" class="ghost-btn danger-btn hidden" type="button">Se déconnecter</button>
-                <button id="settings-chatgpt-usage-btn" class="ghost-btn hidden" type="button">Gérer l'usage</button>
+          <label class="llm-choice-option">
+            <input type="radio" name="settings-llm-connection" value="codex_apikey" />
+            <span class="llm-choice-title" data-llm-title="codex_apikey"></span>
+            <span class="llm-choice-note" data-llm-note="codex_apikey"></span>
+          </label>
+          <div class="llm-choice-fields hidden" data-llm-fields="codex_apikey"></div>
+
+          <details id="settings-llm-beta" class="llm-choice-beta">
+            <summary data-llm-copy="betaSection">Bêta — moteur d'analyse natif d'Alfred</summary>
+            <p class="settings-note" data-llm-copy="betaIntro"></p>
+            <label class="llm-choice-option">
+              <input type="radio" name="settings-llm-connection" value="native_chatgpt" />
+              <span class="llm-choice-title" data-llm-title="native_chatgpt"></span>
+              <span class="llm-choice-note" data-llm-note="native_chatgpt"></span>
+            </label>
+            <div class="llm-choice-fields hidden" data-llm-fields="native_chatgpt">
+              <div id="settings-chatgpt-auth" class="settings-field">
+                <p id="settings-chatgpt-status" class="settings-note">Non connecté à ChatGPT</p>
+                <div class="settings-storage-actions">
+                  <button id="settings-chatgpt-login-btn" class="ghost-btn" type="button">Se connecter avec ChatGPT</button>
+                  <button id="settings-chatgpt-logout-btn" class="ghost-btn danger-btn hidden" type="button">Se déconnecter</button>
+                  <button id="settings-chatgpt-usage-btn" class="ghost-btn hidden" type="button">Gérer l'usage</button>
+                </div>
               </div>
-              <p class="settings-note">Utilise ton forfait ChatGPT (Plus ou Pro) au lieu d'une clé API payante. Tant que tu es connecté, la clé API n'est pas utilisée.</p>
             </div>
-            <div class="settings-field">
-              <label for="settings-openai-api-key">OpenAI API key</label>
-              <input id="settings-openai-api-key" type="password" placeholder="sk-..." autocomplete="off" />
-              <button id="settings-apikey-toggle" class="ghost-btn" type="button" style="font-size:0.7rem">Show</button>
+            <label class="llm-choice-option">
+              <input type="radio" name="settings-llm-connection" value="native_apikey" />
+              <span class="llm-choice-title" data-llm-title="native_apikey"></span>
+              <span class="llm-choice-note" data-llm-note="native_apikey"></span>
+            </label>
+            <div class="llm-choice-fields hidden" data-llm-fields="native_apikey">
+              <div class="settings-field">
+                <label for="settings-openai-model">Modèle</label>
+                <input id="settings-openai-model" type="text" placeholder="gpt-4.1" value="gpt-4.1" />
+              </div>
+              <div class="settings-field">
+                <label for="settings-openai-api-base">Point d'accès API <em style="font-weight:normal;color:rgba(255,255,255,0.4)">(optionnel)</em></label>
+                <input id="settings-openai-api-base" type="text" placeholder="https://api.openai.com/v1" />
+              </div>
             </div>
-            <div class="settings-field">
-              <label for="settings-openai-model">Model</label>
-              <input id="settings-openai-model" type="text" placeholder="gpt-4.1" value="gpt-4.1" />
-            </div>
-            <div class="settings-field">
-              <label for="settings-openai-api-base">API endpoint <em style="font-weight:normal;color:rgba(255,255,255,0.4)">(optional)</em></label>
-              <input id="settings-openai-api-base" type="text" placeholder="https://api.openai.com/v1" />
-            </div>
+          </details>
+
+          <!-- Shared API-key field: moved under whichever API-key choice is selected. -->
+          <div id="settings-apikey-fields" class="settings-field hidden">
+            <label for="settings-openai-api-key">Clé API OpenAI</label>
+            <input id="settings-openai-api-key" type="password" placeholder="sk-..." autocomplete="off" />
+            <button id="settings-apikey-toggle" class="ghost-btn" type="button" style="font-size:0.7rem">Afficher</button>
             <p id="settings-apikey-status" class="settings-note"></p>
           </div>
         </article>

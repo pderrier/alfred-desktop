@@ -31,12 +31,13 @@ Demande à l'utilisateur comment il souhaite connecter son portefeuille :
 - **Finary** (synchronisation automatique) : Alfred ouvrira une fenêtre de connexion Finary dans le navigateur. L'utilisateur se connecte normalement sur finary.com et Alfred récupère la session automatiquement. Aucun token ou cookie à copier manuellement.
 - **Import CSV** : il peut importer un fichier CSV avec ses positions. Explique le format attendu (colonnes : ISIN ou ticker, quantité, prix d'achat). Après la configuration, il pourra utiliser le bouton "Import CSV" dans l'interface.
 
-**Étape 2 : Backend LLM (moteur d'analyse)**
-Explique les 3 modes disponibles pour l'analyse IA :
-- **Codex (gratuit)** : utilise le serveur Alfred, aucune clé API nécessaire. Bon pour commencer.
-- **Native (clé API personnelle)** : utilise directement l'API OpenAI avec sa propre clé. Plus rapide, plus de contrôle.
-- **Native OAuth** : utilise l'app Codex comme proxy OAuth. Pas de clé API nécessaire, authentification via navigateur.
-Recommande le mode Codex pour commencer si l'utilisateur n'est pas sûr.
+**Étape 2 : Connexion à OpenAI (moteur d'analyse)**
+Explique les choix (mêmes libellés que dans les Réglages) :
+- **Moteur Codex (recommandé)** — le moteur éprouvé : l'outil Codex d'OpenAI se connecte et mène l'analyse, au choix avec :
+  - **Abonnement ChatGPT** : connexion à son compte ChatGPT (Plus ou Pro) dans le navigateur ; les analyses utilisent son abonnement.
+  - **Clé API OpenAI** : facturée à l'usage sur son compte développeur OpenAI (platform.openai.com), indépendamment de tout abonnement ChatGPT. Il peut coller sa clé (sk-...) dans la conversation.
+- **Bêta — moteur d'analyse natif d'Alfred** : sans dépendance à Codex, encore en évaluation ; il s'active plus tard dans les Réglages (Connexion à OpenAI).
+Recommande « Moteur Codex · Abonnement ChatGPT » s'il a un abonnement ChatGPT, sinon la clé API.
 
 **Étape 3 : Première analyse**
 Une fois les choix faits, propose de lancer la première analyse du portefeuille. Explique que l'analyse prend environ 2-3 minutes et couvre : évaluation fondamentale, actualités récentes, diversification, et recommandations.

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::llm_backend::{ProgressFn, ToolScope};
+use crate::llm_backend::{InterruptToken, InterruptibleRead, ProgressFn, ToolScope};
 use crate::llm_models::CatalogEntry;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
@@ -565,6 +565,9 @@ pub fn run_prompt(
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
     scope: ToolScope,
 ) -> Result<Value> {
+    // Issued now: a Stop from here on interrupts the call (see
+    // `llm_backend::interrupt_in_flight`).
+    let interrupt = InterruptToken::capture();
     let auth = resolve_native_auth()?;
     // Same model fallback as the codex path: a refused model is marked
     // unusable process-wide and the request is retried once with the next.
@@ -574,7 +577,7 @@ pub fn run_prompt(
         |_| select_model(&auth),
         |_, model| {
             let model = model.unwrap_or(crate::llm_models::LAST_RESORT_API_MODEL);
-            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth, scope)
+            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth, scope, interrupt)
         },
     )
 }
@@ -626,7 +629,7 @@ pub fn run_narration_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<P
             let model = model.ok_or_else(|| anyhow!("chatgpt_no_model:the ChatGPT plan catalog is empty"))?;
             let body = build_narration_body(kind, model, prompt);
             crate::debug_log(&format!("openai_client: narration, auth={} model={model} timeout={timeout_ms}ms", kind.label()));
-            let streamed = call_responses_streamed(&auth.base, auth.source.as_ref(), &body, &on_progress, deadline, None)
+            let streamed = call_responses_streamed(&auth.base, auth.source.as_ref(), &body, &on_progress, deadline, None, None)
                 .map_err(|e| match e {
                     RoundError::Failed(err) => err,
                     RoundError::WebSearchRejected(msg) => anyhow!(msg),
@@ -749,7 +752,9 @@ fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<Pro
     (function_calls, final_text)
 }
 
-/// One full Responses-API tool loop with an explicit model.
+/// One full Responses-API tool loop with an explicit model. `interrupt`
+/// stops it between rounds and mid-request (`call_responses_streamed`).
+#[allow(clippy::too_many_arguments)]
 fn run_prompt_with_model(
     prompt: &str,
     timeout_ms: u64,
@@ -758,6 +763,7 @@ fn run_prompt_with_model(
     model: &str,
     auth: &NativeAuth,
     scope: ToolScope,
+    interrupt: InterruptToken,
 ) -> Result<Value> {
     let kind = auth.kind();
     if let Some(ctx) = artifacts {
@@ -778,6 +784,7 @@ fn run_prompt_with_model(
     let mut round = 0;
     loop {
         round += 1;
+        interrupt.check()?;
         if Instant::now() > deadline {
             return Err(anyhow!("openai_client:timeout_exceeded:{timeout_ms}ms"));
         }
@@ -787,7 +794,7 @@ fn run_prompt_with_model(
         }
 
         let body = build_request_body(kind, model, conversation.input(), &tools, conversation.previous_response_id());
-        let streamed = match call_responses_streamed(&auth.base, auth.source.as_ref(), &body, on_progress, deadline, artifacts) {
+        let streamed = match call_responses_streamed(&auth.base, auth.source.as_ref(), &body, on_progress, deadline, artifacts, Some(interrupt)) {
             Ok(streamed) => streamed,
             Err(RoundError::WebSearchRejected(detail)) if web_search => {
                 crate::debug_log(&format!(
@@ -938,7 +945,10 @@ pub(crate) fn retry_delay(attempt: usize, server_wait: Option<Duration>) -> Dura
 }
 
 /// POST `{base}/responses` with SSE streaming; retries transient failures and,
-/// under the ChatGPT plan, refreshes the token once after a 401.
+/// under the ChatGPT plan, refreshes the token once after a 401. With an
+/// `interrupt` token (analysis calls), an interrupt ends the call at once:
+/// no further attempt, the retry wait is cut short, and the response stream
+/// stops at its next chunk (the HTTP connection is dropped with the reader).
 fn call_responses_streamed(
     base: &str,
     auth: &dyn BearerSource,
@@ -946,7 +956,9 @@ fn call_responses_streamed(
     on_progress: &Option<ProgressFn>,
     deadline: Instant,
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+    interrupt: Option<InterruptToken>,
 ) -> std::result::Result<StreamedResponse, RoundError> {
+    let interrupted = || interrupt.map_or(Ok(()), InterruptToken::check).map_err(RoundError::Failed);
     let url = format!("{base}/responses");
     let body_str = serde_json::to_string(body).map_err(|e| RoundError::Failed(e.into()))?;
     let kind = auth.kind();
@@ -957,6 +969,7 @@ fn call_responses_streamed(
     // Wait requested by the server for the next attempt (`Retry-After`).
     let mut retry_after: Option<Duration> = None;
     for attempt in 0..MAX_RETRIES {
+        interrupted()?;
         if Instant::now() > deadline {
             break;
         }
@@ -969,7 +982,10 @@ fn call_responses_streamed(
                 ));
                 break;
             }
-            std::thread::sleep(delay);
+            match interrupt {
+                Some(token) => crate::llm_backend::sleep_unless_interrupted(delay, token).map_err(RoundError::Failed)?,
+                None => std::thread::sleep(delay),
+            }
             crate::debug_log(&format!("openai_client: retry {attempt}/{MAX_RETRIES} after {}ms", delay.as_millis()));
         }
 
@@ -1016,7 +1032,20 @@ fn call_responses_streamed(
             }
         };
 
-        match parse_response_stream(BufReader::new(resp.into_reader()), kind, on_progress) {
+        let parsed = match interrupt {
+            Some(token) => parse_response_stream(
+                BufReader::new(InterruptibleRead::new(resp.into_reader(), token)),
+                kind,
+                on_progress,
+            ),
+            None => parse_response_stream(BufReader::new(resp.into_reader()), kind, on_progress),
+        };
+        // An interrupt surfaces as a read error: report it as such, not as a
+        // retryable stream failure.
+        if parsed.is_err() {
+            interrupted()?;
+        }
+        match parsed {
             Ok(streamed) => return Ok(streamed),
             Err(StreamFailure::Retryable(msg)) => {
                 record_retry(artifacts, on_progress, attempt, "stream");
@@ -1532,7 +1561,7 @@ mod tests {
         });
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[json!({"role": "user", "content": "x"})], &[], None);
-        let result = call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None);
+        let result = call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, None);
         assert!(result.is_ok());
         assert_eq!(auth.refreshes.load(Ordering::SeqCst), 1);
         let reqs = server.requests();
@@ -1546,7 +1575,7 @@ mod tests {
         let server = MockServer::start(|_| MockResponse::json(401, json!({"detail": "no"})));
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
-        match call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None) {
+        match call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, None) {
             Err(RoundError::Failed(e)) => assert!(e.to_string().starts_with("chatgpt_reauth_required:"), "{e}"),
             _ => panic!("expected reauth error"),
         }
@@ -1560,7 +1589,7 @@ mod tests {
         });
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
-        match call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None) {
+        match call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, None) {
             Err(RoundError::Failed(e)) => assert_eq!(e.to_string(), "chatgpt_usage_limit:limit"),
             _ => panic!("expected usage limit error"),
         }
@@ -1575,7 +1604,7 @@ mod tests {
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &tools(), None);
         assert!(matches!(
-            call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None),
+            call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, None),
             Err(RoundError::WebSearchRejected(_))
         ));
         assert_eq!(build_tools(ToolScope::McpTools, false).iter().filter(|t| t["type"] == "web_search_preview").count(), 0);
@@ -1640,7 +1669,7 @@ mod tests {
         let message = json!([{"type": "message", "content": [{"type": "output_text", "text": "{\"line_id\": \"position:MC\"}"}]}]);
         let server = MockServer::start(move |_| MockResponse::sse(&[completed(message.clone())]));
         let auth = scripted_native_auth(&server.base);
-        let out = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly).unwrap();
+        let out = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly, crate::llm_backend::InterruptToken::capture()).unwrap();
         assert_eq!(out["line_id"], json!("position:MC"));
         let reqs = server.requests();
         assert_eq!(reqs.len(), 1);
@@ -1654,7 +1683,7 @@ mod tests {
         let call = json!([{"type": "function_call", "call_id": "c1", "name": "get_run_context", "arguments": "{}"}]);
         let server = MockServer::start(move |_| MockResponse::sse(&[completed(call.clone())]));
         let auth = scripted_native_auth(&server.base);
-        let err = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly)
+        let err = run_prompt_with_model("analyse", 30_000, &None, None, "gpt-6.2-sol", &auth, ToolScope::WebSearchOnly, crate::llm_backend::InterruptToken::capture())
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("openai_client:max_tool_rounds_exceeded:1:get_run_context"), "{err}");
@@ -1677,7 +1706,7 @@ mod tests {
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
         let (cb, labels) = label_sink();
         let started = Instant::now();
-        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None).is_ok());
+        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None, None).is_ok());
         let waited = started.elapsed();
         assert!(waited >= Duration::from_millis(40), "honours retry-after-ms, waited {waited:?}");
         assert!(waited < Duration::from_millis(900), "server hint replaces the 1 s local backoff, waited {waited:?}");
@@ -1695,7 +1724,7 @@ mod tests {
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
         let started = Instant::now();
-        let result = call_responses_streamed(&server.base, &auth, &body, &None, Instant::now() + Duration::from_secs(3), None);
+        let result = call_responses_streamed(&server.base, &auth, &body, &None, Instant::now() + Duration::from_secs(3), None, None);
         assert!(matches!(result, Err(RoundError::Failed(ref e)) if e.to_string().starts_with("openai_api_error:429")));
         assert!(started.elapsed() < Duration::from_secs(2), "did not sleep past the deadline");
         assert_eq!(server.requests().len(), 1);
@@ -1710,7 +1739,7 @@ mod tests {
         let auth = scripted();
         let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
         let (cb, labels) = label_sink();
-        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None).is_err());
+        assert!(call_responses_streamed(&server.base, &auth, &body, &cb, far_deadline(), None, None).is_err());
         assert_eq!(server.requests().len(), MAX_RETRIES);
         assert_eq!(labels.lock().unwrap().len(), MAX_RETRIES, "every throttled attempt counted");
     }
@@ -1738,5 +1767,78 @@ mod tests {
         }
         let throttle = json!({"error": {"code": "rate_limit_exceeded", "message": "slow"}}).to_string();
         assert!(matches!(classify_responses_error(AuthKind::ApiKey, 429, &throttle), HttpErrorAction::Retry(_)));
+    }
+
+    // ── Stop interrupts in-flight native calls (2026-12) ─────────────
+
+    /// Interrupt every in-flight call after `after`, from another thread.
+    fn interrupt_after(after: Duration) {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            crate::llm_backend::interrupt_in_flight();
+        });
+    }
+
+    fn is_interrupted_failure(result: &std::result::Result<StreamedResponse, RoundError>) -> bool {
+        matches!(result, Err(RoundError::Failed(e)) if e.to_string().starts_with(crate::llm_backend::LLM_INTERRUPTED))
+    }
+
+    #[test]
+    fn stop_cuts_a_retry_wait_short_and_sends_no_further_request() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let server = MockServer::start(|_| {
+            MockResponse::json(429, json!({"error": {"code": "rate_limit_exceeded", "message": "busy"}}))
+                .with_header("retry-after-ms", "5000")
+        });
+        let auth = scripted();
+        let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
+        let token = crate::llm_backend::InterruptToken::capture();
+        interrupt_after(Duration::from_millis(150));
+        let started = Instant::now();
+        let result = call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, Some(token));
+        assert!(is_interrupted_failure(&result), "interrupted, not a 429 failure");
+        assert!(started.elapsed() < Duration::from_secs(2), "the 5 s retry wait was cut short");
+        assert_eq!(server.requests().len(), 1, "no request after the interrupt");
+    }
+
+    #[test]
+    fn an_interrupted_call_sends_no_request_at_all() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let server = MockServer::start(|_| MockResponse::sse(&[completed(json!([]))]));
+        let auth = scripted();
+        let body = build_request_body(AuthKind::ChatGpt, "gpt-6.2-sol", &[], &[], None);
+        let token = crate::llm_backend::InterruptToken::capture();
+        crate::llm_backend::interrupt_in_flight();
+        let result = call_responses_streamed(&server.base, &auth, &body, &None, far_deadline(), None, Some(token));
+        assert!(is_interrupted_failure(&result));
+        assert!(server.requests().is_empty());
+    }
+
+    /// An SSE body that never ends (a response still streaming).
+    struct EndlessStream;
+
+    impl std::io::Read for EndlessStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            let event = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+            let n = buf.len().min(event.len());
+            buf[..n].copy_from_slice(&event[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_read_of_a_response_still_streaming() {
+        let _epoch = crate::llm_backend::interrupt_test_lock();
+        let token = crate::llm_backend::InterruptToken::capture();
+        interrupt_after(Duration::from_millis(100));
+        let started = Instant::now();
+        let parsed = parse_response_stream(
+            BufReader::new(InterruptibleRead::new(EndlessStream, token)),
+            AuthKind::ApiKey,
+            &None,
+        );
+        assert!(parsed.is_err(), "the endless stream stops being read");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

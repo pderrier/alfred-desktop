@@ -72,8 +72,9 @@ pub fn request_cancellation(operation_id: &str) -> Result<serde_json::Value> {
         return Err(anyhow!("analysis_operation_not_found:{safe_id}"));
     }
     crate::debug_log(&format!("analysis: cancellation requested for {safe_id}"));
-    // Kill any active codex child processes immediately
-    crate::codex::kill_all_active();
+    // Interrupt every in-flight LLM call now: running codex turns, calls
+    // still queued for a codex slot, native requests mid-stream.
+    crate::llm_backend::interrupt_in_flight();
     // v0.4.0 P0-11: release the run-session slot so any in-flight
     // worker thread does not keep stamping `X-Run-Session` on requests
     // after the user asked to stop. The worker tear-down path also

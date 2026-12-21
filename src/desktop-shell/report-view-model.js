@@ -760,7 +760,7 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
     }),
     // v0.2.16: OAuth-availability proposal banner kind.
     // One of "propose-native-to-codex", "propose-restore-oauth", or null.
-    // Decided at splash bootstrap (codex-fallback-policy.decideOauthProposal),
+    // Decided at splash bootstrap (oauth-proposal-policy.decideOauthProposal),
     // rendered by app.js renderOauthProposalBanner.
     oauthProposal: extras?.oauthProposal || null,
     // v0.3.2 (P1-3): token usage + estimated cost in EUR. Null when the run

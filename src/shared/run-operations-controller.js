@@ -26,6 +26,8 @@ const ERROR_HINTS = {
   codex_session_expired: "OpenAI session expired — click 'Connect' to sign in again",
   codex_binary_missing: "Codex CLI not found — it will be installed automatically on next restart",
   codex_process_failed: "LLM process crashed — retry the analysis",
+  codex_usage_limit:
+    "limite d'usage de ton abonnement ChatGPT atteinte — relance quand elle est rétablie, ou lance l'analyse avec ta clé API (facturée à l'usage)",
   llm_model_unavailable:
     "the AI provider refused every model available to this account — update Alfred, or set ALFRED_MODEL to a model your account can use",
   // Sign in with ChatGPT (native backend) — copy in French, tutoiement
@@ -52,6 +54,7 @@ const CRITICAL_ERRORS = new Set([
   "codex_session_expired",
   "chatgpt_reauth_required",
   "chatgpt_usage_limit",
+  "codex_usage_limit",
   "finary_snapshot_empty",
   "finary_credentials_missing"
 ]);

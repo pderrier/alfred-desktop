@@ -1,8 +1,8 @@
 /**
- * Tests for the v0.2.16 OAuth-availability proposal banner policy.
+ * Tests for the OAuth-availability proposal banner policy.
  *
  * Pulls `decideOauthProposal` from the single source of truth at
- * `src/desktop-shell/codex-fallback-policy.js`. The bootstrap module
+ * `src/desktop-shell/oauth-proposal-policy.js`. The bootstrap module
  * (`app-bootstrap.js`) imports the same function so these tests catch
  * real bugs rather than a drifting replica.
  *
@@ -11,7 +11,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decideOauthProposal } from "../src/desktop-shell/codex-fallback-policy.js";
+import { decideOauthProposal } from "../src/desktop-shell/oauth-proposal-policy.js";
 
 const NOW = 1_700_000_000_000;
 
@@ -25,7 +25,6 @@ test("native + OAuth probe ok -> propose-native-to-codex", () => {
     oauthProbeOk: true,
     dismissedUntilMs: 0,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "propose-native-to-codex" });
@@ -39,7 +38,6 @@ test("native + OAuth probe fails -> none", () => {
     oauthProbeOk: false,
     dismissedUntilMs: 0,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "none" });
@@ -47,8 +45,7 @@ test("native + OAuth probe fails -> none", () => {
 
 // ── codex + apikey paths ──────────────────────────────────────────────
 
-test("codex+apikey + auto-fallback flag set + probe ok -> none (let auto-restore run)", () => {
-  // v0.2.14 auto-restore owns recovery here; the banner must NOT compete.
+test("codex+apikey (user's choice) + backup exists + usable -> propose-restore-oauth", () => {
   const out = decideOauthProposal({
     llmBackend: "codex",
     codexCurrentAuth: "apikey",
@@ -56,23 +53,6 @@ test("codex+apikey + auto-fallback flag set + probe ok -> none (let auto-restore
     oauthProbeOk: true,
     dismissedUntilMs: 0,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: true,
-    nowMs: NOW,
-  });
-  assert.deepEqual(out, { kind: "none" });
-});
-
-test("codex+apikey + no auto-fallback flag + backup exists + probe ok -> propose-restore-oauth", () => {
-  // User swapped manually (or carried over from old app version).
-  // The auto-restore path doesn't trigger — banner takes the slot.
-  const out = decideOauthProposal({
-    llmBackend: "codex",
-    codexCurrentAuth: "apikey",
-    hasOauthBackup: true,
-    oauthProbeOk: true,
-    dismissedUntilMs: 0,
-    permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "propose-restore-oauth" });
@@ -88,7 +68,6 @@ test("codex+apikey + no backup -> none (can't restore without backup)", () => {
     oauthProbeOk: true,
     dismissedUntilMs: 0,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "none" });
@@ -102,7 +81,6 @@ test("codex+chatgpt -> none (already optimal)", () => {
     oauthProbeOk: true,
     dismissedUntilMs: 0,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "none" });
@@ -118,7 +96,6 @@ test("dismissedUntilMs > now -> none (snoozed)", () => {
     oauthProbeOk: true,
     dismissedUntilMs: NOW + 1000,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "none" });
@@ -132,7 +109,6 @@ test("dismissedUntilMs == now -> propose (boundary: snooze just expired)", () =>
     oauthProbeOk: true,
     dismissedUntilMs: NOW,
     permanentlyDismissed: false,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "propose-native-to-codex" });
@@ -146,7 +122,6 @@ test("permanentlyDismissed=true -> none (even with everything else green)", () =
     oauthProbeOk: true,
     dismissedUntilMs: 0,
     permanentlyDismissed: true,
-    codexAuthAutoFallbackActive: false,
     nowMs: NOW,
   });
   assert.deepEqual(out, { kind: "none" });

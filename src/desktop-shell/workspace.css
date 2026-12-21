@@ -349,6 +349,23 @@ input, select, textarea { background: var(--surface); color: var(--fg); border: 
 .status-pill.tone-degraded .status-pill-dot { background: var(--warn); }
 .status-pill.tone-error .status-pill-dot, .auth-pill.tone-error .auth-pill-dot { background: var(--bad); }
 .auth-pill.tone-error { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+/* ChatGPT plan usage limit: amber, never the red of a lost connection. */
+.auth-pill.tone-limited .auth-pill-dot { background: var(--warn); }
+.auth-pill.tone-limited { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.auth-popover-status.is-ok { color: var(--good); }
+.auth-popover-status.is-error { color: var(--bad); }
+.auth-popover-status.is-limited, .settings-account-status.status-limited { color: var(--warn); }
+#cmd-run-analysis.is-limited { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+.usage-limit-card { width: min(28rem, calc(100vw - 2rem)); display: flex; flex-direction: column; padding: 0; background: var(--surface); color: var(--fg); border: 1px solid var(--line); }
+.usage-limit-head { display: flex; align-items: center; gap: 0.55rem; padding: 1rem 1.2rem 0.6rem; border-bottom: 1px solid var(--line); }
+.usage-limit-head h3 { margin: 0; flex: 1; font-size: 1rem; color: var(--warn); }
+.usage-limit-dot { width: 0.55rem; height: 0.55rem; border-radius: 999px; background: var(--warn); flex-shrink: 0; }
+.usage-limit-x { background: none; border: none; color: var(--muted); font-size: 1.2rem; cursor: pointer; padding: 0.2rem 0.4rem; }
+.usage-limit-body, .usage-limit-offer { padding: 0.9rem 1.2rem 0; font-size: 0.85rem; line-height: 1.5; }
+.usage-limit-body p, .usage-limit-offer p { margin: 0 0 0.5rem; }
+.usage-limit-note { font-size: 0.78rem; color: var(--muted); }
+.usage-limit-offer-btn { width: 100%; }
+.usage-limit-actions { display: flex; justify-content: flex-end; padding: 0.6rem 1.2rem 0.9rem; }
 .status-popover { background: var(--surface); border: 1px solid var(--line); color: var(--fg); box-shadow: var(--shadow); }
 .menu > summary.btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 13px; background: var(--surface); border: 1px solid var(--line); color: var(--fg); }
 .blk ul.hist { flex-direction: row; flex-wrap: wrap; padding-left: 0; list-style: none; gap: 6px; }

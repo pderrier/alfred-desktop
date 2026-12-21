@@ -8,7 +8,8 @@
 import { formatBridgeError } from "/shared/run-operations-controller.js";
 import { isFinarySessionRunnable } from "/desktop-shell/run-wizard-policy.js";
 import { showToast, clearErrorToasts } from "/desktop-shell/shell-layout.js";
-import { decideFallback, decideOauthProposal } from "/desktop-shell/codex-fallback-policy.js";
+import { decideOauthProposal } from "/desktop-shell/oauth-proposal-policy.js";
+import { USAGE_COPY, describeUsage } from "/desktop-shell/llm-usage-view.js";
 import {
   CHATGPT_COPY,
   chatgptLoginErrorMessage,
@@ -29,8 +30,6 @@ import {
   buildMandatoryUpdateStrings,
 } from "/desktop-shell/update-gate-policy.js";
 
-export { decideFallback, decideOauthProposal };
-
 /**
  * Cross-bootstrap state shared with the report renderer.
  *
@@ -50,6 +49,11 @@ export function clearPendingOauthProposal() {
   pendingOauthProposal = null;
 }
 
+/** Tauri commands answer `{ ok, action, result }`; bridge calls may unwrap already. */
+function unwrapEnvelope(payload) {
+  return payload?.result || payload;
+}
+
 export function initBootstrap(deps) {
   const {
     bridge,
@@ -61,7 +65,17 @@ export function initBootstrap(deps) {
     getLatestFinarySessionPayload,
     dismissSplash: externalDismissSplash,
     reconcileEntitlement,
+    setLlmUsage,
   } = deps;
+
+  /** `llm_usage_status_local` result (unwrapped) — never a model call; null on failure. */
+  async function readUsageStatus(engine) {
+    const invoke = window?.__TAURI__?.core?.invoke;
+    if (!invoke) return null;
+    try {
+      return unwrapEnvelope(await invoke("llm_usage_status_local", { engine: engine || null }));
+    } catch { return null; }
+  }
 
   function setSplashStatus(text) {
     const node = document.getElementById("splash-status");
@@ -343,7 +357,7 @@ export function initBootstrap(deps) {
     let openaiOk = false;
     let finaryOk = false;
 
-    // Detect LLM backend + codex auth-fallback state.
+    // Detect the LLM backend.
     //
     // `runtime_settings_local` is wrapped in a Tauri envelope
     // `{ok, action, result: {ok, settings: {values, overrides, ...}}}`.
@@ -358,25 +372,16 @@ export function initBootstrap(deps) {
       llmBackend = settingsValues.llm_backend === "native" ? "native" : "codex";
     } catch { /* default to codex */ }
 
-    // Flag is stored as 0/1 integer; coerce to boolean.
-    const codexAuthAutoFallbackActive =
-      Number(settingsValues.codex_auth_auto_fallback) === 1;
-
-    // Collect probe + native-key facts, then run them through the pure
-    // `decideFallback` policy so the bootstrap branch matches the unit-test
-    // expectations exactly. Side-effects (settings writes, toasts, DOM
-    // mutations) are applied below based on the resolved action.
-    let probeResult = null;
-    let nativeKeyOk = false;
+    // Connection, then the ChatGPT plan's usage. Neither costs a model call:
+    // the codex session is `model/list`, the usage is
+    // `llm_usage_status_local` (codex `account/rateLimits/read`). A limited
+    // plan keeps the connection « connecté » — it is shown as its own amber
+    // state and never moves billing to the API key on its own.
     let codexCurrentAuth = "none";
     // Native backend signed in with ChatGPT: the ChatGPT plan is the native
-    // credential (local status only — no network, no model call) and the
-    // API-key / codex probes below must not run for it.
+    // credential (local status only — no network, no model call).
     let chatgptSelected = false;
     let chatgptView = describeChatgptAuth(null);
-    // Connect-card choice forced by the codex rate-limit fallback (no saved
-    // key): "Moteur Codex · Clé API OpenAI", swapped automatically.
-    let forcedConnection = null;
 
     if (llmBackend === "native") {
       try {
@@ -386,152 +391,46 @@ export function initBootstrap(deps) {
     }
 
     if (llmBackend === "native" && chatgptSelected) {
-      setSplashStatus("Vérification de ta connexion ChatGPT\u2026");
-      nativeKeyOk = chatgptView.connected;
-      if (!nativeKeyOk) showToast(chatgptView.label, "error");
+      setSplashStatus("Vérification de ta connexion ChatGPT…");
+      openaiOk = chatgptView.connected;
+      if (!openaiOk) showToast(chatgptView.label, "error");
     } else if (llmBackend === "native") {
-      setSplashStatus("Validating API key\u2026");
+      setSplashStatus("Validating API key…");
       try {
-        if (tauriInvoke) {
-          const result = await tauriInvoke("check_openai_api_key_local");
-          nativeKeyOk = result?.ok === true;
-        }
-      } catch { nativeKeyOk = false; }
+        const result = tauriInvoke ? await tauriInvoke("check_openai_api_key_local") : null;
+        openaiOk = result?.ok === true;
+      } catch { openaiOk = false; }
     } else {
-      // Codex mode \u2014 probe the real CLI quota via `codex exec`. The
-      // codex pipeline keeps running on either auth (chatgpt OAuth tokens or
-      // an API key), so we also read the codex CLI's current internal auth
-      // mode so the policy can decide between swap / restore / noop.
-      setSplashStatus("Checking Codex availability\u2026");
+      setSplashStatus("Checking Codex availability…");
       try {
-        if (tauriInvoke) {
-          // Ensure the binary exists before probing \u2014 otherwise the probe
-          // returns "no_binary" and we cannot detect rate-limit state.
-          const sanity = await bridge.getCodexSessionStatus();
-          if ((sanity?.result || sanity)?.status === "no_binary") {
-            setSplashStatus("Installing Codex CLI...");
-            try { await tauriInvoke("ensure_codex_local"); } catch { /* surface later */ }
-          }
-          const probeEnvelope = await tauriInvoke("probe_codex_quota_local");
-          const probe = probeEnvelope?.result || probeEnvelope;
-          // Normalize to the {logged_in, failure_reason} shape used by
-          // decideFallback. `logged_in` is true iff the probe ran the
-          // codex exec successfully (status === "ok").
-          probeResult = {
-            logged_in: probe?.status === "ok",
-            status: probe?.status,
-            failure_reason: probe?.failure_reason ?? null,
-            message: probe?.message,
-          };
-          const authEnvelope = await tauriInvoke("codex_auth_mode_local");
-          codexCurrentAuth = (authEnvelope?.result || authEnvelope)?.mode || "none";
+        let session = unwrapEnvelope(await bridge.getCodexSessionStatus());
+        if (session?.status === "no_binary" && tauriInvoke) {
+          setSplashStatus("Installing Codex CLI...");
+          try { await tauriInvoke("ensure_codex_local"); } catch { /* surfaced by the next check */ }
+          session = unwrapEnvelope(await bridge.getCodexSessionStatus());
         }
-      } catch { probeResult = null; }
+        openaiOk = session?.logged_in === true;
+        if (tauriInvoke) codexCurrentAuth = unwrapEnvelope(await tauriInvoke("codex_auth_mode_local"))?.mode || "none";
+      } catch { openaiOk = false; }
     }
 
-    const decision = decideFallback({
-      llmBackend,
-      probeResult,
-      savedApiKey: settingsValues.openai_api_key || "",
-      nativeKeyOk,
-      codexAuthAutoFallbackActive,
-      codexCurrentAuth,
-    });
-    openaiOk = decision.openaiOk;
-
-    if (decision.action === "codex-swap-to-apikey" && tauriInvoke) {
-      // Codex mode is self-healing: keep the codex pipeline, swap the codex
-      // CLI's stored auth from chatgpt OAuth to apikey using the saved key.
-      setSplashStatus("OAuth quota exhausted \u2014 switching codex to API key\u2026");
-      try {
-        await tauriInvoke("swap_codex_to_apikey_local", {
-          apiKey: settingsValues.openai_api_key || ""
-        });
-        await tauriInvoke("runtime_settings_update_local", {
-          settings: { codex_auth_auto_fallback: 1 }
-        });
-        showToast(
-          "OAuth quota exhausted \u2014 codex now using your OpenAI API key."
-        );
-        codexCurrentAuth = "apikey";
-        openaiOk = true;
-      } catch {
-        // Swap failed \u2014 surface as not-connected so the splash forces a
-        // visible recovery step instead of pretending we succeeded.
-        openaiOk = false;
-      }
-    } else if (decision.action === "codex-reveal-key-input") {
-      // No saved API key \u2014 keep llm_backend=codex (the pipeline doesn't
-      // change). The connect card opens on "Moteur Codex · Clé API OpenAI";
-      // its validate handler swaps the codex credential on submit.
-      showToast(
-        "OAuth quota exhausted \u2014 paste your OpenAI API key to keep using Codex.",
-        "error"
-      );
-      forcedConnection = LLM_CONNECTION.CODEX_APIKEY;
-      // Leave openaiOk=false so the connect card stays up.
-    } else if (decision.action === "codex-restore-oauth" && tauriInvoke) {
-      // Throttle restore attempts: if a previous restore failed recently the
-      // setting `codex_auth_oauth_retry_after_ms` holds a future epoch-ms.
-      // We skip the swap until that timestamp passes -- avoids
-      // backup -> restore -> handshake -> rollback thrashing on every launch
-      // when OAuth quota is still exhausted.
-      const retryAfter = Number(settingsValues.codex_auth_oauth_retry_after_ms) || 0;
-      const now = Date.now();
-      if (retryAfter > now) {
-        // Too soon to retry. Stay on apikey, codex pipeline still works.
-        openaiOk = true;
-      } else {
-        setSplashStatus("OAuth quota restored \u2014 switching codex back\u2026");
-        try {
-          const envelope = await tauriInvoke("swap_codex_to_oauth_local");
-          const restored = (envelope?.result || envelope)?.restored === true;
-          if (restored) {
-            await tauriInvoke("runtime_settings_update_local", {
-              settings: {
-                codex_auth_auto_fallback: 0,
-                codex_auth_oauth_retry_after_ms: 0,
-              }
-            });
-            showToast(
-              "OAuth quota restored \u2014 codex back on your ChatGPT subscription."
-            );
-            codexCurrentAuth = "chatgpt";
-          } else {
-            // Restore failed (quota likely still exhausted). Throttle next
-            // attempt by 6h so we don't thrash on every launch.
-            await tauriInvoke("runtime_settings_update_local", {
-              settings: { codex_auth_oauth_retry_after_ms: now + 6 * 60 * 60 * 1000 }
-            });
-          }
-          // Either way we're "connected" \u2014 the codex pipeline still works
-          // on whichever auth we ended up with.
-          openaiOk = true;
-        } catch {
-          // Throw path (e.g. Tauri invoke failed). Throttle as well.
-          try {
-            await tauriInvoke("runtime_settings_update_local", {
-              settings: { codex_auth_oauth_retry_after_ms: now + 6 * 60 * 60 * 1000 }
-            });
-          } catch { /* not critical */ }
-          openaiOk = true;
-        }
-      }
+    let usageStatus = null;
+    if (openaiOk) {
+      setSplashStatus("Vérification de ta limite d'usage…");
+      usageStatus = await readUsageStatus(null);
+      // Only a missing login is a connection failure; an unreadable usage
+      // (offline) leaves the connection as checked above.
+      if (usageStatus?.state === "signed_out") openaiOk = false;
     }
+    if (setLlmUsage) setLlmUsage(usageStatus);
+    const usageView = describeUsage(usageStatus);
 
-    // v0.2.16: OAuth-availability proposal banner
-    //
-    // After the v0.2.14 auto-restore decision has been applied, check whether
-    // we should *propose* (non-blocking) a switch to OAuth in the report UI.
-    // This covers two gaps the auto-restore can't:
-    //   - User on `native` (paid API key): never auto-touched. Probe codex
-    //     here and offer a switch if OAuth is live.
-    //   - User on `codex` with manually-swapped apikey + auto-fallback flag=0:
-    //     auto-restore won't fire; if a backup exists we can offer to restore.
-    //
-    // Skip the probe entirely when the user has dismissed permanently or
-    // within the snooze window \u2014 burning an OAuth quota token for a banner
-    // we won't render is wasteful.
+    // OAuth-availability proposal (non-blocking banner in the report area):
+    //   - native on the API key while the codex CLI holds a usable ChatGPT
+    //     login → propose codex;
+    //   - codex on an API key the user chose, ChatGPT login kept aside →
+    //     propose restoring it.
+    // Skipped entirely while dismissed (no read for a banner we won't show).
     try {
       const oauthDismissedUntil =
         Number(settingsValues.oauth_proposal_dismissed_until_ms) || 0;
@@ -541,45 +440,20 @@ export function initBootstrap(deps) {
       const dismissalGate =
         oauthPermanentlyDismissed || oauthDismissedUntil > nowMs;
 
-      // Decide whether we need a fresh probe for the proposal decision.
-      // The auto-restore path already runs the codex probe for `llmBackend
-      // === "codex"`; we can reuse it. For `llmBackend === "native"` it
-      // was NOT run in the existing flow, so we run it once here unless
-      // gated by the dismissal state.
-      let proposalProbeResult = probeResult;
+      let oauthUsable = llmBackend === "codex" && openaiOk;
       let proposalCodexAuth = codexCurrentAuth;
       let proposalHasBackup = false;
       if (!dismissalGate && tauriInvoke) {
         // A ChatGPT sign-in already uses the user's plan: never propose codex.
         if (llmBackend === "native" && !chatgptSelected) {
-          // Probe codex (independent of the app's llm_backend) so we can
-          // tell whether OAuth is live on the codex CLI side.
-          try {
-            const sanity = await bridge.getCodexSessionStatus();
-            if ((sanity?.result || sanity)?.status === "no_binary") {
-              // No codex binary -> no OAuth path to propose. Leave probe null.
-              proposalProbeResult = null;
-            } else {
-              const probeEnvelope = await tauriInvoke("probe_codex_quota_local");
-              const probe = probeEnvelope?.result || probeEnvelope;
-              proposalProbeResult = {
-                logged_in: probe?.status === "ok",
-                status: probe?.status,
-                failure_reason: probe?.failure_reason ?? null,
-              };
-              const authEnvelope = await tauriInvoke("codex_auth_mode_local");
-              proposalCodexAuth =
-                (authEnvelope?.result || authEnvelope)?.mode || "none";
-            }
-          } catch { proposalProbeResult = null; }
+          const codexUsage = await readUsageStatus("codex");
+          oauthUsable = codexUsage?.state === "ok" && codexUsage?.credential === "chatgpt";
+          proposalCodexAuth = codexUsage?.credential || "none";
         }
-        // For the codex-restore-oauth proposal we need to know whether a
-        // backup file is on disk. Cheap call (Path::exists).
         if (llmBackend === "codex" && proposalCodexAuth === "apikey") {
           try {
             const envelope = await tauriInvoke("codex_has_oauth_backup_local");
-            proposalHasBackup =
-              (envelope?.result || envelope)?.has_backup === true;
+            proposalHasBackup = unwrapEnvelope(envelope)?.has_backup === true;
           } catch { proposalHasBackup = false; }
         }
       }
@@ -588,10 +462,9 @@ export function initBootstrap(deps) {
         llmBackend,
         codexCurrentAuth: proposalCodexAuth,
         hasOauthBackup: proposalHasBackup,
-        oauthProbeOk: proposalProbeResult?.logged_in === true,
+        oauthProbeOk: oauthUsable,
         dismissedUntilMs: oauthDismissedUntil,
         permanentlyDismissed: oauthPermanentlyDismissed,
-        codexAuthAutoFallbackActive,
         nowMs,
       });
       pendingOauthProposal = proposal.kind === "none" ? null : proposal.kind;
@@ -630,6 +503,7 @@ export function initBootstrap(deps) {
 
     setSplashStatus("Running health check\u2026");
     await refreshHealthPill(openaiOk);
+    if (usageView.limited) showToast(USAGE_COPY.startupToast(usageView.back), "warning");
 
     // 3. All OK → dismiss
     if (openaiOk && finaryOk) {
@@ -669,6 +543,16 @@ export function initBootstrap(deps) {
       }
     }
 
+    /** OpenAI row: a limited plan stays « connecté », with the amber limit. */
+    function setOpenaiRow(ok) {
+      setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, ok, LLM_CONNECTION_COPY.notConnected);
+      const limited = ok && usageView.limited;
+      document.getElementById("splash-row-openai")?.classList.toggle("is-limited", limited);
+      if (!limited) return;
+      if (openaiIconNode) { openaiIconNode.textContent = "\u25D4"; openaiIconNode.style.color = ""; }
+      if (openaiStatusNode) openaiStatusNode.textContent = `${LLM_CONNECTION_COPY.connected} · ${usageView.label}`;
+    }
+
     /** Fields + OpenAI row button for the selected choice. */
     function renderConnectionChoice() {
       const selected = selectedConnection();
@@ -695,7 +579,7 @@ export function initBootstrap(deps) {
     if (!openaiOk && backendSelector) {
       fillLlmConnectionCopy(backendSelector);
       backendSelector.classList.remove("hidden");
-      const initial = forcedConnection || deriveLlmConnection({
+      const initial = deriveLlmConnection({
         llmBackend,
         codexAuthMode: codexCurrentAuth,
         chatgptStatus: { selected: chatgptSelected },
@@ -704,12 +588,9 @@ export function initBootstrap(deps) {
         radio.checked = radio.value === initial;
         radio.addEventListener("change", renderConnectionChoice);
       }
-      if (forcedConnection && splashApiKey) {
-        try { splashApiKey.focus(); } catch { /* focus not critical */ }
-      }
     }
 
-    setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, LLM_CONNECTION_COPY.notConnected);
+    setOpenaiRow(openaiOk);
     setRowStatus(finaryIconNode, finaryStatusNode, finaryBtn, finaryOk, "session expired");
     renderConnectionChoice();
 
@@ -722,7 +603,7 @@ export function initBootstrap(deps) {
 
     function markOpenaiConnected() {
       clearErrorToasts();
-      setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, true, "");
+      setOpenaiRow(true);
       backendSelector?.classList.add("hidden");
       updateContinueBtn();
       if (finaryOk) dismissSplash();
@@ -750,7 +631,6 @@ export function initBootstrap(deps) {
         codexLoggedIn: false,
         codexHasOauthBackup: false,
         chatgptStatus: { selected: chatgptSelected },
-        autoFallback: target === forcedConnection,
       });
       const hint = connectionUsesApiKey(target) ? splashApikeyHint : hintNode;
       if (plan.error) {

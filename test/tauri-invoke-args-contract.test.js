@@ -285,6 +285,18 @@ test("export_orders_csv_local takes the account and the CSV text", () => {
   assert.deepEqual(checkSite(site), []);
 });
 
+test("llm_usage_status_local takes an optional engine; every site passes it, nothing else", () => {
+  const cmd = COMMANDS.get("llm_usage_status_local");
+  assert.ok(cmd, "llm_usage_status_local must be a #[tauri::command]");
+  assert.deepEqual(cmd.params.map((p) => [p.key, p.optional]), [["engine", true]]);
+  const sites = SITES.filter((s) => s.command === "llm_usage_status_local");
+  assert.ok(sites.length >= 2, "the splash and the account status read the usage");
+  for (const site of sites) assert.deepEqual(checkSite(site), []);
+  // The removed 1-token `codex exec` probe has no caller left.
+  assert.ok(!COMMANDS.has("probe_codex_quota_local"));
+  assert.ok(!SITES.some((s) => s.command === "probe_codex_quota_local"));
+});
+
 test("every frontend invoke passes exactly the Rust command's camelCase args", () => {
   const failures = [];
   for (const site of SITES) {

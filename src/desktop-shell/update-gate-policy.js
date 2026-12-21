@@ -3,7 +3,7 @@
  *
  * Pure module (no `document`, no Tauri) used by the splash startup check in
  * `app-bootstrap.js` AND by the unit-test suite — same pattern as
- * `codex-fallback-policy.js`. Keeping the decision + the user-facing copy in
+ * `oauth-proposal-policy.js`. Keeping the decision + the user-facing copy in
  * one importable place lets the Node `node --test` runner (which has no
  * jsdom) cover them without touching the DOM, and prevents the bootstrap
  * from drifting from what the tests assert.

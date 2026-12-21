@@ -110,6 +110,8 @@ export function initWizard(deps) {
     populateWizardAccounts,
     setRetrySynthesisVisible,
     promptCashLinks,
+    getRunCredentialOption,
+    onRunFailed,
   } = deps;
 
   // ── Internal helpers ─────────────────────────────────────────
@@ -562,6 +564,9 @@ ${insight}` : insight;
       if (csvUploadedSnapshot) {
         options.uploaded_snapshot = csvUploadedSnapshot;
       }
+      // « Utiliser ma clé API pour cette analyse » (chosen when the ChatGPT
+      // plan was limited) bills this run only to the API key.
+      Object.assign(options, getRunCredentialOption ? getRunCredentialOption() : {});
       if (account && guidelines) saveGuidelinesForAccount(account, guidelines);
 
       // Unanswered cash-link questions are asked BEFORE the run so the
@@ -585,6 +590,7 @@ ${insight}` : insight;
         }
         setWizardStatus(formatBridgeError(error), "status-error");
         displayError(error, "Analysis");
+        if (onRunFailed) onRunFailed(error);
       }
     } catch (error) {
       setWizardStatus(formatBridgeError(error), "status-error");

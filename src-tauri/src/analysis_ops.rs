@@ -313,6 +313,15 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
     crate::debug_log("analysis: start_analysis called");
     health::run_preflight(options.as_ref())?;
 
+    // « Utiliser ma clé API pour cette analyse » — the user's explicit
+    // choice when their ChatGPT plan is limited. Begun before the run exists
+    // (a failed key login aborts nothing) and held by the worker thread
+    // until the operation's terminal state; never persisted.
+    let api_key_scope = match options.as_ref() {
+        Some(o) if crate::llm_usage::run_requests_api_key(o) => Some(crate::llm_usage::ApiKeyRunScope::begin()?),
+        _ => None,
+    };
+
     // v0.4.0 P0-11: acquire a server-issued run-session BEFORE we
     // initialize on-disk run state. If the user has burned their free
     // tier, `/run/start` returns 429 free_tier_exhausted and we abort
@@ -377,6 +386,7 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
     let worker_options_for_thread = worker_options.clone();
     thread::spawn(move || {
         run_analysis_worker(&operation_id_for_thread, worker_options_for_thread, &cancel_flag);
+        drop(api_key_scope);
     });
 
     Ok(json!({

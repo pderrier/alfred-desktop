@@ -44,32 +44,6 @@ pub fn definitions_json() -> serde_json::Value {
             "whyItMatters": "Decides who talks to OpenAI and how the analysis is billed (ChatGPT plan, pay-per-use API key, or the Codex login).",
             "resetLabel": "Use Codex"
         },
-        "codex_auth_auto_fallback": {
-            "type": "integer",
-            "min": 0,
-            "max": 1,
-            "defaultValue": 0,
-            "section": "product",
-            "restartRequired": false,
-            "envName": serde_json::Value::Null,
-            "label": "Codex internal auth auto-fallback flag",
-            "description": "Internal marker — set to 1 when the codex CLI's stored auth was swapped from ChatGPT OAuth to API key due to OAuth rate-limit. When set, the splash will probe quota on next launch and auto-restore the OAuth auth if the quota has returned.",
-            "whyItMatters": "Tracks transient internal auth fallback so the user is automatically restored to their ChatGPT subscription once quota recovers.",
-            "resetLabel": "Clear codex auth fallback flag"
-        },
-        "codex_auth_oauth_retry_after_ms": {
-            "type": "integer",
-            "min": 0,
-            "max": 9007199254740991_i64,
-            "defaultValue": 0,
-            "section": "product",
-            "restartRequired": false,
-            "envName": serde_json::Value::Null,
-            "label": "Codex OAuth restore retry-after (epoch ms)",
-            "description": "Internal throttle — epoch-ms timestamp before which the splash will NOT re-attempt swap_to_oauth. Set when a restore attempt fails (OAuth still rate-limited) to avoid backup/restore/rollback thrashing on every launch.",
-            "whyItMatters": "Caps the restore retry frequency to once per N hours when OAuth quota is still exhausted; avoids burning ~2 app-server restarts per launch.",
-            "resetLabel": "Clear codex OAuth retry-after"
-        },
         "oauth_proposal_dismissed_until_ms": {
             "type": "integer",
             "min": 0,
@@ -312,23 +286,38 @@ fn read_overrides() -> serde_json::Map<String, serde_json::Value> {
         Ok(serde_json::Value::Object(map)) => map,
         _ => return serde_json::Map::new(),
     };
-    if migrate_removed_settings(&mut map) {
+    let migration = migrate_removed_settings(&mut map);
+    if migration.changed {
         match write_json_file(&path, &serde_json::Value::Object(map.clone())) {
-            Ok(()) => crate::debug_log(
-                "runtime_settings: migrated removed settings (llm_backend native-oauth -> codex, llm_backend_auto_fallback dropped)",
-            ),
+            Ok(()) => crate::debug_log("runtime_settings: migrated removed settings"),
             Err(e) => crate::debug_log(&format!("runtime_settings: settings migration not persisted: {e}")),
         }
+    }
+    if migration.undo_codex_auto_swap {
+        undo_codex_auto_swap_once();
     }
     map
 }
 
-/// The `native-oauth` backend (Alfred's pipeline over the Codex login) was
-/// removed: a persisted choice becomes `codex`, which uses the same Codex
-/// login with no user action. Its `llm_backend_auto_fallback` marker (the
-/// native-oauth <-> native splash swap) goes with it. Returns whether the
-/// overrides changed (pure — the caller persists).
-fn migrate_removed_settings(overrides: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+/// What `migrate_removed_settings` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Migration {
+    /// The overrides changed (the caller persists them).
+    changed: bool,
+    /// The codex login had been swapped to the API key AUTOMATICALLY on a
+    /// usage limit (`codex_auth_auto_fallback = 1`) — never the user's
+    /// choice: their ChatGPT login is to be restored.
+    undo_codex_auto_swap: bool,
+}
+
+/// Removed settings (pure — the caller persists and acts):
+/// * the `native-oauth` backend (Alfred's pipeline over the Codex login): a
+///   persisted choice becomes `codex`, which uses the same Codex login; its
+///   `llm_backend_auto_fallback` marker goes with it;
+/// * the automatic codex API-key swap on a usage limit (replaced by the
+///   explicit per-analysis choice): its `codex_auth_auto_fallback` marker
+///   and `codex_auth_oauth_retry_after_ms` restore throttle.
+fn migrate_removed_settings(overrides: &mut serde_json::Map<String, serde_json::Value>) -> Migration {
     let mut changed = overrides.remove("llm_backend_auto_fallback").is_some();
     let removed_backend = overrides
         .get("llm_backend")
@@ -339,7 +328,27 @@ fn migrate_removed_settings(overrides: &mut serde_json::Map<String, serde_json::
         log_removed_backend_once("runtime-settings.json");
         changed = true;
     }
-    changed
+    changed |= overrides.remove("codex_auth_oauth_retry_after_ms").is_some();
+    let auto_swap = overrides.remove("codex_auth_auto_fallback");
+    changed |= auto_swap.is_some();
+    let undo_codex_auto_swap = auto_swap.and_then(|v| v.as_i64()) == Some(1);
+    Migration { changed, undo_codex_auto_swap }
+}
+
+/// Restore the ChatGPT login an older version swapped to the API key on its
+/// own (once per process, in the background: it spawns codex and must never
+/// run under a caller's lock). The restored login is verified locally
+/// (`model/list`, no model call); a refused one is rolled back.
+fn undo_codex_auto_swap_once() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| match crate::codex::swap_to_oauth() {
+            Ok(restored) => crate::debug_log(&format!(
+                "runtime_settings: automatic codex API-key swap undone (ChatGPT login restored: {restored})"
+            )),
+            Err(e) => crate::debug_log(&format!("runtime_settings: automatic codex API-key swap not undone: {e}")),
+        });
+    });
 }
 
 /// One debug line per process for each place a removed `native-oauth`
@@ -401,8 +410,6 @@ fn normalize_value(key: &str, value: &serde_json::Value) -> Result<serde_json::V
         "line_analysis_concurrency" => normalize_integer(key, value, 1, 12),
         "agentos_artifacts_enabled" => normalize_integer(key, value, 0, 1),
         "run_narration_enabled" => normalize_integer(key, value, 0, 1),
-        "codex_auth_auto_fallback" => normalize_integer(key, value, 0, 1),
-        "codex_auth_oauth_retry_after_ms" => normalize_integer(key, value, 0, 9007199254740991_i64),
         "oauth_proposal_dismissed_until_ms" => {
             normalize_integer(key, value, 0, 9007199254740991_i64)
         }
@@ -759,20 +766,46 @@ mod migration_tests {
             "llm_backend_auto_fallback": 1,
             "openai_api_key": "sk-kept",
         }));
-        assert!(migrate_removed_settings(&mut overrides));
+        assert_eq!(migrate_removed_settings(&mut overrides), Migration { changed: true, undo_codex_auto_swap: false });
         assert_eq!(serde_json::Value::Object(overrides.clone()), json!({
             "llm_backend": "codex",
             "openai_api_key": "sk-kept",
         }));
         // Idempotent: a migrated file is left alone.
-        assert!(!migrate_removed_settings(&mut overrides));
+        assert_eq!(migrate_removed_settings(&mut overrides), Migration::default());
+    }
+
+    #[test]
+    fn automatic_codex_key_swap_markers_are_dropped_and_the_swap_undone() {
+        let mut overrides = map(json!({
+            "llm_backend": "codex",
+            "codex_auth_auto_fallback": 1,
+            "codex_auth_oauth_retry_after_ms": 1_700_000_000_000_i64,
+            "openai_api_key": "sk-kept",
+        }));
+        assert_eq!(migrate_removed_settings(&mut overrides), Migration { changed: true, undo_codex_auto_swap: true });
+        assert_eq!(serde_json::Value::Object(overrides.clone()), json!({
+            "llm_backend": "codex",
+            "openai_api_key": "sk-kept",
+        }));
+        assert_eq!(migrate_removed_settings(&mut overrides), Migration::default());
+    }
+
+    #[test]
+    fn a_chosen_codex_key_is_not_undone() {
+        // Flag 0: the API key was the user's own choice (Settings).
+        let mut overrides = map(json!({ "codex_auth_auto_fallback": 0 }));
+        assert_eq!(migrate_removed_settings(&mut overrides), Migration { changed: true, undo_codex_auto_swap: false });
+        assert!(overrides.is_empty());
+        assert!(normalize_value("codex_auth_auto_fallback", &json!(1)).is_err());
+        assert!(normalize_value("codex_auth_oauth_retry_after_ms", &json!(0)).is_err());
     }
 
     #[test]
     fn current_backends_are_not_migrated() {
         for backend in ["codex", "native"] {
             let mut overrides = map(json!({ "llm_backend": backend }));
-            assert!(!migrate_removed_settings(&mut overrides));
+            assert_eq!(migrate_removed_settings(&mut overrides), Migration::default());
             assert_eq!(overrides["llm_backend"], json!(backend));
         }
     }

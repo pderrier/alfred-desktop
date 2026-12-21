@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### What's new
+
+- **« Limite d'usage atteinte » instead of "not connected".** When your ChatGPT plan reaches its usage limit, Alfred now says so — in amber, with the time it comes back (« de retour vers 19:49 ») — on the start screen, the OpenAI pill and in Settings. Your connection stays « connecté », and your past analyses, synthesis and orders stay available.
+- **No more automatic switch to your API key.** Alfred no longer moves you to pay-per-use billing on its own when the limit is reached. When you launch an analysis during the limit, you can choose « Utiliser ma clé API pour cette analyse (facturé à l'usage) » — for that analysis only — or add a key in Settings. If an earlier version had switched you automatically, your ChatGPT login is restored.
+- **Startup no longer uses your quota.** Alfred reads your usage limit from Codex without sending any request to the model.
+
 ## v0.4.18
 
 **Optional update.** Sign in with your ChatGPT account directly, cleaner account list, and several fixes.

@@ -12,6 +12,14 @@ use std::time::Instant;
 /// Progress callback: `(bytes_received, line_count, latest_label)`.
 pub type ProgressFn = Box<dyn Fn(usize, usize, &str) + Send>;
 
+/// Progress labels that carry LLM telemetry, not human progress text:
+/// `tokens:<total>:<input>:<output>` and `rate_limit:<pct>%` (emitted by the
+/// codex / native clients through the same callback). Consumers route them to
+/// `token_usage` / `rate_limit` events; they must never reach a line status.
+pub fn is_telemetry_label(label: &str) -> bool {
+    label.starts_with("tokens:") || label.starts_with("rate_limit:")
+}
+
 /// Resolve which backend to use. Priority:
 /// 1. `ALFRED_LLM_BACKEND` env var
 /// 2. `llm_backend` runtime setting

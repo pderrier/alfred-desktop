@@ -7,6 +7,7 @@
 
 import { formatCurrency, escapeHtml, truncate } from "/desktop-shell/ui-display-utils.js";
 import { renderSignalBadge } from "/desktop-shell/shell-positions.js";
+import { isLineStatusDowngrade } from "/desktop-shell/line-status-policy.js";
 
 // Shared context for enriching done rows — set by app.js
 let liveRunContext = { positions: [], dashboardPayload: null };
@@ -76,6 +77,7 @@ function buildLiveRow(ticker, lineStatus) {
   tr.className = `pos-main-row ${rowClass}${isWl ? " pos-watchlist-row" : ""}`;
   tr.dataset.ticker = ticker.toUpperCase();
   tr.dataset.watchlist = isWl ? "1" : "";
+  tr.dataset.lineStatus = status;
   tr.innerHTML = `
     <td><strong>${escapeHtml(ticker)}</strong></td>
     <td>${escapeHtml(name)}</td><td></td><td></td><td></td><td></td><td></td>
@@ -236,6 +238,7 @@ export function renderLivePositions(lineStatus, dashboardPayload) {
     const raw = lineStatus[ticker];
     if (!raw) continue;
     const status = parseLineStatus(raw);
+    row.dataset.lineStatus = status;
     row.classList.remove("line-waiting", "line-active", "line-done");
     row.classList.add(lineRowClass(status));
     const rec = typeof raw === "object" ? raw?.recommendation : null;
@@ -279,6 +282,9 @@ export function updateSingleLineProgress(ticker, lineStatus) {
   const row = positionsTbodyNode.querySelector(`tr[data-ticker="${upperTicker}"], tr[data-ticker="${ticker}"]`);
   if (!row) return;
   const status = parseLineStatus(lineStatus);
+  // Out-of-order push event for a line already finished: never repaint it.
+  if (isLineStatusDowngrade(row.dataset.lineStatus, status)) return;
+  row.dataset.lineStatus = status;
   row.classList.remove("line-waiting", "line-active", "line-done");
   row.classList.add(lineRowClass(status));
   const signalCell = row.querySelector("td:nth-child(8)");

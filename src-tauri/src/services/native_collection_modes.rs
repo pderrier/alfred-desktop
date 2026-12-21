@@ -208,6 +208,9 @@ pub(crate) fn execute_refresh_synthesis_mode(
             for row in &stale_positions {
                 let ticker = as_text(row.get("ticker"));
                 if ticker.is_empty() { continue; }
+                // The collection pass above marked this line `done`; re-analysis
+                // is an explicit re-dispatch (line status is otherwise monotonic).
+                crate::run_state::reopen_line_for_reanalysis(run_id, &ticker, "re-analyse\u{2026}");
                 let name = as_text(row.get("nom"));
                 let line_type = as_text(row.get("type"));
                 mcp_dispatch.push(crate::native_mcp_analysis::McpLinePacket {

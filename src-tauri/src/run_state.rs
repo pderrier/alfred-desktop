@@ -740,16 +740,16 @@ pub fn update_line_status(run_id: &str, ticker: &str, status: &str) -> Result<()
     update_line_status_with_error(run_id, ticker, status, None)
 }
 
+/// The single entry point for a line's live progress label — used by the
+/// in-process callbacks AND by the MCP progress relay (every `line_progress`
+/// event of the `_mcp_progress.jsonl` sidecar). LLM telemetry labels
+/// (`tokens:…`, `rate_limit:…`) are machine tokens routed to `token_usage` /
+/// `rate_limit` events, never a line's progress text: dropped here.
 pub fn update_line_status_with_progress(run_id: &str, ticker: &str, status: &str, progress: &str) -> Result<()> {
-    let payload = serde_json::json!({ "status": status, "progress": progress });
-    // Write to in-memory cache
-    crate::run_state_cache::cache_line_status(run_id, ticker, payload.clone());
-    // Push to frontend immediately via Tauri event
-    crate::emit_event("alfred://line-progress", serde_json::json!({
-        "run_id": run_id,
-        "ticker": ticker,
-        "line_status": payload,
-    }));
+    if crate::llm_backend::is_telemetry_label(progress) {
+        return Ok(());
+    }
+    publish_line_status(run_id, ticker, json!({ "status": status, "progress": progress }));
     Ok(())
 }
 
@@ -759,14 +759,33 @@ pub fn update_line_status_with_error(run_id: &str, ticker: &str, status: &str, e
     } else {
         json!(status)
     };
-    crate::run_state_cache::cache_line_status(run_id, ticker, value.clone());
-    // Push to frontend immediately
+    publish_line_status(run_id, ticker, value);
+    Ok(())
+}
+
+/// Explicit re-dispatch of a line already closed in this run (coverage
+/// reprise, refresh-mode re-analysis): the only path allowed to move a
+/// done/failed line back to `analyzing`.
+pub fn reopen_line_for_reanalysis(run_id: &str, ticker: &str, progress: &str) {
+    let value = json!({ "status": "analyzing", "progress": progress });
+    crate::run_state_cache::reopen_line_status(run_id, ticker, value.clone());
+    emit_line_status(run_id, ticker, &value);
+}
+
+/// Cache + push a line status. The cache enforces monotonicity (a done line
+/// is never downgraded); a rejected write is not pushed to the UI either.
+fn publish_line_status(run_id: &str, ticker: &str, value: serde_json::Value) {
+    if crate::run_state_cache::cache_line_status(run_id, ticker, value.clone()) {
+        emit_line_status(run_id, ticker, &value);
+    }
+}
+
+fn emit_line_status(run_id: &str, ticker: &str, value: &serde_json::Value) {
     crate::emit_event("alfred://line-progress", json!({
         "run_id": run_id,
         "ticker": ticker,
         "line_status": value,
     }));
-    Ok(())
 }
 
 pub fn initialize_with_control_plane_with<F>(
@@ -986,63 +1005,6 @@ pub fn discover_running_stage(
         let collection_progress = orchestration
             .and_then(|obj| obj.get("collection_progress"))
             .cloned();
-        // Compute line_progress from actual line_status counts (not stale orchestration field)
-        let line_progress = {
-            let ls = payload.get("line_status").and_then(|v| v.as_object());
-            let cached = crate::run_state_cache::read_cached_line_status(
-                &payload_run_id.clone().unwrap_or_default(),
-            );
-            let cached_obj = cached.as_ref().and_then(|v| v.as_object());
-
-            // Merge disk + cache statuses
-            let mut done_count = 0u64;
-            let mut total_count = 0u64;
-            let count_from = |map: &serde_json::Map<String, serde_json::Value>| -> (u64, u64) {
-                let mut done = 0u64;
-                let total = map.len() as u64;
-                for (_, v) in map {
-                    let s = v.as_str()
-                        .or_else(|| v.get("status").and_then(|s| s.as_str()))
-                        .unwrap_or("");
-                    if s == "done" || s == "completed" || s == "failed" || s == "aborted" {
-                        done += 1;
-                    }
-                }
-                (done, total)
-            };
-            if let Some(disk) = ls {
-                let (d, t) = count_from(disk);
-                done_count = d;
-                total_count = t;
-            }
-            if let Some(cache) = cached_obj {
-                // Cache may have more recent statuses
-                for (ticker, v) in cache {
-                    let s = v.as_str()
-                        .or_else(|| v.get("status").and_then(|s| s.as_str()))
-                        .unwrap_or("");
-                    if s == "done" || s == "completed" || s == "failed" || s == "aborted" {
-                        // Only count if not already counted from disk
-                        if ls.map(|m| !m.contains_key(ticker) || {
-                            let ds = m.get(ticker).and_then(|dv| dv.as_str()
-                                .or_else(|| dv.get("status").and_then(|x| x.as_str())))
-                                .unwrap_or("");
-                            ds != "done" && ds != "completed" && ds != "failed" && ds != "aborted"
-                        }).unwrap_or(true) {
-                            done_count += 1;
-                        }
-                    }
-                    if ls.map(|m| !m.contains_key(ticker)).unwrap_or(true) {
-                        total_count += 1;
-                    }
-                }
-            }
-            if total_count > 0 {
-                Some(json!({"completed": done_count, "total": total_count}))
-            } else {
-                orchestration.and_then(|obj| obj.get("line_progress")).cloned()
-            }
-        };
         let error_code = orchestration
             .and_then(|obj| obj.get("error_code"))
             .and_then(|v| v.as_str())
@@ -1061,6 +1023,12 @@ pub fn discover_running_stage(
                 }
             }
         }
+        // Live counter = lines done/failed/aborted out of lines with a status
+        // (not the stale orchestration field, which is only a fallback).
+        let line_progress = line_status
+            .as_object()
+            .and_then(crate::run_state_cache::line_progress_from_status)
+            .or_else(|| orchestration.and_then(|obj| obj.get("line_progress")).cloned());
         let eff_stage = stage;
         let eff_cp = collection_progress;
         let eff_lp = line_progress;

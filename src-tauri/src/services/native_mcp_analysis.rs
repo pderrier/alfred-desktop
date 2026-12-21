@@ -2751,6 +2751,15 @@ const MAX_BATCH_RETRIES: u32 = 2;
 /// cancellation and the wait deadline while no batch result arrives.
 const JOIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Progress labels never written to a line during batch dispatch: byte
+/// counters (`writing (1.2kB)…`), tool-loop rounds (`round N`) and agent-text
+/// previews (`…<last chars of the answer>`). In a batch the agent text is the
+/// batch-level answer ("…analyser les 10 autres"), not the lead line's
+/// analysis — prod run 01a297f73f6e ended with it as a line's progress.
+fn is_batch_noise_label(label: &str) -> bool {
+    label.starts_with("writing (") || label.starts_with("round ") || label.starts_with('\u{2026}')
+}
+
 /// Per-attempt LLM timeout for a batch of `lines` lines.
 fn batch_attempt_timeout_ms(lines: usize) -> u64 {
     180_000 + lines as u64 * 30_000
@@ -3086,7 +3095,7 @@ impl McpBatchDispatchQueue {
                         let tk2 = tk.clone();
 
                         let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-                            if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
+                            if crate::llm_backend::is_telemetry_label(label) {
                                 let path = pdd2.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
                                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                                     use std::io::Write;
@@ -3117,13 +3126,10 @@ impl McpBatchDispatchQueue {
                                 }
                                 return;
                             }
-                            if !tk2.is_empty() {
-                                let dominated = label.starts_with("writing (") || label.starts_with("round ");
-                                if !dominated {
-                                    crate::mcp_progress_relay::write_progress_event(
-                                        &pdd2, &prid, &tk2, "analyzing", &label.replace('\u{2026}', "..."),
-                                    );
-                                }
+                            if !tk2.is_empty() && !is_batch_noise_label(label) {
+                                crate::mcp_progress_relay::write_progress_event(
+                                    &pdd2, &prid, &tk2, "analyzing", &label.replace('\u{2026}', "..."),
+                                );
                             }
                         }));
 
@@ -3165,17 +3171,16 @@ impl McpBatchDispatchQueue {
                 let prompt = build_batch_prompt(&progress_run_id, &tickers);
                 let timeout_ms = batch_attempt_timeout_ms(progress_tickers.len());
 
-                let current_ticker = std::sync::Arc::new(std::sync::Mutex::new(
-                    progress_tickers.first().cloned().unwrap_or_default()
-                ));
-                let ct = std::sync::Arc::clone(&current_ticker);
+                // Batch-level labels (thinking, tool calls, writing…) are shown on
+                // the batch's lead line; per-line steps come from the MCP tools
+                // themselves (loading context / validating / …), which carry
+                // their own ticker.
+                let lead_ticker = progress_tickers.first().cloned().unwrap_or_default();
                 let prid = progress_run_id.clone();
                 let pdd = std::path::PathBuf::from(&progress_data_dir);
 
                 let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-                    let ticker = ct.lock().map(|g| g.clone()).unwrap_or_default();
-
-                    if label.starts_with("tokens:") || label.starts_with("rate_limit:") {
+                    if crate::llm_backend::is_telemetry_label(label) {
                         let path = pdd.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
                         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                             use std::io::Write;
@@ -3202,9 +3207,9 @@ impl McpBatchDispatchQueue {
                         return;
                     }
 
-                    if ticker.is_empty() { return; }
+                    if lead_ticker.is_empty() || is_batch_noise_label(label) { return; }
                     crate::mcp_progress_relay::write_progress_event(
-                        &pdd, &prid, &ticker, "analyzing", &label.replace('\u{2026}', "..."),
+                        &pdd, &prid, &lead_ticker, "analyzing", &label.replace('\u{2026}', "..."),
                     );
                 }));
 
@@ -3358,10 +3363,9 @@ pub(crate) fn reanalyze_missing_lines(run_id: &str, data_dir: &str) -> CoverageO
         }
 
         for packet in &packets {
-            let _ = crate::run_state::update_line_status_with_progress(
+            crate::run_state::reopen_line_for_reanalysis(
                 run_id,
                 &packet.ticker,
-                "analyzing",
                 "re-analyse couverture\u{2026}",
             );
         }
@@ -3662,8 +3666,7 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
         let pdd = std::path::PathBuf::from(data_dir);
         let cb: Option<crate::llm_backend::ProgressFn> = if attempt == 0 {
             Some(Box::new(move |_bytes, _lines, label| {
-                let dominated = label.starts_with("writing (") || label.starts_with("round ");
-                if !dominated {
+                if !is_batch_noise_label(label) {
                     crate::mcp_progress_relay::write_progress_event(
                         &pdd, &prid, "__synthesis__", "generating", &label.replace('\u{2026}', "..."),
                     );
@@ -4036,6 +4039,16 @@ pub fn maybe_run_zero_price_repair_at_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_noise_labels_are_filtered_but_step_labels_kept() {
+        assert!(is_batch_noise_label("writing (1.2kB)\u{2026}"));
+        assert!(is_batch_noise_label("round 3"));
+        assert!(is_batch_noise_label("\u{2026}er les 10 autres. - **V\u{e9}toquinol**"));
+        assert!(!is_batch_noise_label("writing recommendation\u{2026}"));
+        assert!(!is_batch_noise_label("calling tool\u{2026}"));
+        assert!(!is_batch_noise_label("thinking: why the margin fell\u{2026}"));
+    }
 
     // ── P2-63 (2026-05-24) — Pin the wiring between `join_all` returning
     // with at least one completed ticker and the signal-accuracy TTL cache

@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn detects_prod_shaped_archived_history_account() {
-        assert!(is_archived_history_account(&archived("07.01.2026", "REDACTED-0000-4000-8000-000000000001")));
+        assert!(is_archived_history_account(&archived("07.01.2026", "aaaa0000-0000-4000-8000-000000000001")));
     }
 
     #[test]

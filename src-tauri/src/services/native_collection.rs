@@ -4483,10 +4483,10 @@ mod tests {
                    "institution": {"name": "CA"}})
         };
         let accounts = vec![
-            make("Plan Epargne en Action", "pea-main", 100, REDACTED, 28, 0.0),
-            make("Plan d'Epargne en Actions PME", "pea-pme", 100, REDACTED, 4, 0.0),
-            make("Compte espèce PEA", "espece-pea-a", 100, REDACTED, 0, 300.0),
-            make("Compte espèce PEA", "espece-pea-b", 100, REDACTED, 0, 0.82),
+            make("Plan Epargne en Action", "pea-main", 100, 2000001, 28, 0.0),
+            make("Plan d'Epargne en Actions PME", "pea-pme", 100, 2000002, 4, 0.0),
+            make("Compte espèce PEA", "espece-pea-a", 100, 2000003, 0, 300.0),
+            make("Compte espèce PEA", "espece-pea-b", 100, 2000004, 0, 0.82),
         ];
         let mut saved_links = HashMap::new();
         // Slug-based links: precise, unambiguous

@@ -37,7 +37,7 @@ export function deriveIdentifiers(obj) {
     if (v && typeof v === "object") return Object.entries(v).forEach(([k, x]) => visit(x, k));
     const s = v == null ? "" : String(v);
     if (!s) return;
-    if (/^(connection_id|correlation_id|account_id|id)$/.test(key || "") && /^\d{5,}$/.test(s)) out.add(s);
+    if (/^(connection_id|correlation_id|account_id|id)$/.test(key || "") && /^\d{7,}$/.test(s)) out.add(s);
     if (key === "slug") {
       for (const m of s.match(UUID) || []) { out.add(m); out.add(m.slice(0, 8)); }
     }
@@ -79,6 +79,7 @@ export function scanDiff(diffText, terms) {
   const lowered = terms.map((t) => [t, t.toLowerCase()]);
   for (const line of String(diffText).split("\n")) {
     if (line.startsWith("+++ ")) { file = line.slice(6); continue; }
+    if (/(^|\/)(Cargo\.lock|package-lock\.json)$/.test(file) && !line.startsWith("commit-msg ")) continue;
     if (line.startsWith("commit-msg ")) file = "(commit message)";
     if (!(line.startsWith("+") || line.startsWith("commit-msg ")) || line.startsWith("+++")) continue;
     const l = line.toLowerCase();

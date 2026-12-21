@@ -1,0 +1,128 @@
+/*
+ * Alfred visual system (v0.5.0) — fonts, colour tokens (light + dark), and
+ * the bridge from the pre-0.5 variable names so every surface follows the
+ * selected theme. Reference: the validated v0.5.0 UI redesign mockup.
+ *
+ * Fonts are bundled (the app works offline): Manrope (headings, figures) and
+ * Inter (text), both SIL Open Font License 1.1 — see shared/fonts/OFL-*.txt.
+ *
+ * Theme: `data-theme` on <html> — "light", "dark", "midnight" (darker dark),
+ * or "system" (follows the OS). Provenance colours (--data steel blue,
+ * --ai Alfred green) are kept separate from the semantic ones.
+ */
+
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url(/shared/fonts/manrope-latin-wght-normal.woff2) format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url(/shared/fonts/manrope-latin-ext-wght-normal.woff2) format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(/shared/fonts/inter-latin-wght-normal.woff2) format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(/shared/fonts/inter-latin-ext-wght-normal.woff2) format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+  --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
+  --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
+  --data: #2e6a9a; --data-soft: #e3eef7;
+  --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
+  --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
+  --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
+  --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
+  --scrim: rgba(12, 18, 24, 0.45);
+  --f-display: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --f-body: "Inter", "Segoe UI", system-ui, sans-serif;
+  --r: 12px;
+  color-scheme: light;
+}
+
+/* Dark tokens: explicit dark/midnight, or "system" on a dark OS. */
+:root[data-theme="dark"], :root[data-theme="midnight"] {
+  --bg: #0c1218; --surface: #131b23; --surface-2: #18222c; --line: #243140;
+  --fg: #e5ecf2; --muted: #93a3b3; --faint: #6c7c8c;
+  --data: #79b2e0; --data-soft: #16283a; --ai: #62d08c; --ai-soft: #143024; --on-ai: #08140d;
+  --warn: #e3a93f; --warn-soft: #33270f; --bad: #ef7d73; --bad-soft: #3a1b19;
+  --good: #62d08c; --neutral-chip: #1e2a35; --side: #0f161d;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.25);
+  --scrim: rgba(0, 0, 0, 0.6);
+  color-scheme: dark;
+}
+:root[data-theme="midnight"] { --bg: #05090d; --surface: #0b1117; --surface-2: #101820; --side: #070b10; }
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    --bg: #0c1218; --surface: #131b23; --surface-2: #18222c; --line: #243140;
+    --fg: #e5ecf2; --muted: #93a3b3; --faint: #6c7c8c;
+    --data: #79b2e0; --data-soft: #16283a; --ai: #62d08c; --ai-soft: #143024; --on-ai: #08140d;
+    --warn: #e3a93f; --warn-soft: #33270f; --bad: #ef7d73; --bad-soft: #3a1b19;
+    --good: #62d08c; --neutral-chip: #1e2a35; --side: #0f161d;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.25);
+    --scrim: rgba(0, 0, 0, 0.6);
+    color-scheme: dark;
+  }
+}
+
+/* Bridge: pre-0.5 variable names resolve to the tokens. */
+:root, :root[data-theme] {
+  --layer-canvas: var(--bg);
+  --layer-orbit: var(--bg);
+  --surface-card: var(--surface);
+  --surface-muted: var(--surface-2);
+  --surface-strong: var(--surface-2);
+  --surface-elevated: var(--surface);
+  --text-primary: var(--fg);
+  --text-secondary: var(--muted);
+  --text-strong: var(--fg);
+  --border-soft: var(--line);
+  --border-strong: var(--faint);
+  --accent: var(--ai);
+  --accent-ink: var(--on-ai);
+  --accent-strong: var(--ai);
+  --state-loading: var(--data);
+  --state-success: var(--good);
+  --state-error: var(--bad);
+  --state-warning: var(--warn);
+  --state-degraded: var(--warn);
+  --focus-ring: 0 0 0 2px var(--data);
+  --field-bg: var(--surface);
+  --shadow-soft: var(--shadow);
+  --shadow-strong: var(--shadow);
+  --sea-text: var(--fg);
+  --sea-accent: var(--ai);
+  --sea-link: var(--data);
+  --sea-card: var(--surface);
+  --sea-card-bg: var(--surface);
+}
+
+body {
+  font-family: var(--f-body);
+  font-size: 14px;
+  line-height: 1.5;
+  background: var(--bg);
+  color: var(--fg);
+}
+h1, h2, h3, h4 { font-family: var(--f-display); }
+.num, .tabular { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--data); outline-offset: 2px; }

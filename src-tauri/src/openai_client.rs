@@ -72,6 +72,14 @@ impl AuthKind {
             Self::ChatGpt => "chatgpt",
         }
     }
+
+    /// Run-statistics auth kind: `apikey` or `siwc` (Sign in with ChatGPT).
+    fn telemetry_kind(self) -> &'static str {
+        match self {
+            Self::ApiKey => "apikey",
+            Self::ChatGpt => "siwc",
+        }
+    }
 }
 
 /// A bearer credential for `/v1` requests.
@@ -964,7 +972,15 @@ pub(crate) fn parse_response_stream(
                             let (total, input, output_t) = (field("total_tokens"), field("input_tokens"), field("output_tokens"));
                             if total > 0 {
                                 if let Some(ref cb) = on_progress {
-                                    cb(0, 0, &format!("tokens:{total}:{input}:{output_t}"));
+                                    let telemetry = crate::llm_backend::TokenTelemetry {
+                                        total,
+                                        input,
+                                        output: output_t,
+                                        stream: String::new(),
+                                        auth_kind: kind.telemetry_kind().to_string(),
+                                        model: str_at(resp_obj, "/model"),
+                                    };
+                                    cb(0, 0, &telemetry.label());
                                 }
                                 out.usage = json!({
                                     "total_tokens": total,

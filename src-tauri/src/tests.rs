@@ -6160,7 +6160,8 @@ use crate::storage::read_json_file;
         // 1 native call: 1M input + 1M output → $1.25 + $10 = $11.25 →
         // around 10.46 EUR at 0.93 conversion (we just assert ratio bounds).
         let events = vec![
-            json!({"type":"token_usage","mode":"native","total":2_000_000,"input":1_000_000,"output":1_000_000}),
+            json!({"type":"token_usage","mode":"native","total":2_000_000,"input":1_000_000,"output":1_000_000,
+                   "stream":"","auth_kind":"apikey","model":"gpt-5"}),
         ];
         write_progress_jsonl(&tmp, run_id, &events);
         let stats = crate::run_stats::aggregate_from_progress_file(
@@ -6174,10 +6175,82 @@ use crate::storage::read_json_file;
         // At any conversion in [0.85, 1.05] EUR/USD that lands within
         // [9.56, 11.81] EUR — bracket the published live rate.
         assert!(cost_eur > 9.5 && cost_eur < 12.0, "expected cost in [9.5, 12.0] EUR, got {cost_eur}");
-        let model = usage.get("model").and_then(|v| v.as_str())
-            .expect("model must be present and stringly typed");
-        assert!(!model.is_empty(), "model must not be empty");
+        assert_eq!(usage.get("model").and_then(|v| v.as_str()), Some("gpt-5"),
+            "model = the one the provider reported");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn token_usage_codex_sums_per_thread_maxima_across_parallel_batches() {
+        // Codex batches run on several app-server threads at once; each
+        // thread reports its own CUMULATIVE usage. The run consumed the sum
+        // of every thread's final count — a single max over the run kept
+        // only the largest batch.
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_tokens_threads_{}", now_epoch_ms()));
+        let run_id = "run_codex_threads";
+        let ev = |stream: &str, total: u64, input: u64, output: u64| json!({
+            "type":"token_usage","mode":"codex","total":total,"input":input,"output":output,
+            "stream":stream,"auth_kind":"codex-oauth","model":"gpt-6.3-astra"});
+        let events = vec![
+            ev("thr-a", 500, 400, 100),
+            ev("thr-b", 800, 700, 100),
+            ev("thr-a", 1200, 1000, 200),
+            ev("thr-b", 3000, 2600, 400),
+            ev("thr-c", 1000, 900, 100),
+        ];
+        write_progress_jsonl(&tmp, run_id, &events);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), run_id);
+        let usage = &stats["token_usage"];
+        assert_eq!(usage["total_tokens"], json!(1200 + 3000 + 1000));
+        assert_eq!(usage["input_tokens"], json!(1000 + 2600 + 900));
+        assert_eq!(usage["output_tokens"], json!(200 + 400 + 100));
+        assert_eq!(usage["codex_threads"], json!(3));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_statistics_record_the_engine_that_served_the_run() {
+        let _guard = env_lock();
+        let tmp = std::env::temp_dir().join(format!("alfred_test_engine_{}", now_epoch_ms()));
+        let codex = vec![
+            json!({"type":"token_usage","mode":"codex","total":10,"input":8,"output":2,
+                   "stream":"t1","auth_kind":"codex-apikey","model":"gpt-6.3-astra"}),
+        ];
+        write_progress_jsonl(&tmp, "run_engine_codex", &codex);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_codex");
+        assert_eq!(stats["llm_engine"]["backend"], json!("codex"));
+        assert_eq!(stats["llm_engine"]["auth_kind"], json!("codex-apikey"));
+        assert_eq!(stats["llm_engine"]["model"], json!("gpt-6.3-astra"));
+
+        let native = vec![
+            json!({"type":"token_usage","mode":"native","total":10,"input":8,"output":2,
+                   "stream":"","auth_kind":"siwc","model":"gpt-6.3-astra"}),
+        ];
+        write_progress_jsonl(&tmp, "run_engine_native", &native);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_native");
+        assert_eq!(stats["llm_engine"]["backend"], json!("native"));
+        assert_eq!(stats["llm_engine"]["auth_kind"], json!("siwc"));
+
+        // Pre-engine-field runs: no claim.
+        write_progress_jsonl(&tmp, "run_engine_legacy", &[json!({"type":"token_usage","total":5,"input":4,"output":1})]);
+        let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), "run_engine_legacy");
+        assert!(stats["llm_engine"].is_null());
+        assert!(stats["token_usage"]["model"].is_null());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_index_summary_exposes_engine_and_tokens() {
+        let run_state = json!({
+            "run_id": "r1",
+            "orchestration": {"status": "completed"},
+            "llm_engine": {"backend": "codex", "auth_kind": "codex-oauth", "model": "gpt-6.3-astra"},
+            "run_statistics": {"token_usage": {"total_tokens": 4200}},
+        });
+        let summary = crate::run_index::summary_from_run_state(&run_state);
+        assert_eq!(summary["llm_engine"]["auth_kind"], json!("codex-oauth"));
+        assert_eq!(summary["total_tokens"], json!(4200));
     }
     // ═════════════════════════════════════════════════════════════════════
     // v0.3.2 P0-1 + P0-4 + P0-5 — Canonical-key cluster (Worktree A)

@@ -922,7 +922,8 @@ function renderReport(payload) {
   const reportCostNode = document.getElementById("report-cost");
   if (reportCostNode) {
     if (model.tokenUsage) {
-      reportCostNode.textContent = `${model.tokenUsage.costLabel} — ${model.tokenUsage.tokensLabel} (${model.tokenUsage.model})`;
+      const usedModel = model.tokenUsage.model ? ` (${model.tokenUsage.model})` : "";
+      reportCostNode.textContent = `${model.tokenUsage.costLabel} — ${model.tokenUsage.tokensLabel}${usedModel}`;
       reportCostNode.classList.remove("hidden");
     } else {
       reportCostNode.textContent = "";

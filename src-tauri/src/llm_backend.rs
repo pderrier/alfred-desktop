@@ -20,6 +20,51 @@ pub fn is_telemetry_label(label: &str) -> bool {
     label.starts_with("tokens:") || label.starts_with("rate_limit:")
 }
 
+/// Token usage carried by a `tokens:` progress label:
+/// `tokens:<total>:<input>:<output>:<stream>:<auth_kind>:<model>`.
+///
+/// - native: one label per completed call (`stream` empty) → summed.
+/// - codex: cumulative usage of one app-server thread (`stream` = thread id)
+///   → max per stream, summed across streams (batches run on parallel
+///   threads), so both engines' totals mean "tokens consumed by the run".
+///
+/// `auth_kind` is `codex-oauth` | `codex-apikey` | `siwc` | `apikey`;
+/// `model` is the model the provider reports having used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenTelemetry {
+    pub total: u64,
+    pub input: u64,
+    pub output: u64,
+    pub stream: String,
+    pub auth_kind: String,
+    pub model: String,
+}
+
+impl TokenTelemetry {
+    pub fn label(&self) -> String {
+        let field = |s: &str| s.replace(':', "_");
+        format!(
+            "tokens:{}:{}:{}:{}:{}:{}",
+            self.total,
+            self.input,
+            self.output,
+            field(&self.stream),
+            field(&self.auth_kind),
+            self.model
+        )
+    }
+
+    /// Parse a `tokens:` label. The three counters are required; the engine
+    /// fields are empty on labels that predate them.
+    pub fn parse(label: &str) -> Option<Self> {
+        let mut parts = label.strip_prefix("tokens:")?.splitn(6, ':');
+        let mut count = || parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+        let (total, input, output) = (count()?, count()?, count()?);
+        let mut text = || parts.next().unwrap_or_default().to_string();
+        Some(Self { total, input, output, stream: text(), auth_kind: text(), model: text() })
+    }
+}
+
 /// Resolve which backend to use. Priority:
 /// 1. `ALFRED_LLM_BACKEND` env var
 /// 2. `llm_backend` runtime setting (a persisted removed value is migrated by
@@ -151,7 +196,29 @@ pub fn current_backend_name() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::backend_from_env;
+    use super::{backend_from_env, TokenTelemetry};
+
+    #[test]
+    fn token_label_round_trips_engine_fields() {
+        let t = TokenTelemetry {
+            total: 300, input: 250, output: 50,
+            stream: "thr:1".into(), auth_kind: "codex-oauth".into(), model: "gpt-5.1-codex".into(),
+        };
+        let parsed = TokenTelemetry::parse(&t.label()).unwrap();
+        assert_eq!(parsed.stream, "thr_1", "':' in a stream id cannot break the label");
+        assert_eq!((parsed.total, parsed.input, parsed.output), (300, 250, 50));
+        assert_eq!(parsed.auth_kind, "codex-oauth");
+        assert_eq!(parsed.model, "gpt-5.1-codex");
+    }
+
+    #[test]
+    fn legacy_token_label_parses_without_engine_fields() {
+        let parsed = TokenTelemetry::parse("tokens:279262:277909:1353").unwrap();
+        assert_eq!(parsed.total, 279262);
+        assert!(parsed.stream.is_empty() && parsed.auth_kind.is_empty() && parsed.model.is_empty());
+        assert!(TokenTelemetry::parse("rate_limit:12%").is_none());
+        assert!(TokenTelemetry::parse("tokens:x:1:2").is_none());
+    }
 
     #[test]
     fn env_backend_maps_removed_native_oauth_to_codex() {

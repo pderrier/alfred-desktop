@@ -107,6 +107,30 @@ where
 /// Test-only: clear the in-memory line-memory cache so the next access
 /// reloads from the (possibly freshly seeded) disk path. Keeps unit tests
 /// hermetic — without this, the singleton would bleed state across tests.
+/// JSONL progress event for a telemetry label (`tokens:` / `rate_limit:`),
+/// read back by `run_stats::aggregate_from_progress_file`. `mode` tells the
+/// aggregator how to total: `native` = one event per call (summed), `codex`
+/// = cumulative per app-server thread (`stream`; max per stream, summed
+/// across streams). `auth_kind` / `model` record the engine that served it.
+fn telemetry_progress_event(label: &str, mode: &str) -> Value {
+    match crate::llm_backend::TokenTelemetry::parse(label) {
+        Some(t) => json!({
+            "type": "token_usage",
+            "mode": mode,
+            "total": t.total,
+            "input": t.input,
+            "output": t.output,
+            "stream": t.stream,
+            "auth_kind": t.auth_kind,
+            "model": t.model,
+        }),
+        None => json!({
+            "type": "rate_limit",
+            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
+        }),
+    }
+}
+
 #[cfg(test)]
 pub fn line_memory_reset_for_tests() {
     let mut guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -3099,29 +3123,7 @@ impl McpBatchDispatchQueue {
                                 let path = pdd2.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
                                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                                     use std::io::Write;
-                                    let event = if label.starts_with("tokens:") {
-                                        let parts: Vec<&str> = label.split(':').collect();
-                                        // Tag with `mode: "native"` so the run_stats
-                                        // aggregator sums per-call totals across
-                                        // parallel lines (each native call emits one
-                                        // event at response.completed — see
-                                        // openai_client.rs:594-617). Codex events
-                                        // are cumulative-per-thread and must keep
-                                        // max-semantics, which run_stats does when
-                                        // `mode != "native"`.
-                                        serde_json::json!({
-                                            "type": "token_usage",
-                                            "mode": "native",
-                                            "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                            "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                            "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                        })
-                                    } else {
-                                        serde_json::json!({
-                                            "type": "rate_limit",
-                                            "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-                                        })
-                                    };
+                                    let event = telemetry_progress_event(label, "native");
                                     let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
                                 }
                                 return;
@@ -3184,24 +3186,7 @@ impl McpBatchDispatchQueue {
                         let path = pdd.join("runtime-state").join(format!("{prid}_mcp_progress.jsonl"));
                         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                             use std::io::Write;
-                            let event = if label.starts_with("tokens:") {
-                                let parts: Vec<&str> = label.split(':').collect();
-                                // Codex batch dispatch — emits cumulative
-                                // per-thread updates. `mode: "codex"` keeps
-                                // max-semantics in the aggregator.
-                                serde_json::json!({
-                                    "type": "token_usage",
-                                    "mode": "codex",
-                                    "total": parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                    "input": parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                    "output": parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                                })
-                            } else {
-                                serde_json::json!({
-                                    "type": "rate_limit",
-                                    "used_pct": label.trim_start_matches("rate_limit:").trim_end_matches('%'),
-                                })
-                            };
+                            let event = telemetry_progress_event(label, "codex");
                             let _ = writeln!(file, "{}", serde_json::to_string(&event).unwrap_or_default());
                         }
                         return;

@@ -925,9 +925,55 @@ fn codex_model_for_turn(client: &mut AppServerClient) -> Result<Option<String>> 
     crate::llm_models::unusable_models().select(cached.as_deref().unwrap_or_default())
 }
 
+/// Engine facts of one codex thread, stamped on its token telemetry so a
+/// run records which credential and model actually served it.
+struct ThreadEngine {
+    id: String,
+    model: String,
+    auth_kind: &'static str,
+}
+
+/// The codex CLI credential in use: `codex-oauth` (ChatGPT login) or
+/// `codex-apikey` (`codex login --with-api-key`).
+pub fn codex_auth_kind() -> &'static str {
+    match auth_mode() {
+        Ok("chatgpt") => "codex-oauth",
+        Ok("apikey") => "codex-apikey",
+        _ => "codex-unknown",
+    }
+}
+
+/// `tokens:` label for a `thread/tokenUsage/updated` notification (cumulative
+/// for the thread). `None` when the update carries no tokens.
+fn codex_token_label(thread: &ThreadEngine, params: &Value) -> Option<String> {
+    let count = |field: &str| {
+        params
+            .pointer(&format!("/tokenUsage/total/{field}"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+    let total = count("totalTokens");
+    if total == 0 {
+        return None;
+    }
+    Some(
+        crate::llm_backend::TokenTelemetry {
+            total,
+            input: count("inputTokens"),
+            output: count("outputTokens"),
+            stream: thread.id.clone(),
+            auth_kind: thread.auth_kind.to_string(),
+            model: thread.model.clone(),
+        }
+        .label(),
+    )
+}
+
 /// `thread/start` with the chosen model (omitted → codex config default).
-/// Returns the new thread id and records it as the client's active thread.
-fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<String> {
+/// Records the new thread as the client's active thread and returns its
+/// engine facts (the model codex reports for the thread, else the requested
+/// one).
+fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<ThreadEngine> {
     let mut params = json!({ "approvalPolicy": "never" });
     if let Some(m) = model {
         params["model"] = json!(m);
@@ -941,7 +987,14 @@ fn start_thread(client: &mut AppServerClient, model: Option<&str>) -> Result<Str
         .ok_or_else(|| anyhow!("codex_app_server_no_thread_id"))?
         .to_string();
     client.active_thread_id = Some(tid.clone());
-    Ok(tid)
+    let reported_model = resp
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .or(model)
+        .unwrap_or("codex-default")
+        .to_string();
+    Ok(ThreadEngine { id: tid, model: reported_model, auth_kind: codex_auth_kind() })
 }
 
 /// Run one turn (`turn` = thread/start + turn/start + stream) with the
@@ -1043,7 +1096,8 @@ fn run_turn_with_model(
 ) -> Result<Value> {
     {
         // 1. Start a new thread
-        let thread_id = start_thread(client, model)?;
+        let thread = start_thread(client, model)?;
+        let thread_id = thread.id.clone();
 
         // 2. Start a turn with the prompt
         let turn_req_id = client.send_request(
@@ -1211,25 +1265,8 @@ fn run_turn_with_model(
                             }
                         }
                         "thread/tokenUsage/updated" => {
-                            if let Some(ref cb) = on_progress {
-                                let total = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("totalTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let input = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("inputTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let output = params.get("tokenUsage")
-                                    .and_then(|u| u.get("total"))
-                                    .and_then(|t| t.get("outputTokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                if total > 0 {
-                                    cb(bytes_received, 0, &format!("tokens:{total}:{input}:{output}"));
-                                }
+                            if let (Some(cb), Some(label)) = (on_progress, codex_token_label(&thread, params)) {
+                                cb(bytes_received, 0, &label);
                             }
                         }
                         "account/rateLimits/updated" => {
@@ -1296,7 +1333,8 @@ fn run_synthesis_turn_with_model(
     prompt: &str,
     on_progress: &Option<CodexProgressFn>,
 ) -> Result<Value> {
-    let thread_id = start_thread(client, model)?;
+    let thread = start_thread(client, model)?;
+    let thread_id = thread.id.clone();
 
     let turn_req_id = client.send_request("turn/start", json!({
         "threadId": thread_id,
@@ -1355,11 +1393,8 @@ fn run_synthesis_turn_with_model(
                         break;
                     }
                     "thread/tokenUsage/updated" => {
-                        if let Some(ref cb) = on_progress {
-                            let total = params.pointer("/tokenUsage/total/totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let input = params.pointer("/tokenUsage/total/inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output = params.pointer("/tokenUsage/total/outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            cb(bytes_received, 0, &format!("tokens:{total}:{input}:{output}"));
+                        if let (Some(cb), Some(label)) = (on_progress, codex_token_label(&thread, params)) {
+                            cb(bytes_received, 0, &label);
                         }
                     }
                     _ => {}

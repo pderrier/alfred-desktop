@@ -96,6 +96,12 @@ pub fn summary_from_run_state(run_state: &Value) -> Value {
         "valeur_totale": portfolio.get("valeur_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
         "error_code": orch.get("error_code").and_then(|v| v.as_str()),
         "error_message": orch.get("error_message").and_then(|v| v.as_str()),
+        // Engine comparison (codex vs native): who served the run and what
+        // it consumed (same token meaning for both engines — run_stats).
+        "llm_engine": run_state.get("llm_engine").cloned().unwrap_or(Value::Null),
+        "total_tokens": run_state
+            .pointer("/run_statistics/token_usage/total_tokens")
+            .and_then(|v| v.as_u64()),
     })
 }
 

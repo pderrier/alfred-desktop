@@ -904,7 +904,8 @@ export function buildTokenUsageView(latestRun) {
     inputTokens,
     outputTokens,
     costEur,
-    model: model || "gpt-5",
+    // Model(s) the provider reported for the run; null on older runs.
+    model: model || null,
     // Pre-formatted display strings so the renderer stays trivial.
     tokensLabel: `${totalTokens.toLocaleString("fr-FR")} tokens (in ${inputTokens.toLocaleString("fr-FR")} / out ${outputTokens.toLocaleString("fr-FR")})`,
     costLabel: `Coût estimé : ${costEur.toFixed(2)} €`,

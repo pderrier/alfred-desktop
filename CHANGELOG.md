@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.5.0
+
+**Required update.** A redesigned app: clearer, more reliable, and cheaper on your ChatGPT usage.
+
+### A new interface
+
+- **Accounts on the left, your account on the right.** Each account shows its value and status; a running analysis shows its live progress right in the list. Hidden accounts are grouped at the bottom.
+- **"Pendant l'analyse": follow a run as it happens.** Three clear steps (data collection, line analysis, plan synthesis) with a time estimate, Alfred's running commentary with a timestamped journal, and a reliable status for every line (waiting, collecting, analysing, retry, done, failed) with filters.
+- **"Résultat": what matters first.** The plan synthesis, then the proposed actions, then your positions. Selecting a position opens a detail panel (instead of the old crowded window) with a clear "what Alfred suggests" card and tabs for the reasoning, detailed analysis, data and history.
+- **See where every piece of information comes from.** Facts collected by Alfred (price, fundamentals, technicals, news, line memory) and what the AI wrote are shown distinctly. Each position shows five small icons — green, amber or red — telling you which data the AI actually had, and the AI's own web searches are listed separately.
+- **Your orders, ready to send.** Tick the proposed actions you want, export them as CSV, or open an e-mail draft listing the orders (to yourself or someone else) in your mail app. Alfred never sends mail and never places orders itself.
+- New app icon, refreshed typography, light and dark themes, readable connection screen at any window size.
+
+### Connection to OpenAI
+
+- **Clearer choice.** "Moteur Codex (recommandé)" with your ChatGPT subscription or an OpenAI API key (billed per use), and a separate "Bêta" section for Alfred's own analysis engine with "Se connecter avec ChatGPT".
+- **Usage limit shown as such.** When your ChatGPT/Codex usage limit is reached, Alfred says so (with the time it comes back when known) instead of showing you as disconnected, and no longer switches to your API key behind your back — using the key is now an explicit choice.
+
+### More reliable, less expensive
+
+- **Stop really stops.** "Arrêter l'analyse" now interrupts the analysis immediately; finished lines are kept.
+- **Long analyses keep their shared insights.** Sessions are renewed during long runs, so news and insights found after the first 10 minutes are saved too.
+- **Narration costs far less.** The running commentary now updates every 30 s with a lighter model and without the heavy tool setup.
+- **Faster, cheaper analysis engine.** Fair use of parallel workers, no wasted retries on watchlist lines, server-requested waits respected, and accurate token accounting per line.
+- **Cash-account assistant fixed.** It opens once, after startup, in French, only for accounts that really need an answer, and remembers your answers.
+- **Removed:** the old "Native+OAuth" mode (users of it are moved to the Codex engine automatically).
+
+### Compatibility
+
+- **Required.** Earlier versions miss the run-session renewal and the usage-limit handling.
+- Privacy unchanged — your sign-in tokens never leave your computer except to OpenAI.
+
 ## v0.4.18
 
 **Optional update.** Sign in with your ChatGPT account directly, cleaner account list, and several fixes.

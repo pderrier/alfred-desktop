@@ -194,6 +194,15 @@ pub fn download_update(url: &str, expected_sha256: Option<&str>) -> Result<serde
     Ok(json!({ "path": final_path.display().to_string() }))
 }
 
+/// Arguments for the Tauri NSIS installer when it is launched as an update
+/// (same flags as Tauri's own updater):
+/// - `/P`      passive: progress bar only — skips the "already installed /
+///             uninstall first?" page users were shown on every update;
+/// - `/UPDATE` update mode: the previous version is removed in update mode,
+///             user data and shortcuts are kept;
+/// - `/R`      relaunch Alfred when the install finishes.
+const WINDOWS_UPDATE_INSTALLER_ARGS: [&str; 3] = ["/P", "/UPDATE", "/R"];
+
 pub fn install_update(installer_path: &str) -> Result<serde_json::Value> {
     let path = Path::new(installer_path);
     if !path.exists() {
@@ -212,6 +221,7 @@ pub fn install_update(installer_path: &str) -> Result<serde_json::Value> {
     #[cfg(not(target_os = "macos"))]
     {
         Command::new(path)
+            .args(WINDOWS_UPDATE_INSTALLER_ARGS)
             .spawn()
             .map_err(|e| anyhow!("updater_installer_launch_failed:{e}"))?;
     }
@@ -280,6 +290,13 @@ fn sha256_file(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_update_installer_runs_passive_update_and_relaunches() {
+        // Without these flags the NSIS installer opened its interactive
+        // "already installed — uninstall first?" page on every update.
+        assert_eq!(WINDOWS_UPDATE_INSTALLER_ARGS, ["/P", "/UPDATE", "/R"]);
+    }
 
     #[test]
     fn test_parse_version() {

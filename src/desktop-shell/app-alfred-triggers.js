@@ -17,6 +17,7 @@
  */
 
 import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
+import { CASH_WIZARD_COPY, buildCashWizardRows } from "/desktop-shell/cash-account-links.js";
 import { buildNarrationContext } from "/desktop-shell/app-alfred-narration-context.js";
 import { buildRunStageContext } from "/desktop-shell/app-alfred-run-stage-context.js";
 
@@ -408,40 +409,29 @@ export function registerDefaultTriggers(overlay) {
         ? finaryMeta.ambiguous_cash_groups
         : [];
       if (groups.length === 0) return null;
-      // Check if user already linked all ambiguous groups
+      // The automatic question was already offered this session: no nudge
+      // on top of it.
+      if (window.__cashLinks?.offeredThisSession?.()) return null;
+      let pending = 0;
       try {
         const prefs = await invoke("get_user_preferences_local") || {};
-        const savedLinks = prefs?.cash_account_links || {};
-        const allInvestmentNames = groups.flatMap((g) =>
-          (g.investment_accounts || []).map((a) => a.name)
-        );
-        const allCovered = allInvestmentNames.every((name) => savedLinks[name]);
-        if (allCovered) return null; // all already linked
-      } catch { /* proceed */ }
-      const uncoveredCount = groups.length;
+        pending = buildCashWizardRows(groups, prefs?.cash_account_links || {}).length;
+      } catch { return null; }
+      if (pending === 0) return null; // every account already answered
       return {
-        initialMessage:
-          `I found ${uncoveredCount} cash account${uncoveredCount !== 1 ? "s" : ""} that ` +
-          `${uncoveredCount !== 1 ? "aren't" : "isn't"} linked to investment accounts. ` +
-          "This affects your cash balance accuracy.",
+        initialMessage: CASH_WIZARD_COPY.nudge(pending),
         actions: [
           {
-            label: "Link now",
-            callback: () => {
-              // Trigger the cash matching wizard for the first uncovered group
-              if (typeof window.__openCashWizard === "function") {
-                window.__openCashWizard(groups);
-              }
-            }
+            label: CASH_WIZARD_COPY.linkNow,
+            // Same opener + save path as the automatic question.
+            callback: () => { window.__cashLinks?.promptNow?.(); }
           },
-          { label: "Later", dismiss: true, snoozeDuration: 86400000 }
+          { label: CASH_WIZARD_COPY.later, dismiss: true, snoozeDuration: 86400000 }
         ],
         systemContext:
-          `There are ${uncoveredCount} ambiguous cash account group(s) that need linking. ` +
-          "Help the user understand why cash account linking matters for accurate portfolio tracking.",
-        chatMessage:
-          `I found ${uncoveredCount} cash account${uncoveredCount !== 1 ? "s" : ""} that need linking. ` +
-          "Let me explain why this matters and help you set it up."
+          `${pending} compte(s) d'investissement n'ont pas encore de compte espèces lié. ` +
+          "Explique en français (tutoiement) pourquoi ce lien compte pour connaître les liquidités de chaque compte.",
+        chatMessage: CASH_WIZARD_COPY.nudge(pending)
       };
     },
     enabled: true
@@ -775,10 +765,10 @@ export function registerDefaultTriggers(overlay) {
               const strategyMatch = lastAssistant.content.match(/STRATEGY:\s*\n([\s\S]*?)(?:\n\n|$)/i);
               if (strategyMatch) {
                 const strategy = strategyMatch[1].trim();
-                const prefs2 = await invoke("get_user_preferences_local") || {};
-                if (!prefs2.guidelines_by_account) prefs2.guidelines_by_account = {};
-                prefs2.guidelines_by_account[account] = strategy;
-                await invoke("save_user_preferences_local", { prefs: prefs2 });
+                // Per-account patch (merged server-side).
+                await invoke("save_user_preferences_local", {
+                  prefs: { guidelines_by_account: { [account]: strategy } },
+                });
                 window.__SHELL_LAYOUT?.showToast?.("Investment strategy saved — next analysis will use it.", "success");
               }
             } catch { /* best effort */ }

@@ -12,28 +12,11 @@ import { partitionSidebarAccounts } from "/desktop-shell/account-visibility-mode
 import { formatBridgeError, isErrorCritical, extractErrorCode } from "/shared/run-operations-controller.js";
 import { parseStructuredErrorCode } from "/shared/bridge-client.js";
 import { displayQuotaAwareError } from "/desktop-shell/quota-copy.js";
-import { openCashMatchingWizard, openChatWizard } from "/desktop-shell/app-chat-wizard.js";
+import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
 import { openCsvConfirmModal } from "/desktop-shell/app-csv-confirm-modal.js";
 import { openDiscussionHistoryModal, buildDiscussionGuidance } from "/desktop-shell/discussion-memory.js";
 
 // ── Helpers ──────────────────────────────────────────────────────
-
-/**
- * Strip trailing parenthesized display text and resolve against canonical names.
- * E.g. "Livret A (24,029.00 €)" → "Livret A" → matched to canonical "Livret A".
- */
-function resolveWizardName(rawName, canonicalNames) {
-  const stripped = (rawName || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
-  if (canonicalNames.includes(stripped)) return stripped;
-  const lower = stripped.toLowerCase();
-  const ci = canonicalNames.find((n) => n.toLowerCase() === lower);
-  if (ci) return ci;
-  const sub = canonicalNames.find(
-    (n) => lower.includes(n.toLowerCase()) || n.toLowerCase().includes(lower)
-  );
-  if (sub) return sub;
-  return stripped;
-}
 
 // ── DOM nodes ────────────────────────────────────────────────────
 
@@ -125,7 +108,8 @@ export function initWizard(deps) {
     showErrorModal,
     showToast,
     populateWizardAccounts,
-    setRetrySynthesisVisible
+    setRetrySynthesisVisible,
+    promptCashLinks,
   } = deps;
 
   // ── Internal helpers ─────────────────────────────────────────
@@ -230,10 +214,10 @@ export function initWizard(deps) {
     try {
       const tauriInvoke = window?.__TAURI__?.core?.invoke;
       if (!tauriInvoke) return;
-      const prefs = await tauriInvoke("get_user_preferences_local") || {};
-      if (!prefs.guidelines_by_account) prefs.guidelines_by_account = {};
-      prefs.guidelines_by_account[account] = guidelines;
-      await tauriInvoke("save_user_preferences_local", { prefs });
+      // Per-account patch (merged server-side) — never a stale whole-file copy.
+      await tauriInvoke("save_user_preferences_local", {
+        prefs: { guidelines_by_account: { [account]: guidelines } },
+      });
     } catch { /* save failed */ }
   }
 
@@ -580,72 +564,13 @@ ${insight}` : insight;
       }
       if (account && guidelines) saveGuidelinesForAccount(account, guidelines);
 
-      // Bug 3 fix: Check for unresolved ambiguous cash groups BEFORE starting the run.
-      // If the source is Finary-based and there are uncovered cash mappings, show the
-      // cash wizard first so the mapping is saved before the pipeline reads it.
+      // Unanswered cash-link questions are asked BEFORE the run so the
+      // pipeline reads the links (same opener/save path as everywhere).
       if (source === "finary" || source === "finary_cached") {
-        try {
-          const tauriInvoke = window?.__TAURI__?.core?.invoke;
-          if (tauriInvoke) {
-            const preRunPrefs = await tauriInvoke("get_user_preferences_local") || {};
-            const finaryMeta = getLatestDashboardPayload()?.snapshot?.latest_finary_snapshot || {};
-            const groups = Array.isArray(finaryMeta.ambiguous_cash_groups)
-              ? finaryMeta.ambiguous_cash_groups
-              : [];
-            const savedLinks = preRunPrefs.cash_account_links || {};
-            const uncoveredGroups = groups.filter((g) =>
-              (g.investment_accounts || []).some((a) => !savedLinks[a.name])
-            );
-            if (uncoveredGroups.length > 0) {
-              // Show cash wizard for each uncovered group before proceeding
-              for (const group of uncoveredGroups) {
-                const investmentAccounts = group.investment_accounts || [];
-                const cashAccounts = group.cash_accounts || [];
-                if (investmentAccounts.length === 0 || cashAccounts.length === 0) continue;
-                const currentMapping = {};
-                for (let i = 0; i < investmentAccounts.length; i++) {
-                  if (cashAccounts[i]) {
-                    currentMapping[investmentAccounts[i].name] = cashAccounts[i].fiats_sum;
-                  }
-                }
-                const wizResult = await openCashMatchingWizard({
-                  investmentAccounts,
-                  cashAccounts,
-                  currentMapping,
-                });
-                if (wizResult) {
-                  const prefs = await tauriInvoke("get_user_preferences_local") || {};
-                  if (!prefs.cash_account_links) prefs.cash_account_links = {};
-                  // Strip trailing parenthesized display text (e.g. "Livret A (24,029.00 €)" → "Livret A")
-                  // and resolve against known canonical names to prevent saving decorated strings.
-                  const knownInvNames = investmentAccounts.map((a) => a.name);
-                  const knownCashSlugs = cashAccounts.map((a) => a.slug || a.name);
-                  for (const [rawKey, rawVal] of Object.entries(wizResult)) {
-                    if (rawKey === "confirmed") continue;
-                    const cleanKey = resolveWizardName(rawKey, knownInvNames);
-                    if (rawVal === "__none__") {
-                      prefs.cash_account_links[cleanKey] = "__none__";
-                    } else {
-                      // Value is a slug (new) or name (legacy) — save directly
-                      const isSlug = knownCashSlugs.includes(rawVal);
-                      prefs.cash_account_links[cleanKey] = isSlug ? rawVal : resolveWizardName(rawVal, knownCashSlugs);
-                    }
-                  }
-                  await tauriInvoke("save_user_preferences_local", { prefs });
-                  try {
-                    // Invalidate cache, then rebuild snapshot with validated cash links.
-                    await tauriInvoke("finary_invalidate_snapshot_local");
-                    await tauriInvoke("finary_sync_snapshot_local");
-                  } catch { /* non-blocking: mapping is still persisted for next collection */ }
-                  showToast("Cash account mapping saved", "success");
-                } else {
-                  // User cancelled — keep mappings unresolved so we request validation again later.
-                  showToast("Cash mapping skipped — it will be requested again until confirmed.", "warning");
-                }
-              }
-            }
-          }
-        } catch { /* cash pre-check failed — proceed anyway */ }
+        const outcome = await promptCashLinks().catch(() => "cancelled");
+        if (outcome === "cancelled") {
+          showToast("Comptes espèces non liés : leurs liquidités resteront inconnues pour cette analyse.", "warning");
+        }
       }
 
       setWizardVisible(false);

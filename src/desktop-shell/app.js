@@ -35,6 +35,11 @@ import {
 } from "/desktop-shell/llm-connection.js";
 import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
 import {
+  createCashLinkPrompter,
+  describeCashLink,
+  saveCashAccountLinks,
+} from "/desktop-shell/cash-account-links.js";
+import {
   resolveAgentGuidanceInputValue
 } from "/desktop-shell/agent-guidance-settings.js";
 import {
@@ -383,7 +388,8 @@ const wizard = initWizard({
   showErrorModal,
   showToast,
   populateWizardAccounts,
-  setRetrySynthesisVisible
+  setRetrySynthesisVisible,
+  promptCashLinks: () => cashLinks.promptNow(currentAmbiguousCashGroups()),
 });
 
 // ── Events ───────────────────────────────────────────────────────
@@ -1422,108 +1428,34 @@ async function refreshDashboardInner() {
     (snapshot.latest_run_summary?.status === "failed" && (snapshot.latest_run_summary?.pending_recommendations_count || 0) > 0);
   setRetrySynthesisVisible(canRetry);
 
-  // Check for ambiguous cash account groups that need user confirmation
-  checkAmbiguousCashGroups(finaryMeta).catch(() => {});
+  // Offer the cash-link question (at most once per session, after the splash)
+  cashLinks.offer(finaryMeta.ambiguous_cash_groups).catch(() => {});
 
   // Phase C: notify Alfred overlay that dashboard data is loaded
   alfredOverlay.notify("dashboard-loaded", { finaryMeta });
 }
 
-/**
- * Given a raw name (possibly decorated with parenthesized amounts), find the
- * closest canonical name from a list. Strips trailing `(...)`, tries exact,
- * case-insensitive, and substring containment matches.
- */
-function findClosestName(rawName, canonicalNames) {
-  const cleaned = (rawName || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
-  if (canonicalNames.includes(cleaned)) return cleaned;
-  const lower = cleaned.toLowerCase();
-  const ci = canonicalNames.find((n) => n.toLowerCase() === lower);
-  if (ci) return ci;
-  const sub = canonicalNames.find(
-    (n) => lower.includes(n.toLowerCase()) || n.toLowerCase().includes(lower)
-  );
-  if (sub) return sub;
-  return cleaned; // best effort
-}
+// ── Cash account links (single ask/save path: cash-account-links.js) ──
 
-/** Track whether we've already prompted for ambiguous cash groups this session */
-let cashWizardShownThisSession = false;
-
-async function checkAmbiguousCashGroups(finaryMeta) {
-  if (cashWizardShownThisSession) return;
-  const groups = Array.isArray(finaryMeta.ambiguous_cash_groups)
-    ? finaryMeta.ambiguous_cash_groups
-    : [];
-  if (groups.length === 0) return;
-
-  // Don't prompt if the user already has saved cash_account_links that cover all ambiguous accounts
-  const tauriInvoke = window?.__TAURI__?.core?.invoke;
-  if (!tauriInvoke) return;
-  try {
-    const prefs = await tauriInvoke("get_user_preferences_local") || {};
-    const savedLinks = prefs?.cash_account_links || {};
-    const allInvestmentNames = groups.flatMap((g) =>
-      (g.investment_accounts || []).map((a) => a.name)
-    );
-    const allCovered = allInvestmentNames.every((name) => savedLinks[name]);
-    if (allCovered) return; // User already confirmed all ambiguous mappings
-  } catch { /* proceed to show wizard */ }
-
-  cashWizardShownThisSession = true;
-
-  // Merge all groups into a single list — one modal with all accounts
-  const allInvAccounts = [];
-  const allCashAccounts = [];
-  const seenCashSlugs = new Set();
-  for (const group of groups) {
-    for (const inv of (group.investment_accounts || [])) allInvAccounts.push(inv);
-    for (const cash of (group.cash_accounts || [])) {
-      const key = cash.slug || cash.name;
-      if (!seenCashSlugs.has(key)) {
-        seenCashSlugs.add(key);
-        allCashAccounts.push(cash);
-      }
-    }
-  }
-  if (allInvAccounts.length === 0 || allCashAccounts.length === 0) return;
-
-  const result = await openCashMatchingWizard({
-    investmentAccounts: allInvAccounts,
-    cashAccounts: allCashAccounts,
-    currentMapping: {},
-  });
-
-  if (result) {
+const cashLinks = createCashLinkPrompter({
+  invoke: (cmd, args) => window.__TAURI__.core.invoke(cmd, args),
+  openWizard: (rows) => openCashMatchingWizard(rows),
+  notify: (message, tone) => showToast(message, tone),
+  // Re-project the snapshot so the new links reach cash / wizard groups.
+  afterSave: async () => {
+    const tauriInv = window?.__TAURI__?.core?.invoke;
     try {
-      const prefs = await tauriInvoke("get_user_preferences_local") || {};
-      if (!prefs.cash_account_links) prefs.cash_account_links = {};
+      await tauriInv("finary_invalidate_snapshot_local");
+      await tauriInv("finary_sync_snapshot_local");
+      await refreshDashboard();
+    } catch { /* links are saved; the next sync applies them */ }
+    await refreshCashLinksSettings();
+  },
+});
 
-      const knownInvNames = allInvAccounts.map((a) => a.name);
-      const knownCashSlugs = allCashAccounts.map((a) => a.slug || a.name);
-      for (const [rawKey, rawVal] of Object.entries(result)) {
-        if (rawKey === "confirmed") continue;
-        const cleanKey = findClosestName(rawKey, knownInvNames);
-        if (rawVal === "__none__") {
-          prefs.cash_account_links[cleanKey] = "__none__";
-        } else {
-          const isSlug = knownCashSlugs.includes(rawVal);
-          prefs.cash_account_links[cleanKey] = isSlug ? rawVal : findClosestName(rawVal, knownCashSlugs);
-        }
-      }
-
-      await tauriInvoke("save_user_preferences_local", { prefs });
-      try {
-        await tauriInvoke("finary_invalidate_snapshot_local");
-        await tauriInvoke("finary_sync_snapshot_local");
-        await refreshDashboard();
-      } catch { /* non-blocking */ }
-      const savedCount = Object.keys(prefs.cash_account_links || {}).length;
-      showToast(`Cash mapping saved (${savedCount} link${savedCount !== 1 ? "s" : ""})`, "success");
-    } catch (err) {
-      showToast(`Failed to save cash mapping: ${err?.message || err}`, "error");
-    }
-  }
+/** Ambiguous groups of the snapshot currently on screen. */
+function currentAmbiguousCashGroups() {
+  return latestDashboardPayload?.snapshot?.latest_finary_snapshot?.ambiguous_cash_groups || [];
 }
 
 function syncAutoRefreshPolicy() {
@@ -1634,8 +1566,9 @@ async function refreshCashLinksSettings() {
       return;
     }
     settingsCashLinksNode.innerHTML = "";
+    const holdings = latestDashboardPayload?.snapshot?.latest_finary_snapshot?.holdings_accounts || [];
     for (const [investmentName, cashNameRaw] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
-      const cashName = cashNameRaw === "__none__" ? "No cash account" : String(cashNameRaw || "");
+      const cashName = describeCashLink(cashNameRaw, holdings);
       const li = document.createElement("li");
       li.className = "memory-item";
       li.style.gap = "0.6rem";
@@ -1650,12 +1583,7 @@ async function refreshCashLinksSettings() {
       `;
       li.querySelector(".cash-link-delete")?.addEventListener("click", async () => {
         try {
-          const p = await tauriInv("get_user_preferences_local") || {};
-          if (p.cash_account_links) {
-            delete p.cash_account_links[investmentName];
-            if (Object.keys(p.cash_account_links).length === 0) delete p.cash_account_links;
-          }
-          await tauriInv("save_user_preferences_local", { prefs: p });
+          await saveCashAccountLinks(tauriInv, { [investmentName]: null });
           await refreshCashLinksSettings();
           showToast(`Removed link for ${investmentName}`, "success");
         } catch (err) {
@@ -2030,6 +1958,8 @@ const bootstrap = initBootstrap({
   refreshHealthPill,
   refreshAccountStatus,
   getLatestFinarySessionPayload: () => latestFinarySessionPayload,
+  // Main UI visible: deferred startup prompts (cash links) may open now.
+  dismissSplash: () => { cashLinks.markUiReady().catch(() => {}); },
   // Root-cause fix (2026-06-18): a paying user holding a valid `redeemed_code`
   // must never land on the free wall. Before the splash health probe can
   // surface the "Quota atteint" modal, reconcile the local entitlement —
@@ -2303,10 +2233,9 @@ settingsCashLinksResetBtn?.addEventListener("click", async () => {
   try {
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (!tauriInv) return;
-    // Block the auto-wizard BEFORE refreshDashboard so it doesn't
-    // re-save the old name-based links immediately after we clear them.
-    cashWizardShownThisSession = true;
-    await tauriInv("save_user_preferences_local", { prefs: { cash_account_links: null } });
+    // "Reset" means unlinked until the user re-links: no automatic offer.
+    cashLinks.skipOfferThisSession();
+    await saveCashAccountLinks(tauriInv, null);
     try {
       await tauriInv("finary_invalidate_snapshot_local");
       await tauriInv("finary_sync_snapshot_local");
@@ -2323,24 +2252,18 @@ settingsCashLinksRelinkBtn?.addEventListener("click", async () => {
     const tauriInv = window?.__TAURI__?.core?.invoke;
     if (!tauriInv) return;
     // Reset saved links first, then re-fetch snapshot so all accounts become ambiguous
-    await tauriInv("save_user_preferences_local", { prefs: { cash_account_links: null } });
+    cashLinks.skipOfferThisSession();
+    await saveCashAccountLinks(tauriInv, null);
     try {
       await tauriInv("finary_invalidate_snapshot_local");
       await tauriInv("finary_sync_snapshot_local");
       await refreshDashboard();
     } catch { /* non-blocking */ }
     // Use freshly-loaded dashboard data
-    const finaryMeta = latestDashboardPayload?.snapshot?.latest_finary_snapshot || {};
-    const groups = Array.isArray(finaryMeta.ambiguous_cash_groups)
-      ? finaryMeta.ambiguous_cash_groups
-      : [];
-    if (groups.length === 0) {
-      showToast("No ambiguous cash groups found — try refreshing your data first", "info");
-      await refreshCashLinksSettings();
-      return;
+    const outcome = await cashLinks.promptNow(currentAmbiguousCashGroups());
+    if (outcome === "nothing") {
+      showToast("No cash account question left — every investment account is resolved", "info");
     }
-    cashWizardShownThisSession = false;
-    await checkAmbiguousCashGroups(finaryMeta);
     await refreshCashLinksSettings();
   } catch (error) {
     showToast(`Re-link failed: ${formatBridgeError(error)}`, "error");
@@ -3391,19 +3314,10 @@ window.__openWizardForAccount = (accountName) => {
 
 // Phase C: bridge functions for proactive triggers
 window.__processOnboardingResult = (history) => processOnboardingResult(history);
-window.__openCashWizard = (groups) => {
-  if (groups && groups.length > 0) {
-    const group = groups[0];
-    const investmentAccounts = group.investment_accounts || [];
-    const cashAccounts = group.cash_accounts || [];
-    if (investmentAccounts.length > 0 && cashAccounts.length > 0) {
-      openCashMatchingWizard({
-        investmentAccounts,
-        cashAccounts,
-        title: "Link Cash Accounts"
-      });
-    }
-  }
+// Alfred overlay "unlinked cash" trigger: same opener as everywhere else.
+window.__cashLinks = {
+  promptNow: () => cashLinks.promptNow(currentAmbiguousCashGroups()),
+  offeredThisSession: () => cashLinks.offeredThisSession(),
 };
 
 // View a specific run from the welcome page

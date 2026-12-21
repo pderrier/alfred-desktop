@@ -8,14 +8,15 @@
  *
  * Usage:
  *   const result = await openChatWizard({
- *     title: "Link Cash Accounts",
- *     systemContext: "You are helping the user match cash accounts...",
- *     initialMessage: "I found 2 investment accounts and 2 cash accounts...",
- *     extractResult: (history) => parseMappingFromHistory(history),
+ *     title: "Configuration d'Alfred",
+ *     systemContext: "Tu es Alfred…",
+ *     initialMessage: "Bienvenue…",
+ *     returnHistoryOnClose: true,
  *   });
  */
 
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
+import { CASH_NONE, CASH_WIZARD_COPY } from "/desktop-shell/cash-account-links.js";
 import { debugLog as jsLog } from "/desktop-shell/debug-log.js";
 
 /**
@@ -270,74 +271,72 @@ export function openChatWizard(config) {
   });
 }
 
-// ── Cash account matching — structured dropdown UI (Item 16) ─────
+// ── Cash account links — structured dropdown UI ─────────────────
 
 /**
- * Open a dropdown-based modal for cash account matching.
- * Replaces the verbose LLM text-based chat with a structured UI.
+ * Modal asking, for each investment account, which cash account holds its
+ * liquidity. Opened only through `cash-account-links.js`
+ * (`createCashLinkPrompter().promptNow`), which also saves the answers.
  *
- * @param {Object} opts
- * @param {Array} opts.investmentAccounts — [{ name, connection_id, securities_count, ... }]
- * @param {Array} opts.cashAccounts — [{ name, connection_id, fiats_sum, ... }]
- * @param {Object} [opts.currentMapping] — { investmentName: cashAmount } — heuristic mapping
- * @returns {Promise<Object|null>} — mapping { investmentAccountName: cashAccountName } or null
+ * @param {Array<{ investment: object, cashAccounts: object[] }>} rows
+ *   from `buildCashWizardRows` — each account with its own candidates
+ * @returns {Promise<object|null>} `{ investmentName: cashSlug | "__none__" }`
+ *   for the rows the user answered, or null when closed without saving
  */
-export function openCashMatchingWizard(opts) {
-  const { investmentAccounts, cashAccounts, currentMapping } = opts;
-
+export function openCashMatchingWizard(rows) {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.className = "modal-overlay";
     overlay.style.zIndex = "10000";
 
-    // Build best-guess pre-selections from heuristic mapping
-    const heuristicMap = buildHeuristicPreselection(investmentAccounts, cashAccounts, currentMapping);
+    const rowsHtml = rows.map((row, index) => {
+      const name = row.investment.name || "";
+      const suggestion = suggestCashAccount(row);
+      const options = row.cashAccounts.map((c) => {
+        const value = c.slug || c.name;
+        const label = `${escapeHtml(c.name)} — ${formatEuro(c.fiats_sum || 0)}`;
+        return `<option value="${escapeHtml(value)}"${value === suggestion ? " selected" : ""}>${label}</option>`;
+      }).join("");
+      return `
+        <div class="cm-row" style="display:flex;flex-direction:column;gap:0.3rem">
+          <label for="cm-select-${index}" style="font-size:0.85rem;font-weight:600;color:var(--sea-text,#e0e8f0)">${escapeHtml(CASH_WIZARD_COPY.question(name))}</label>
+          <select class="cm-select" id="cm-select-${index}" data-row="${index}" style="padding:0.5rem 0.7rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);font-size:0.85rem;font-family:inherit">
+            <option value=""${suggestion ? "" : " selected"} disabled>Choisis…</option>
+            ${options}
+            <option value="${CASH_NONE}">${escapeHtml(CASH_WIZARD_COPY.none)}</option>
+          </select>
+        </div>`;
+    }).join("");
 
-    let html = `
-      <div class="modal-card" style="width:min(36rem,calc(100vw - 2rem));max-height:min(70vh,40rem);display:flex;flex-direction:column;padding:0">
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cm-title" style="width:min(36rem,calc(100vw - 2rem));max-height:min(70vh,40rem);display:flex;flex-direction:column;padding:0">
         <div style="display:flex;align-items:center;justify-content:space-between;padding:1rem 1.2rem 0.6rem;border-bottom:1px solid rgba(73,100,126,0.3)">
-          <h3 style="margin:0;font-size:1rem;color:var(--sea-text,#e0e8f0)">Link Cash Accounts</h3>
-          <button class="cm-close-btn" style="background:none;border:none;color:var(--sea-muted,#8a9bb0);font-size:1.2rem;cursor:pointer;padding:0.2rem 0.4rem" title="Close">&times;</button>
+          <h3 id="cm-title" style="margin:0;font-size:1rem;color:var(--sea-text,#e0e8f0)">${escapeHtml(CASH_WIZARD_COPY.title)}</h3>
+          <button class="cm-close-btn" style="background:none;border:none;color:var(--sea-muted,#8a9bb0);font-size:1.2rem;cursor:pointer;padding:0.2rem 0.4rem" title="${escapeHtml(CASH_WIZARD_COPY.close)}">&times;</button>
         </div>
         <div style="flex:1;overflow-y:auto;padding:1rem 1.2rem;display:flex;flex-direction:column;gap:1rem">
-    `;
-
-    for (const inv of investmentAccounts) {
-      const invName = escapeHtml(inv.name || "");
-      const selectId = `cm-select-${invName.replace(/[^a-zA-Z0-9]/g, "_")}`;
-      html += `
-        <div class="cm-row" style="display:flex;flex-direction:column;gap:0.3rem">
-          <label style="font-size:0.85rem;font-weight:600;color:var(--sea-text,#e0e8f0)">For ${invName}, select cash account:</label>
-          <select class="cm-select" data-inv-name="${invName}" id="${selectId}" style="padding:0.5rem 0.7rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);font-size:0.85rem;font-family:inherit">
-            ${cashAccounts.map((c) => {
-              const cashLabel = `${escapeHtml(c.name)} (${formatEuro(c.fiats_sum || 0)})`;
-              const cashValue = c.slug || c.name;
-              const selected = heuristicMap[inv.name] === cashValue ? "selected" : "";
-              return `<option value="${escapeHtml(cashValue)}" ${selected}>${cashLabel}</option>`;
-            }).join("")}
-            <option value="__none__"${heuristicMap[inv.name] === "__none__" ? " selected" : ""}>No cash account</option>
-          </select>
+          <p style="margin:0;font-size:0.8rem;color:var(--sea-muted,#8a9bb0)">${escapeHtml(CASH_WIZARD_COPY.intro)}</p>
+          ${rowsHtml}
         </div>
-      `;
-    }
-
-    html += `
-        </div>
-        <div style="display:flex;gap:0.5rem;padding:0.8rem 1.2rem;border-top:1px solid rgba(73,100,126,0.3);align-items:center;justify-content:space-between">
-          <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.78rem;color:var(--sea-muted,#8a9bb0)">
-            <input type="checkbox" class="cm-validation-check" />
-            I confirm this mapping
-          </label>
-          <div style="display:flex;gap:0.5rem">
-            <button class="cm-cancel-btn cmd-btn ghost-btn">Cancel</button>
-            <button class="cm-confirm-btn cmd-btn" disabled style="opacity:0.6;cursor:not-allowed">Confirm</button>
-          </div>
+        <div style="display:flex;gap:0.5rem;padding:0.8rem 1.2rem;border-top:1px solid rgba(73,100,126,0.3);justify-content:flex-end">
+          <button class="cm-cancel-btn cmd-btn ghost-btn">${escapeHtml(CASH_WIZARD_COPY.cancel)}</button>
+          <button class="cm-confirm-btn cmd-btn">${escapeHtml(CASH_WIZARD_COPY.confirm)}</button>
         </div>
       </div>
     `;
-
-    overlay.innerHTML = html;
     document.body.appendChild(overlay);
+
+    const selects = Array.from(overlay.querySelectorAll(".cm-select"));
+    const confirmBtn = overlay.querySelector(".cm-confirm-btn");
+    const answered = () => selects.filter((sel) => sel.value);
+    const syncConfirm = () => {
+      const enabled = answered().length > 0;
+      confirmBtn.disabled = !enabled;
+      confirmBtn.style.opacity = enabled ? "1" : "0.6";
+      confirmBtn.style.cursor = enabled ? "pointer" : "not-allowed";
+    };
+    selects.forEach((sel) => sel.addEventListener("change", syncConfirm));
+    syncConfirm();
 
     let resolved = false;
     function finish(value) {
@@ -347,238 +346,36 @@ export function openCashMatchingWizard(opts) {
       resolve(value);
     }
 
-    // Confirm — build mapping from selects
-    overlay.querySelector(".cm-confirm-btn")?.addEventListener("click", () => {
-      const mapping = {};
-      const selects = overlay.querySelectorAll(".cm-select");
-      for (const sel of selects) {
-        const invName = sel.dataset.invName;
-        const cashName = sel.value;
-        if (invName && cashName) {
-          mapping[invName] = cashName;
-        }
+    confirmBtn.addEventListener("click", () => {
+      const answers = {};
+      for (const sel of answered()) {
+        answers[rows[Number(sel.dataset.row)].investment.name] = sel.value;
       }
-      finish(mapping);
+      finish(answers);
     });
-
-    overlay.querySelector(".cm-validation-check")?.addEventListener("change", (e) => {
-      const confirmBtn = overlay.querySelector(".cm-confirm-btn");
-      if (!confirmBtn) return;
-      const enabled = !!e?.target?.checked;
-      confirmBtn.disabled = !enabled;
-      confirmBtn.style.opacity = enabled ? "1" : "0.6";
-      confirmBtn.style.cursor = enabled ? "pointer" : "not-allowed";
-    });
-
-    // Cancel
     overlay.querySelector(".cm-cancel-btn")?.addEventListener("click", () => finish(null));
     overlay.querySelector(".cm-close-btn")?.addEventListener("click", () => finish(null));
     overlay.addEventListener("click", (e) => {
       if (e.target === overlay) finish(null);
     });
-
   });
 }
 
 /**
- * Build a heuristic pre-selection map: { investmentName: cashSlugOrNone }.
- * Default is "__none__" for all accounts. Only pre-selects when there's
- * a clear "espèce" cash account whose name relates to the investment.
+ * Pre-selection: the single "espèce" candidate sharing a significant word
+ * with the investment account name (e.g. "Compte espèce PEA" for a PEA);
+ * otherwise nothing is pre-selected.
  */
-function buildHeuristicPreselection(investmentAccounts, cashAccounts, _currentMapping) {
-  const preselection = {};
-  // Default everything to "no cash account"
-  for (const inv of investmentAccounts) {
-    preselection[inv.name] = "__none__";
-  }
-  // For each investment, look for a unique "espèce" cash account that
-  // shares a significant word (e.g. "PEA" in both names)
-  for (const inv of investmentAccounts) {
-    const invLower = (inv.name || "").toLowerCase();
-    const invWords = invLower.split(/\s+/).filter((w) => w.length > 2);
-    const espèceCandidates = cashAccounts.filter((c) => {
-      const cashLower = (c.name || "").toLowerCase();
-      if (!cashLower.includes("espèce") && !cashLower.includes("espece")) return false;
-      const cashWords = cashLower.split(/\s+/).filter((w) => w.length > 2 && w !== "compte" && w !== "espèces" && w !== "especes");
-      return invWords.some((w) => cashLower.includes(w))
-        || cashWords.some((w) => invLower.includes(w));
-    });
-    if (espèceCandidates.length === 1) {
-      // Exactly one espèce match → safe to pre-select
-      preselection[inv.name] = espèceCandidates[0].slug || espèceCandidates[0].name;
-    }
-    // Multiple candidates (e.g. 2× "Compte espèce PEA") → leave as __none__
-  }
-  return preselection;
-}
-
-/**
- * LLM-based cash matching wizard — fallback for "Need help? Ask Alfred".
- * Preserves the original chat-based approach as optional.
- */
-function openCashMatchingWizardLlm(opts) {
-  const { investmentAccounts, cashAccounts, currentMapping } = opts;
-
-  const investmentList = investmentAccounts
-    .map((a) => `  - "${a.name}" (${a.securities_count || 0} securities, connection ${a.connection_id || "?"})`)
-    .join("\n");
-
-  const cashList = cashAccounts
-    .map((a) => `  - "${a.name}" (${formatEuro(a.fiats_sum || 0)}, connection ${a.connection_id || "?"})`)
-    .join("\n");
-
-  const currentMappingText = currentMapping
-    ? Object.entries(currentMapping)
-        .map(([inv, cash]) => `  - "${inv}" <-> ${formatEuro(cash)}`)
-        .join("\n")
-    : "  (none)";
-
-  const systemContext = `You are helping the user match cash accounts to their investment accounts in a portfolio tracker.
-
-The user has multiple investment accounts and multiple cash (espece) accounts from the same bank connection, and the system could not auto-match them with certainty.
-
-Your job:
-1. Look at the account names, connection IDs, and amounts
-2. Propose a 1-to-1 mapping of each investment account to its cash account
-3. Explain your reasoning briefly
-4. Ask the user to confirm or correct
-
-Be concise. Use the exact account names in your mapping. Format the mapping clearly, one pair per line.
-When proposing a mapping, use this format:
-MAPPING:
-"Investment Account Name" -> "Cash Account Name"
-"Investment Account Name 2" -> "Cash Account Name 2"
-
-Keep responses short — this is a quick confirmation dialog.`;
-
-  const initialMessage = `I found an ambiguous cash account situation that needs your help:
-
-**Investment accounts:**
-${investmentList}
-
-**Cash accounts:**
-${cashList}
-
-**Current heuristic mapping:**
-${currentMappingText}
-
-Does this mapping look correct? You can say "yes" to confirm, or tell me which accounts should be paired differently.`;
-
-  return openChatWizard({
-    title: "Link Cash Accounts",
-    systemContext,
-    initialMessage,
-    discussionScope: "wizard:cash_matching",
-    discussionMetadata: { investmentCount: investmentAccounts.length, cashCount: cashAccounts.length },
-    extractResult: (history) => extractCashMapping(history, investmentAccounts, cashAccounts),
+function suggestCashAccount(row) {
+  const invLower = (row.investment.name || "").toLowerCase();
+  const invWords = invLower.split(/\s+/).filter((w) => w.length > 2);
+  const candidates = row.cashAccounts.filter((c) => {
+    const cashLower = (c.name || "").toLowerCase();
+    if (!cashLower.includes("espèce") && !cashLower.includes("espece")) return false;
+    const cashWords = cashLower.split(/\s+/).filter((w) => w.length > 2 && !["compte", "espèces", "especes"].includes(w));
+    return invWords.some((w) => cashLower.includes(w)) || cashWords.some((w) => invLower.includes(w));
   });
-}
-
-/**
- * Strip trailing parenthesized content and trim whitespace from an account name.
- * E.g. `"Compte espèce PEA (228.45€)"` → `"Compte espèce PEA"`
- */
-function normalizeAccountName(name) {
-  return (name || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
-}
-
-/**
- * Given a raw key extracted from the LLM, find the best matching canonical account name.
- * Checks exact match first, then normalized match, then substring containment.
- */
-function resolveToCanonicalName(rawName, canonicalNames) {
-  const normalized = normalizeAccountName(rawName);
-  // Exact match
-  if (canonicalNames.includes(normalized)) return normalized;
-  // Case-insensitive match
-  const lower = normalized.toLowerCase();
-  const ci = canonicalNames.find((n) => n.toLowerCase() === lower);
-  if (ci) return ci;
-  // Substring containment — the canonical name is contained in the raw name or vice versa
-  const sub = canonicalNames.find(
-    (n) => lower.includes(n.toLowerCase()) || n.toLowerCase().includes(lower)
-  );
-  if (sub) return sub;
-  // Fallback: return normalized form (best effort)
-  return normalized;
-}
-
-/**
- * Parse arrow-separated mapping lines from text.
- * Handles: `->`, `→`, `←`, `<->`, with or without quotes, bullet points, numbered lists.
- * Returns array of [left, right] pairs.
- */
-function parseArrowLines(text) {
-  const pairs = [];
-  const lines = text.split("\n");
-  // Match lines with -> or → (with optional leading bullets, numbers, dashes)
-  const arrowRe = /^[\s\-*\d.)]*["']?(.+?)["']?\s*(?:->|→|<->|<→)\s*["']?(.+?)["']?\s*$/;
-  for (const line of lines) {
-    const m = line.match(arrowRe);
-    if (m && m[1] && m[2]) {
-      pairs.push([m[1].trim(), m[2].trim()]);
-    }
-  }
-  return pairs;
-}
-
-/**
- * Parse the conversation to extract the confirmed cash account mapping.
- * Looks for the last assistant message with a MAPPING: block, or falls back
- * to arrow-line scanning, then to user confirmation of the initial mapping.
- */
-function extractCashMapping(history, investmentAccounts, cashAccounts) {
-  const invNames = (investmentAccounts || []).map((a) => a.name);
-  const cashNames = (cashAccounts || []).map((a) => a.name);
-
-  /**
-   * Build a normalized mapping from raw pairs, resolving keys/values against
-   * canonical investment/cash account names and stripping decorated text.
-   */
-  function buildNormalizedMapping(pairs) {
-    const mapping = {};
-    for (const [rawKey, rawVal] of pairs) {
-      const key = resolveToCanonicalName(rawKey, invNames);
-      const val = resolveToCanonicalName(rawVal, cashNames);
-      if (key && val) mapping[key] = val;
-    }
-    return Object.keys(mapping).length > 0 ? mapping : null;
-  }
-
-  // Strategy 1: Look backwards through assistant messages for MAPPING: blocks
-  for (let i = history.length - 1; i >= 0; i--) {
-    const msg = history[i];
-    if (msg.role !== "assistant") continue;
-    const mappingMatch = msg.content.match(/MAPPING:\s*\n([\s\S]*?)(?:\n\n|$)/i);
-    if (mappingMatch) {
-      const pairs = parseArrowLines(mappingMatch[1]);
-      const mapping = buildNormalizedMapping(pairs);
-      if (mapping) return mapping;
-    }
-  }
-
-  // Strategy 2: Fallback — scan all assistant messages for any arrow lines
-  for (let i = history.length - 1; i >= 0; i--) {
-    const msg = history[i];
-    if (msg.role !== "assistant") continue;
-    const pairs = parseArrowLines(msg.content);
-    if (pairs.length > 0) {
-      const mapping = buildNormalizedMapping(pairs);
-      if (mapping) return mapping;
-    }
-  }
-
-  // Strategy 3: If the user confirmed the initial mapping, look for confirmation words
-  const lastUserMsg = [...history].reverse().find((m) => m.role === "user");
-  if (lastUserMsg) {
-    const text = lastUserMsg.content.toLowerCase();
-    if (text.match(/^(yes|oui|ok|correct|confirm|looks good|that'?s right|d'accord)/)) {
-      // Return original heuristic mapping as confirmed — caller should interpret null keys
-      return { confirmed: true };
-    }
-  }
-
-  return null;
+  return candidates.length === 1 ? (candidates[0].slug || candidates[0].name) : "";
 }
 
 function formatEuro(n) {

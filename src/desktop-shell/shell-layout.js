@@ -10,6 +10,12 @@ import { renderPositionsTable } from "/desktop-shell/shell-positions.js";
 import { openDeleteRunModal, buildDeleteRunButton } from "/desktop-shell/app-delete-run-modal.js";
 import { partitionSidebarAccounts, HIDDEN_REASON_LABELS } from "/desktop-shell/account-visibility-model.js";
 import {
+  CASH_NONE,
+  buildCashWizardRows,
+  describeCashLink,
+  saveCashAccountLinks,
+} from "/desktop-shell/cash-account-links.js";
+import {
   renderLivePositions,
   updateSingleLineProgress,
   renderTopBarProgress,
@@ -207,17 +213,16 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
   invoke("get_user_preferences_local").then((prefs) => {
     const links = prefs?.cash_account_links || {};
     const currentLink = links[investmentName];
-    const ambiguous = Array.isArray(finaryMeta?.ambiguous_cash_groups) ? finaryMeta.ambiguous_cash_groups : [];
-    // Collect all known cash account names from ambiguous groups + current link
-    const cashNames = new Set();
-    for (const g of ambiguous) {
-      for (const c of (g.cash_accounts || [])) {
-        if (c.name) cashNames.add(c.name);
-      }
+    const holdings = Array.isArray(finaryMeta?.holdings_accounts) ? finaryMeta.holdings_accounts : [];
+    // This account's own candidates (its wizard row) + the current link.
+    const row = buildCashWizardRows(finaryMeta?.ambiguous_cash_groups, {})
+      .find((r) => r.investment.name === investmentName);
+    const choices = new Map((row?.cashAccounts || []).map((c) => [c.slug || c.name, c.name]));
+    if (currentLink && currentLink !== CASH_NONE && !choices.has(currentLink)) {
+      choices.set(currentLink, describeCashLink(currentLink, holdings));
     }
-    if (currentLink && currentLink !== "__none__") cashNames.add(currentLink);
-
-    const displayName = !currentLink ? "not set" : currentLink === "__none__" ? "no cash account" : currentLink;
+    const describe = (value) => (value ? describeCashLink(value, holdings) : "not set");
+    const displayName = describe(currentLink);
     node.textContent = `\u2192 ${displayName}`;
     node.title = `Cash account: ${displayName}. Click to change.`;
 
@@ -230,17 +235,17 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
       const sel = document.createElement("select");
       sel.style.cssText = "font-size:0.68rem;max-width:100%;margin-top:2px;";
       const optNone = document.createElement("option");
-      optNone.value = "__none__";
-      optNone.textContent = "No cash account";
+      optNone.value = CASH_NONE;
+      optNone.textContent = describeCashLink(CASH_NONE);
       sel.appendChild(optNone);
-      for (const name of [...cashNames].sort()) {
+      for (const [value, name] of [...choices.entries()].sort((a, b) => a[1].localeCompare(b[1]))) {
         const opt = document.createElement("option");
-        opt.value = name;
+        opt.value = value;
         opt.textContent = name;
-        if (name === currentLink) opt.selected = true;
+        if (value === currentLink) opt.selected = true;
         sel.appendChild(opt);
       }
-      if (!currentLink || currentLink === "__none__") optNone.selected = true;
+      if (!currentLink || currentLink === CASH_NONE) optNone.selected = true;
       fresh.textContent = "";
       fresh.appendChild(sel);
       sel.focus();
@@ -248,14 +253,10 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
       const commit = async () => {
         const chosen = sel.value;
         try {
-          const p = await invoke("get_user_preferences_local") || {};
-          if (!p.cash_account_links) p.cash_account_links = {};
-          p.cash_account_links[investmentName] = chosen;
-          await invoke("save_user_preferences_local", { prefs: p });
+          await saveCashAccountLinks(invoke, { [investmentName]: chosen });
           // Invalidate snapshot cache so next analysis uses new mapping
           try { await invoke("finary_invalidate_snapshot_local"); } catch {}
-          const label = chosen === "__none__" ? "no cash account" : chosen;
-          fresh.textContent = `\u2192 ${label}`;
+          fresh.textContent = `\u2192 ${describe(chosen)}`;
         } catch (err) {
           fresh.textContent = `\u2192 error`;
         }
@@ -265,8 +266,7 @@ export function renderCashLinkHint(node, investmentName, finaryMeta) {
         // Restore display if user clicks away without changing
         setTimeout(() => {
           if (fresh.querySelector("select")) {
-            const label = !currentLink ? "not set" : currentLink === "__none__" ? "no cash account" : currentLink;
-            fresh.textContent = `\u2192 ${label}`;
+            fresh.textContent = `\u2192 ${displayName}`;
           }
         }, 150);
       });

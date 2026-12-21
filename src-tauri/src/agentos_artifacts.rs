@@ -24,14 +24,6 @@ impl ArtifactContext {
             runtime_data: Arc::new(Mutex::new(serde_json::Map::new())),
         }
     }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn run_id(&self) -> &str {
-        &self.run_id
-    }
 }
 
 pub fn enabled() -> bool {

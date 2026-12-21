@@ -28,6 +28,19 @@ const ERROR_HINTS = {
   codex_process_failed: "LLM process crashed — retry the analysis",
   llm_model_unavailable:
     "the AI provider refused every model available to this account — update Alfred, or set ALFRED_MODEL to a model your account can use",
+  // Sign in with ChatGPT (native backend) — copy in French, tutoiement
+  chatgpt_reauth_required:
+    "ta session ChatGPT a expiré ou a été déconnectée — reconnecte-toi avec ChatGPT (Réglages > LLM Backend)",
+  chatgpt_not_signed_in: "connecte-toi avec ChatGPT ou renseigne ta clé API (Réglages > LLM Backend)",
+  chatgpt_plan_usage_disabled:
+    "tu n'as pas autorisé Alfred à utiliser ton forfait ChatGPT — autorise-le, ou déconnecte-toi pour utiliser ta clé API",
+  chatgpt_access_denied:
+    "OpenAI refuse l'usage de ton forfait ChatGPT par Alfred (forfait, région ou autorisation) — utilise une clé API ou vérifie ton compte",
+  chatgpt_usage_limit:
+    "limite d'usage ChatGPT atteinte pour Alfred — gère l'usage sur https://chatgpt.com/settings/usage",
+  chatgpt_unsupported_capability:
+    "le forfait ChatGPT n'accepte pas une option de la requête — mets Alfred à jour",
+  chatgpt_refresh_unavailable: "le service de connexion OpenAI est injoignable — réessaie dans un instant",
   // Analysis errors
   analysis_run_start_local_failed: "analysis could not start — check the error details above",
   finary_snapshot_empty: "Finary returned no positions — session may be stale, reconnect Finary",
@@ -37,6 +50,8 @@ const ERROR_HINTS = {
 const CRITICAL_ERRORS = new Set([
   "alfred_api_auth_required",
   "codex_session_expired",
+  "chatgpt_reauth_required",
+  "chatgpt_usage_limit",
   "finary_snapshot_empty",
   "finary_credentials_missing"
 ]);

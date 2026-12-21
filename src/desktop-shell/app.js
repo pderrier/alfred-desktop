@@ -16,6 +16,12 @@ import {
   clearPendingOauthProposal,
 } from "/desktop-shell/app-bootstrap.js";
 import { initEvents } from "/desktop-shell/app-events.js";
+import {
+  CHATGPT_COPY,
+  chatgptLoginErrorMessage,
+  describeChatgptAuth,
+  isNativeCredentialReady,
+} from "/desktop-shell/chatgpt-auth-view.js";
 import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
 import {
   resolveAgentGuidanceInputValue
@@ -121,6 +127,10 @@ const settingsOpenaiModelNode = document.getElementById("settings-openai-model")
 const settingsOpenaiApiBaseNode = document.getElementById("settings-openai-api-base");
 const settingsApikeyToggleNode = document.getElementById("settings-apikey-toggle");
 const settingsApikeyStatusNode = document.getElementById("settings-apikey-status");
+const settingsChatgptStatusNode = document.getElementById("settings-chatgpt-status");
+const settingsChatgptLoginBtn = document.getElementById("settings-chatgpt-login-btn");
+const settingsChatgptLogoutBtn = document.getElementById("settings-chatgpt-logout-btn");
+const settingsChatgptUsageBtn = document.getElementById("settings-chatgpt-usage-btn");
 const settingsAlfredSuggestionsNode = document.getElementById("settings-alfred-suggestions");
 const settingsCashLinksNode = document.getElementById("settings-cash-links");
 const settingsCashLinksRefreshBtn = document.getElementById("settings-cash-links-refresh-btn");
@@ -1648,7 +1658,94 @@ async function refreshCashLinksSettings() {
 function toggleNativeFields() {
   const isNative = settingsLlmBackendNode?.value === "native";
   if (settingsNativeFieldsNode) settingsNativeFieldsNode.classList.toggle("hidden", !isNative);
+  if (isNative) void refreshChatgptAuth();
 }
+
+// ── Sign in with ChatGPT (native backend) ──────────────────────────
+
+function renderChatgptAuth(status) {
+  const view = describeChatgptAuth(status);
+  if (settingsChatgptStatusNode) {
+    settingsChatgptStatusNode.textContent = view.connected ? `${view.label}. ${CHATGPT_COPY.usingPlan}` : view.label;
+    settingsChatgptStatusNode.className =
+      view.tone === "ok" ? "settings-note status-ok" : view.tone === "warn" ? "settings-note status-error" : "settings-note";
+  }
+  if (settingsChatgptLoginBtn) {
+    settingsChatgptLoginBtn.textContent = view.loginLabel;
+    settingsChatgptLoginBtn.classList.toggle("hidden", !view.showLogin);
+  }
+  settingsChatgptLogoutBtn?.classList.toggle("hidden", !view.showLogout);
+  settingsChatgptUsageBtn?.classList.toggle("hidden", !view.selected);
+  return view;
+}
+
+async function fetchChatgptAuthStatus() {
+  try {
+    return await bridge.chatgptAuthStatus();
+  } catch {
+    return null;
+  }
+}
+
+async function refreshChatgptAuth() {
+  return renderChatgptAuth(await fetchChatgptAuthStatus());
+}
+
+settingsChatgptLoginBtn?.addEventListener("click", async () => {
+  settingsChatgptLoginBtn.disabled = true;
+  settingsChatgptLoginBtn.textContent = CHATGPT_COPY.loginPending;
+  setSettingsStatus(CHATGPT_COPY.loginHint);
+  try {
+    const view = renderChatgptAuth(await bridge.chatgptLogin());
+    // Signing in is an explicit choice of the native backend.
+    await bridge.updateRuntimeSettings({
+      llm_backend: "native",
+      llm_backend_auto_fallback: 0,
+      codex_auth_auto_fallback: 0,
+    });
+    if (settingsLlmBackendNode) settingsLlmBackendNode.value = "native";
+    setSettingsStatus("");
+    if (view.connected) {
+      showToast(CHATGPT_COPY.loginSuccess, "success");
+    } else {
+      showToast(view.label, "warning");
+    }
+  } catch (error) {
+    setSettingsStatus("");
+    showToast(chatgptLoginErrorMessage(error), "error");
+    await refreshChatgptAuth();
+  }
+  settingsChatgptLoginBtn.disabled = false;
+  await refreshAccountStatus();
+});
+
+settingsChatgptLogoutBtn?.addEventListener("click", async () => {
+  settingsChatgptLogoutBtn.disabled = true;
+  settingsChatgptLogoutBtn.textContent = CHATGPT_COPY.logoutPending;
+  try {
+    const status = await bridge.chatgptLogout();
+    renderChatgptAuth(status);
+    if (status?.remote_revocation_confirmed === false) {
+      showToast(CHATGPT_COPY.logoutUnconfirmed, "warning");
+    } else {
+      showToast(CHATGPT_COPY.logoutDone, "success");
+    }
+  } catch (error) {
+    showToast(`Sign-out failed: ${formatBridgeError(error)}`, "error");
+  }
+  settingsChatgptLogoutBtn.textContent = CHATGPT_COPY.logout;
+  settingsChatgptLogoutBtn.disabled = false;
+  await refreshAccountStatus();
+});
+
+settingsChatgptUsageBtn?.addEventListener("click", async () => {
+  const view = describeChatgptAuth(await fetchChatgptAuthStatus());
+  try {
+    await bridge.openExternalUrl(view.manageUsageUrl);
+  } catch (error) {
+    showToast(`${formatBridgeError(error)}`, "error");
+  }
+});
 
 // Backend selector toggle
 settingsLlmBackendNode?.addEventListener("change", toggleNativeFields);
@@ -2180,21 +2277,53 @@ function updateAuthPills() {
   }
 }
 
+/**
+ * Native backend: the credential is the ChatGPT sign-in when selected, else
+ * the saved API key. Local facts only (no network, no model call); the codex
+ * CLI session is irrelevant to this backend.
+ */
+async function refreshNativeAccountStatus(values) {
+  const chatgptStatus = await fetchChatgptAuthStatus();
+  const view = renderChatgptAuth(chatgptStatus);
+  const apiKeyConfigured = String(values?.openai_api_key || "").trim().length > 0;
+  lastOpenaiOk = isNativeCredentialReady({ chatgptStatus, apiKeyConfigured });
+  if (settingsOpenaiStatus) {
+    settingsOpenaiStatus.textContent = view.selected
+      ? view.label
+      : apiKeyConfigured ? "API key configured" : "API key missing";
+    settingsOpenaiStatus.className = lastOpenaiOk ? "settings-account-status status-ok" : "settings-account-status status-error";
+  }
+  // Codex sign-in buttons do not apply to the native backend; its ChatGPT
+  // sign-in lives in the LLM Backend card.
+  settingsOpenaiLoginBtn?.classList.add("hidden");
+  settingsOpenaiLogoutBtn?.classList.add("hidden");
+}
+
 async function refreshAccountStatus() {
+  let runtimeValues = latestRuntimeSettings?.values;
+  if (!runtimeValues) {
+    try {
+      runtimeValues = (await bridge.getRuntimeSettings())?.values;
+    } catch { runtimeValues = null; }
+  }
   // OpenAI status
-  try {
-    const status = await bridge.getCodexSessionStatus();
-    const r = status?.result || status;
-    lastOpenaiOk = r?.logged_in === true;
-    if (settingsOpenaiStatus) {
-      settingsOpenaiStatus.textContent = lastOpenaiOk ? "connected" : "not connected";
-      settingsOpenaiStatus.className = lastOpenaiOk ? "settings-account-status status-ok" : "settings-account-status status-error";
+  if (runtimeValues?.llm_backend === "native") {
+    await refreshNativeAccountStatus(runtimeValues);
+  } else {
+    try {
+      const status = await bridge.getCodexSessionStatus();
+      const r = status?.result || status;
+      lastOpenaiOk = r?.logged_in === true;
+      if (settingsOpenaiStatus) {
+        settingsOpenaiStatus.textContent = lastOpenaiOk ? "connected" : "not connected";
+        settingsOpenaiStatus.className = lastOpenaiOk ? "settings-account-status status-ok" : "settings-account-status status-error";
+      }
+      if (settingsOpenaiLoginBtn) settingsOpenaiLoginBtn.classList.toggle("hidden", lastOpenaiOk);
+      if (settingsOpenaiLogoutBtn) settingsOpenaiLogoutBtn.classList.toggle("hidden", !lastOpenaiOk);
+    } catch {
+      lastOpenaiOk = false;
+      if (settingsOpenaiStatus) { settingsOpenaiStatus.textContent = "error"; settingsOpenaiStatus.className = "settings-account-status status-error"; }
     }
-    if (settingsOpenaiLoginBtn) settingsOpenaiLoginBtn.classList.toggle("hidden", lastOpenaiOk);
-    if (settingsOpenaiLogoutBtn) settingsOpenaiLogoutBtn.classList.toggle("hidden", !lastOpenaiOk);
-  } catch {
-    lastOpenaiOk = false;
-    if (settingsOpenaiStatus) { settingsOpenaiStatus.textContent = "error"; settingsOpenaiStatus.className = "settings-account-status status-error"; }
   }
   // Finary status
   try {

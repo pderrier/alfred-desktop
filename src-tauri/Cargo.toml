@@ -24,6 +24,17 @@ regex = "1"
 # slot (up to 2 machines per code, server-side). Reads the OS-native machine
 # id without root; we never transmit the raw id — only a salted FNV-1a hash.
 machine-uid = "0.6"
+# Sign in with ChatGPT (native backend, `src/siwc/`). `ring` (already linked
+# through rustls) provides PKCE SHA-256, the CSPRNG, RS256 ID-token signature
+# verification and AES-256-GCM for the token file; `base64` (already in the
+# lock) encodes; `url` (already in the lock) builds/parses OAuth query strings.
+ring = "0.17"
+base64 = "0.22"
+url = "2"
+# OS credential store holding the token-file encryption key: Windows
+# Credential Manager, macOS Keychain, Linux kernel keyutils. Each native
+# backend is only compiled on its own platform.
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 
 [dev-dependencies]
 tempfile = "3"

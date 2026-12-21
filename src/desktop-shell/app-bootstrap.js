@@ -10,6 +10,11 @@ import { isFinarySessionRunnable } from "/desktop-shell/run-wizard-policy.js";
 import { showToast, clearErrorToasts } from "/desktop-shell/shell-layout.js";
 import { decideFallback, decideOauthProposal } from "/desktop-shell/codex-fallback-policy.js";
 import {
+  CHATGPT_COPY,
+  chatgptLoginErrorMessage,
+  describeChatgptAuth,
+} from "/desktop-shell/chatgpt-auth-view.js";
+import {
   shouldHaltForMandatoryUpdate,
   buildMandatoryUpdateStrings,
 } from "/desktop-shell/update-gate-policy.js";
@@ -400,8 +405,24 @@ export function initBootstrap(deps) {
     let probeResult = null;
     let nativeKeyOk = false;
     let codexCurrentAuth = "none";
+    // Native backend signed in with ChatGPT: the ChatGPT plan is the native
+    // credential (local status only — no network, no model call) and the
+    // API-key / codex probes below must not run for it.
+    let chatgptSelected = false;
+    let chatgptView = describeChatgptAuth(null);
 
     if (llmBackend === "native") {
+      try {
+        chatgptView = describeChatgptAuth(await bridge.chatgptAuthStatus());
+      } catch { chatgptView = describeChatgptAuth(null); }
+      chatgptSelected = chatgptView.selected;
+    }
+
+    if (llmBackend === "native" && chatgptSelected) {
+      setSplashStatus("Vérification de ta connexion ChatGPT\u2026");
+      nativeKeyOk = chatgptView.connected;
+      if (!nativeKeyOk) showToast(chatgptView.label, "error");
+    } else if (llmBackend === "native") {
       setSplashStatus("Validating API key\u2026");
       try {
         if (tauriInvoke) {
@@ -636,7 +657,8 @@ export function initBootstrap(deps) {
       let proposalCodexAuth = codexCurrentAuth;
       let proposalHasBackup = false;
       if (!dismissalGate && tauriInvoke) {
-        if (llmBackend === "native") {
+        // A ChatGPT sign-in already uses the user's plan: never propose codex.
+        if (llmBackend === "native" && !chatgptSelected) {
           // Probe codex (independent of the app's llm_backend) so we can
           // tell whether OAuth is live on the codex CLI side.
           try {
@@ -768,7 +790,9 @@ export function initBootstrap(deps) {
       }
     }
 
-    const nativeLabel = llmBackend === "native" ? "API key required" : "not connected";
+    const nativeLabel = llmBackend !== "native"
+      ? "not connected"
+      : chatgptSelected ? chatgptView.label : "API key required";
     setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, nativeLabel);
     if (llmBackend === "native" && openaiBtn) openaiBtn.textContent = "Validate";
     setRowStatus(finaryIconNode, finaryStatusNode, finaryBtn, finaryOk, "session expired");
@@ -848,6 +872,14 @@ export function initBootstrap(deps) {
         if (splashApikeyHint) splashApikeyHint.textContent = "";
 
         try {
+          // Validating an API key is an explicit switch to the API key: while
+          // a ChatGPT sign-in is selected it stays authoritative for the
+          // native backend, so sign out of it first (revokes the session).
+          if (chatgptSelected) {
+            await bridge.chatgptLogout();
+            chatgptSelected = false;
+            showToast(CHATGPT_COPY.logoutDone);
+          }
           // Save backend + key to settings, then validate.
           // Manual user action — clear BOTH auto-fallback flags so we don't
           // try to auto-restore on the next launch.
@@ -924,6 +956,46 @@ export function initBootstrap(deps) {
         this.textContent = "Retry";
         this.disabled = false;
         if (hintNode) hintNode.textContent = formatBridgeError(error);
+      }
+    });
+
+    // Sign in with ChatGPT (native backend) — Alfred's own OAuth client.
+    const splashChatgptBtn = document.getElementById("splash-chatgpt-btn");
+    const splashChatgptHint = document.getElementById("splash-chatgpt-hint");
+    if (chatgptSelected && splashChatgptBtn) splashChatgptBtn.textContent = chatgptView.loginLabel;
+    splashChatgptBtn?.addEventListener("click", async function handler() {
+      this.disabled = true;
+      this.textContent = CHATGPT_COPY.loginPending;
+      if (splashChatgptHint) splashChatgptHint.textContent = CHATGPT_COPY.loginHint;
+      try {
+        const view = describeChatgptAuth(await bridge.chatgptLogin());
+        // Signing in is an explicit choice of the native backend; clear
+        // both auto-fallback flags like every other manual backend choice.
+        if (tauriInvoke) {
+          await tauriInvoke("runtime_settings_update_local", {
+            settings: { llm_backend: "native", llm_backend_auto_fallback: 0, codex_auth_auto_fallback: 0 }
+          });
+        }
+        llmBackend = "native";
+        const nativeRadio = document.querySelector('input[name="splash-backend"][value="native"]');
+        if (nativeRadio) nativeRadio.checked = true;
+        openaiOk = view.connected;
+        setRowStatus(openaiIconNode, openaiStatusNode, openaiBtn, openaiOk, view.label);
+        if (splashChatgptHint) splashChatgptHint.textContent = view.label;
+        if (openaiOk) {
+          clearErrorToasts();
+          showToast(CHATGPT_COPY.loginSuccess);
+          backendSelector?.classList.add("hidden");
+        } else {
+          this.textContent = view.loginLabel;
+          this.disabled = false;
+        }
+        updateContinueBtn();
+        if (openaiOk && finaryOk) dismissSplash();
+      } catch (error) {
+        this.textContent = CHATGPT_COPY.login;
+        this.disabled = false;
+        if (splashChatgptHint) splashChatgptHint.textContent = chatgptLoginErrorMessage(error);
       }
     });
 

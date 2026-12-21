@@ -45,22 +45,6 @@
 }
 
 :root {
-  --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
-  --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
-  --data: #2e6a9a; --data-soft: #e3eef7;
-  --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
-  --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
-  --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
-  --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
-  --scrim: rgba(12, 18, 24, 0.45);
-  --f-display: "Manrope", "Segoe UI", system-ui, sans-serif;
-  --f-body: "Inter", "Segoe UI", system-ui, sans-serif;
-  --r: 12px;
-  color-scheme: light;
-}
-
-/* Dark tokens: explicit dark/midnight, or "system" on a dark OS. */
-:root[data-theme="dark"], :root[data-theme="midnight"] {
   --bg: #0c1218; --surface: #131b23; --surface-2: #18222c; --line: #243140;
   --fg: #e5ecf2; --muted: #93a3b3; --faint: #6c7c8c;
   --data: #79b2e0; --data-soft: #16283a; --ai: #62d08c; --ai-soft: #143024; --on-ai: #08140d;
@@ -69,20 +53,39 @@
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.25);
   --scrim: rgba(0, 0, 0, 0.6);
   color-scheme: dark;
+  --f-display: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --f-body: "Inter", "Segoe UI", system-ui, sans-serif;
+  --r: 12px;
 }
-:root[data-theme="midnight"] { --bg: #05090d; --surface: #0b1117; --surface-2: #101820; --side: #070b10; }
-@media (prefers-color-scheme: dark) {
+
+/* Dark is the default (bare :root); midnight is a darker variant. */
+/* Light tokens: explicit "light", or "system" on a light OS. Dark is the default. */
+:root[data-theme="light"] {
+  --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
+  --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
+  --data: #2e6a9a; --data-soft: #e3eef7;
+  --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
+  --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
+  --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
+  --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
+  --scrim: rgba(12, 18, 24, 0.45);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: light) {
   :root[data-theme="system"] {
-    --bg: #0c1218; --surface: #131b23; --surface-2: #18222c; --line: #243140;
-    --fg: #e5ecf2; --muted: #93a3b3; --faint: #6c7c8c;
-    --data: #79b2e0; --data-soft: #16283a; --ai: #62d08c; --ai-soft: #143024; --on-ai: #08140d;
-    --warn: #e3a93f; --warn-soft: #33270f; --bad: #ef7d73; --bad-soft: #3a1b19;
-    --good: #62d08c; --neutral-chip: #1e2a35; --side: #0f161d;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.25);
-    --scrim: rgba(0, 0, 0, 0.6);
-    color-scheme: dark;
+    --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
+    --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
+    --data: #2e6a9a; --data-soft: #e3eef7;
+    --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
+    --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
+    --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
+    --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
+    --scrim: rgba(12, 18, 24, 0.45);
+    color-scheme: light;
   }
 }
+:root[data-theme="midnight"] { --bg: #05090d; --surface: #0b1117; --surface-2: #101820; --side: #070b10; }
+
 
 /* Bridge: pre-0.5 variable names resolve to the tokens. */
 :root, :root[data-theme] {

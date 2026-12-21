@@ -1167,6 +1167,8 @@ function renderRuntimeSettings(settings) {
   const values = settings?.values || {};
   if (settingsDefaultRunModeNode) settingsDefaultRunModeNode.value = values.default_run_mode || "finary_resync";
   if (settingsShellThemeNode) settingsShellThemeNode.value = values.shell_theme || "dark";
+  // Apply the saved theme at startup too (it was only applied on change).
+  setThemeMode(values.shell_theme || "dark");
   if (settingsOpenaiApiKeyNode) settingsOpenaiApiKeyNode.value = values.openai_api_key || "";
   if (settingsOpenaiModelNode) settingsOpenaiModelNode.value = values.openai_model || "gpt-4.1";
   if (settingsOpenaiApiBaseNode) settingsOpenaiApiBaseNode.value = values.openai_api_base || "";

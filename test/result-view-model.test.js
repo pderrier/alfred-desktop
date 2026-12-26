@@ -17,7 +17,11 @@ import {
   buildLineFacts,
   previousSignals,
   lineActionText,
+  UNCONVERTED_QUOTE_FIELD,
+  UNCONVERTED_QUOTE_LABEL,
+  unconvertedQuoteLabel,
 } from "../src/desktop-shell/result-view-model.js";
+import { buildAllocation } from "../src/desktop-shell/report-view-model.js";
 import { normalizeLineProvenance } from "../src/desktop-shell/line-provenance-model.js";
 import { readFileSync } from "node:fs";
 
@@ -88,6 +92,33 @@ test("positions: held by value desc, watchlist last; row figures", () => {
   assert.deepEqual(positionFigures({ details: { position: { quantite: 4, prix_actuel: 0, valorisation: 0, plus_moins_value_pct: -100 } } }), { value: "—", pv: "cours indisponible", tone: "" });
   assert.equal(isPriceUnavailable({ quantite: 0, prix_actuel: 0 }), false);
   assert.equal(isPriceUnavailable({ quantite: 2, prix_actuel: 12 }), false);
+});
+
+test("unconverted foreign line: labelled, never valued at 0 nor weighted", () => {
+  // The marker field is the Rust one (`UNCONVERTED_QUOTE_FIELD`).
+  const rust = readFileSync(new URL("../src-tauri/src/services/native_collection_helpers.rs", import.meta.url), "utf8");
+  const match = rust.match(/const UNCONVERTED_QUOTE_FIELD: &str = "([a-z_]+)";/);
+  assert.ok(match, "UNCONVERTED_QUOTE_FIELD not found in native_collection_helpers.rs");
+  assert.equal(UNCONVERTED_QUOTE_FIELD, match[1]);
+  assert.equal(UNCONVERTED_QUOTE_LABEL, "Cours en devise étrangère, non converti");
+
+  const position = { quantite: 10, prix_actuel: 0, valorisation: 0, plus_moins_value_pct: 0, [UNCONVERTED_QUOTE_FIELD]: "USD" };
+  assert.equal(unconvertedQuoteLabel(position), UNCONVERTED_QUOTE_LABEL);
+  assert.equal(unconvertedQuoteLabel({ quantite: 10, prix_actuel: 0 }), "", "a plain missing price is not this case");
+  assert.equal(unconvertedQuoteLabel(null), "");
+  // Result view row
+  assert.deepEqual(positionFigures({ details: { position } }), { value: "—", pv: UNCONVERTED_QUOTE_LABEL, tone: "" });
+  // Line detail KPIs: the USD quote is shown, the EUR value and gain are not.
+  const kpis = buildLineKpis({ details: { position, market: { prix_actuel: 182.3, currency: "USD" } } });
+  assert.deepEqual(kpis.map((k) => k.value), ["10", "182,30 USD", "—", "—"]);
+  // Allocation bar: out of the weights.
+  const run = {
+    portfolio: {
+      valeur_totale: 1000, liquidites: 0,
+      positions: [{ ticker: "EUX", valeur_actuelle: 1000 }, { ticker: "USX", valeur_actuelle: 0, [UNCONVERTED_QUOTE_FIELD]: "USD" }],
+    },
+  };
+  assert.deepEqual(buildAllocation(run, []).map((a) => [a.ticker, a.weight]), [["EUX", 100]]);
 });
 
 test("line KPIs prefer the collected price, derive value when missing", () => {

@@ -157,6 +157,57 @@ fn market_spot_price(market: &Value) -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// Position field marking a line left without an EUR price because its only
+/// spot is quoted in another currency (CSV foreign holding: no FX
+/// conversion yet). Value = the quote currency (`"USD"`). Read by
+/// [`position_eur_value`] (totals, weights, decision context) and by the UI
+/// (« Cours en devise étrangère, non converti »).
+pub(crate) const UNCONVERTED_QUOTE_FIELD: &str = "cours_devise_non_convertie";
+
+/// Quote currency of a line marked [`UNCONVERTED_QUOTE_FIELD`].
+pub(crate) fn unconverted_quote_currency(position: &Value) -> Option<&str> {
+    position
+        .get(UNCONVERTED_QUOTE_FIELD)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// EUR value of a position for portfolio totals and weights — the one rule
+/// every total uses. `None` for a line without an EUR price (foreign quote
+/// not converted): such a line is excluded, never counted at 0 nor at cost.
+pub(crate) fn position_eur_value(position: &Value) -> Option<f64> {
+    if unconverted_quote_currency(position).is_some() {
+        return None;
+    }
+    Some(position.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
+}
+
+/// Sum of the EUR values of the valued positions ([`position_eur_value`]).
+pub(crate) fn valued_positions_total(positions: &[Value]) -> f64 {
+    positions.iter().filter_map(position_eur_value).sum()
+}
+
+/// Unrealised gain of the valued positions (same exclusion rule).
+pub(crate) fn valued_positions_gain(positions: &[Value]) -> f64 {
+    positions
+        .iter()
+        .filter(|p| position_eur_value(p).is_some())
+        .map(|p| p.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0))
+        .sum()
+}
+
+/// `(ticker, quote currency)` of the lines excluded from the totals.
+pub(crate) fn unconverted_positions(positions: &[Value]) -> Vec<(String, String)> {
+    positions
+        .iter()
+        .filter_map(|p| {
+            let currency = unconverted_quote_currency(p)?;
+            Some((as_text(p.get("ticker")).to_uppercase(), currency.to_string()))
+        })
+        .collect()
+}
+
 /// What `sync_position_from_market` did with a market row.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SpotSync {
@@ -169,8 +220,12 @@ pub(crate) enum SpotSync {
     /// No real provider price (PRU fallback `source = "none"`, null price).
     NoUsablePrice,
     /// Spot quoted in another currency (DKK listing, GBp pence, USD…) —
-    /// never applied to EUR values; the position keeps its own price.
-    CurrencyMismatch { quote_currency: String },
+    /// never applied to EUR values. A line with a price of its own (Finary)
+    /// keeps it; a line without one (CSV reconcile row of a foreign listing,
+    /// `line_unpriced`) stays unpriced and is marked
+    /// [`UNCONVERTED_QUOTE_FIELD`]: out of totals and weights, labelled in
+    /// the UI — never valued at 0 nor at cost.
+    CurrencyMismatch { quote_currency: String, line_unpriced: bool },
     /// Spot currency not stated and the position already carries its own
     /// price (Finary) — the position keeps it.
     CurrencyUnknown,
@@ -223,6 +278,9 @@ pub(crate) fn spot_sync_issue(outcome: &SpotSync, market: &Value) -> Option<Posi
         SpotSync::AppliedUnverified => {
             "Market spot currency not stated — applied as the line's only price, unverified"
         }
+        SpotSync::CurrencyMismatch { line_unpriced: true, .. } => {
+            "Market spot not quoted in the position currency — line left unpriced (foreign quote not converted), excluded from totals"
+        }
         _ => "Market spot not quoted in the position currency — position price preserved",
     };
     Some(PositionDataIssue {
@@ -272,22 +330,25 @@ pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) ->
     let Some(obj) = position.as_object_mut() else {
         return SpotSync::NoUsablePrice;
     };
+    let has_own_price = obj
+        .get("prix_actuel")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|p| p.is_finite() && p > 0.0);
     let outcome = match market_quote_currency(market) {
         Some(POSITION_CURRENCY) => SpotSync::Applied,
         Some(other) => {
-            return SpotSync::CurrencyMismatch { quote_currency: other.to_string() };
-        }
-        None => {
-            let has_own_price = obj
-                .get("prix_actuel")
-                .and_then(|v| v.as_f64())
-                .is_some_and(|p| p.is_finite() && p > 0.0);
-            if has_own_price {
-                return SpotSync::CurrencyUnknown;
+            if !has_own_price {
+                obj.insert(UNCONVERTED_QUOTE_FIELD.to_string(), json!(other));
             }
-            SpotSync::AppliedUnverified
+            return SpotSync::CurrencyMismatch {
+                quote_currency: other.to_string(),
+                line_unpriced: !has_own_price,
+            };
         }
+        None if has_own_price => return SpotSync::CurrencyUnknown,
+        None => SpotSync::AppliedUnverified,
     };
+    obj.remove(UNCONVERTED_QUOTE_FIELD);
     let qty = obj.get("quantite").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let pru = obj.get("prix_revient").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let valeur = qty * price;
@@ -1287,16 +1348,14 @@ fn top_positions_for(account_name: &str, all_positions: &[Value]) -> Value {
         .iter()
         .filter(|p| as_text(p.get("compte")) == account_name)
         .collect();
-    filtered.sort_by(|a, b| {
-        let av = a.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let bv = b.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let total_value: f64 = filtered.iter()
-        .map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        .sum();
+    // Valued lines only (`position_eur_value`): an unconverted foreign line
+    // has no weight to rank.
+    filtered.retain(|p| position_eur_value(p).is_some());
+    let value_of = |p: &Value| position_eur_value(p).unwrap_or(0.0);
+    filtered.sort_by(|a, b| value_of(b).partial_cmp(&value_of(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let total_value: f64 = filtered.iter().map(|p| value_of(p)).sum();
     let top: Vec<Value> = filtered.iter().take(3).map(|p| {
-        let value = p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let value = value_of(p);
         json!({
             "ticker": as_text(p.get("ticker")),
             "nom": as_text(p.get("nom")),
@@ -1627,7 +1686,7 @@ mod tests {
             "source": "yahoo:spot:resolved:DKSHARE.CO",
         });
         let outcome = sync_position_from_market(&mut pos, &market);
-        assert_eq!(outcome, SpotSync::CurrencyMismatch { quote_currency: "DKK".into() });
+        assert_eq!(outcome, SpotSync::CurrencyMismatch { quote_currency: "DKK".into(), line_unpriced: false });
         assert_eq!(outcome.data_quality_reason(), Some("spot_currency_mismatch"));
         assert!(!outcome.applied());
         assert_eq!(pos["prix_actuel"].as_f64(), Some(36.70), "EUR price must survive a DKK spot");
@@ -1662,7 +1721,7 @@ mod tests {
         let market = json!({ "prix_actuel": 1234.5, "currency": "GBp", "source": "yahoo:spot:resolved:UKSHARE.L" });
         assert_eq!(
             sync_position_from_market(&mut pos, &market),
-            SpotSync::CurrencyMismatch { quote_currency: "GBp".into() }
+            SpotSync::CurrencyMismatch { quote_currency: "GBp".into(), line_unpriced: false }
         );
         assert_eq!(pos["valeur_actuelle"].as_f64(), Some(145.0));
     }
@@ -1696,6 +1755,37 @@ mod tests {
         assert_eq!(spot_sync_issue(&outcome, &market), None);
         assert_eq!(outcome.diagnostic_note(), Some("spot_currency_unknown"));
         assert_eq!(pos["prix_actuel"].as_f64(), Some(36.70));
+    }
+
+    /// CSV reconcile row of a US share (no price of its own) whose only spot
+    /// is quoted in USD: the line stays unpriced and says so — it is never
+    /// valued at 0 nor at cost in the totals and weights.
+    #[test]
+    fn foreign_spot_on_an_unpriced_line_marks_it_unconverted_and_out_of_totals() {
+        let mut csv = json!({
+            "ticker": "USSHARE", "resolved_symbol": "USSHARE", "quantite": 10.0,
+            "prix_revient": 50.0, "prix_actuel": 0.0, "valeur_actuelle": 0.0, "plus_moins_value": 0.0,
+        });
+        let usd = json!({ "prix_actuel": 182.3, "currency": "USD", "source": "yahoo:spot:resolved:USSHARE" });
+        let outcome = sync_position_from_market(&mut csv, &usd);
+        assert_eq!(outcome, SpotSync::CurrencyMismatch { quote_currency: "USD".into(), line_unpriced: true });
+        assert_eq!(csv[UNCONVERTED_QUOTE_FIELD], json!("USD"));
+        assert_eq!(position_eur_value(&csv), None, "an unconverted line has no EUR value");
+        let issue = spot_sync_issue(&outcome, &usd).expect("visible issue");
+        assert_eq!(issue.reason, "spot_currency_mismatch");
+        assert!(issue.detail.contains("unpriced"), "{}", issue.detail);
+
+        let priced = json!({ "ticker": "EUSHARE", "valeur_actuelle": 1000.0, "plus_moins_value": 120.0 });
+        let rows = vec![priced.clone(), csv.clone()];
+        assert_eq!(valued_positions_total(&rows), 1000.0);
+        assert_eq!(valued_positions_gain(&rows), 120.0);
+        assert_eq!(unconverted_positions(&rows), vec![("USSHARE".to_string(), "USD".to_string())]);
+
+        // A later EUR spot prices the line: the mark is cleared.
+        let eur = json!({ "prix_actuel": 168.0, "currency": "EUR", "source": "boursorama:spot" });
+        assert_eq!(sync_position_from_market(&mut csv, &eur), SpotSync::Applied);
+        assert!(csv.get(UNCONVERTED_QUOTE_FIELD).is_none());
+        assert_eq!(position_eur_value(&csv), Some(1680.0));
     }
 
     #[test]

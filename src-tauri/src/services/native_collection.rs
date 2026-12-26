@@ -1189,12 +1189,10 @@ fn reconcile_transactions(transactions: &[CsvTransaction], account: &str) -> Val
         crate::debug_log(&format!("[csv-enrich] enriched {enriched_count}/{} positions with market prices", positions.len()));
     }
 
-    let valeur_totale: f64 = positions.iter()
-        .filter_map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()))
-        .sum();
-    let plus_value_totale: f64 = positions.iter()
-        .filter_map(|p| p.get("plus_moins_value").and_then(|v| v.as_f64()))
-        .sum();
+    // A foreign holding left unpriced (quote not converted) is out of the
+    // totals, never counted at 0 nor at cost.
+    let valeur_totale = crate::native_collection_helpers::valued_positions_total(&positions);
+    let plus_value_totale = crate::native_collection_helpers::valued_positions_gain(&positions);
 
     json!({
         "positions": positions,
@@ -3575,12 +3573,9 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
             snapshot.get("liquidites_known").and_then(|v| v.as_bool()).unwrap_or(false),
         ),
     };
-    let account_value: f64 = positions.iter()
-        .map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        .sum::<f64>() + account_cash;
-    let account_gain: f64 = positions.iter()
-        .map(|p| p.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        .sum();
+    // Same valuation rule as every total: unconverted foreign lines excluded.
+    let account_value = crate::native_collection_helpers::valued_positions_total(&positions) + account_cash;
+    let account_gain = crate::native_collection_helpers::valued_positions_gain(&positions);
 
     // Phase 1 cross-account context — built from the FULL snapshot (before
     // per-account scoping below mutates totals). Themes start empty here; the

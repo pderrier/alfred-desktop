@@ -1,4 +1,5 @@
 import { normalizeLineProvenance } from "./line-provenance-model.js";
+import { UNCONVERTED_QUOTE_FIELD } from "./result-view-model.js";
 
 function createUiCodedError(code, message) {
   const error = new Error(message || code);
@@ -135,7 +136,10 @@ function normalizeAnalysisDetails(rec, latestRun) {
           prix_actuel: row?.prix_actuel ?? null,
           plus_moins_value_pct: row?.plus_moins_value_pct ?? null,
           // Finary rows carry `valeur_actuelle`, CSV rows `valorisation`.
-          valorisation: row?.valorisation ?? row?.valeur_actuelle ?? null
+          valorisation: row?.valorisation ?? row?.valeur_actuelle ?? null,
+          // Quote currency of a line left without an EUR price (foreign
+          // quote not converted) — out of totals, labelled in the UI.
+          [UNCONVERTED_QUOTE_FIELD]: row?.[UNCONVERTED_QUOTE_FIELD] ?? null
         }
       : null,
     ticker,
@@ -818,7 +822,9 @@ function buildPreviousRunDelta(reportHistory, current) {
   };
 }
 
-function buildAllocation(latestRun, recommendations) {
+// Exported for unit testing. An unconverted foreign line (no EUR value) is
+// out of the weights, like every Rust total (`position_eur_value`).
+export function buildAllocation(latestRun, recommendations) {
   const positions = latestRun?.portfolio?.positions || [];
   const totalValue = asNumber(latestRun?.portfolio?.valeur_totale, 0);
   const cash = asNumber(latestRun?.portfolio?.liquidites, 0);
@@ -830,7 +836,7 @@ function buildAllocation(latestRun, recommendations) {
   }
 
   const items = positions
-    .filter((p) => p.type !== "watchlist")
+    .filter((p) => p.type !== "watchlist" && !p[UNCONVERTED_QUOTE_FIELD])
     .map((p) => {
       const ticker = asText(p.ticker).toUpperCase();
       const value = asNumber(p.valeur_actuelle, 0);

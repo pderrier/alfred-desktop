@@ -130,12 +130,10 @@ pub(crate) fn enrich_recommendations_with_weight(
 ) -> usize {
     let Some(recos_arr) = recos.as_array_mut() else { return 0; };
 
-    // Compute total portfolio value once. Positions without a `valeur_actuelle`
-    // contribute 0 — matches `top_positions_for` semantics.
-    let total_value: f64 = positions
-        .iter()
-        .map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        .sum();
+    // Total over the valued lines (`position_eur_value`): a line without an
+    // EUR price (foreign quote not converted) is out of the total and gets
+    // no weight below.
+    let total_value = crate::native_collection_helpers::valued_positions_total(positions);
 
     let mut count = 0usize;
     for reco in recos_arr.iter_mut() {
@@ -150,16 +148,17 @@ pub(crate) fn enrich_recommendations_with_weight(
         }
         // Look up the position with the matching ticker (case-insensitive).
         // Recos for watchlist tickers have no position → current = 0.0.
-        let position_value: f64 = positions
-            .iter()
-            .find(|p| {
-                p.get("ticker")
-                    .and_then(|v| v.as_str())
-                    .map(|t| t.eq_ignore_ascii_case(&ticker))
-                    .unwrap_or(false)
-            })
-            .and_then(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
+        let position = positions.iter().find(|p| {
+            p.get("ticker")
+                .and_then(|v| v.as_str())
+                .map(|t| t.eq_ignore_ascii_case(&ticker))
+                .unwrap_or(false)
+        });
+        let position_value = match position.map(crate::native_collection_helpers::position_eur_value) {
+            Some(None) => continue, // held but unvalued: no weight, never 0 %
+            Some(Some(value)) => value,
+            None => 0.0,
+        };
 
         let current = crate::native_collection_helpers::compute_weight_pct(
             position_value,
@@ -2291,6 +2290,24 @@ mod tests {
         assert_eq!(arr[0]["weight_delta_pct"].as_f64(), Some(4.0));
         // Target is unmutated.
         assert_eq!(arr[0]["target_weight_pct"].as_f64(), Some(12.0));
+    }
+
+    /// A CSV foreign holding left unpriced (USD quote not converted) has no
+    /// weight — never « 0 % » — and the other weights exclude it.
+    #[test]
+    fn attach_weight_fields_leaves_unconverted_foreign_line_without_weight() {
+        let mut recos = json!([
+            { "ticker": "USX", "signal": "CONSERVER", "target_weight_pct": 5.0 },
+            { "ticker": "AAPL", "signal": "CONSERVER" }
+        ]);
+        let mut usx = json!({ "ticker": "USX", "valeur_actuelle": 0.0, "quantite": 10.0 });
+        usx[crate::native_collection_helpers::UNCONVERTED_QUOTE_FIELD] = json!("USD");
+        let positions = vec![json!({ "ticker": "AAPL", "valeur_actuelle": 8000.0 }), usx];
+        assert_eq!(enrich_recommendations_with_weight(&mut recos, &positions), 1);
+        let arr = recos.as_array().unwrap();
+        assert!(arr[0].get("current_weight_pct").is_none(), "{}", arr[0]);
+        assert!(arr[0].get("weight_delta_pct").is_none(), "{}", arr[0]);
+        assert_eq!(arr[1]["current_weight_pct"].as_f64(), Some(100.0));
     }
 
     #[test]

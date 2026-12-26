@@ -67,31 +67,32 @@ fn positions(run_state: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn positions_value(positions: &[Value]) -> f64 {
-    positions
-        .iter()
-        .map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
-        .sum()
+/// « non valorisee (cours USD non converti en EUR) » — a line whose only
+/// quote is in another currency has no EUR value and no weight.
+fn unconverted_label(currency: &str) -> String {
+    format!("non valorisee (cours {currency} non converti en EUR)")
 }
 
 /// Portfolio frame of one line, returned by `get_line_data` (additive field
 /// `portfolio_context`): the investor's strategy verbatim, the cash, and the
 /// line's weight — so a line is judged against the strategy and the money
-/// available, not in isolation.
+/// available, not in isolation. Weights are over the valued lines only
+/// (`native_collection_helpers::position_eur_value`).
 pub(crate) fn line_portfolio_context(run_state: &Value, ticker: &str) -> Value {
+    use crate::native_collection_helpers::{compute_weight_pct, position_eur_value, unconverted_quote_currency, valued_positions_total};
     let portfolio = run_state.get("portfolio").cloned().unwrap_or_else(|| json!({}));
     let rows = positions(run_state);
-    let total = positions_value(&rows);
-    let weight = rows
-        .iter()
-        .find(|p| text(p.get("ticker")).eq_ignore_ascii_case(ticker))
-        .and_then(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()))
-        .map(|value| crate::native_collection_helpers::compute_weight_pct(value, total));
+    let total = valued_positions_total(&rows);
+    let row = rows.iter().find(|p| text(p.get("ticker")).eq_ignore_ascii_case(ticker));
+    let weight = row
+        .and_then(position_eur_value)
+        .map(|value| compute_weight_pct(value, total));
     json!({
         "strategie_investisseur": text(run_state.get("agent_guidelines")),
         "liquidites": render_cash_for_prompt(&portfolio),
         "valeur_portefeuille_eur": portfolio.get("valeur_totale").cloned().unwrap_or(Value::Null),
         "poids_ligne_pct": weight,
+        "devise_non_convertie": row.and_then(unconverted_quote_currency),
     })
 }
 
@@ -102,11 +103,12 @@ pub(crate) fn render_line_portfolio_context(context: Option<&Value>) -> String {
         return String::new();
     };
     let strategy = text(ctx.get("strategie_investisseur"));
-    let weight = ctx
-        .get("poids_ligne_pct")
-        .and_then(|v| v.as_f64())
-        .map(|w| format!("{w:.1}% du portefeuille"))
-        .unwrap_or_else(|| "non detenue".to_string());
+    let unconverted = text(ctx.get("devise_non_convertie"));
+    let weight = match ctx.get("poids_ligne_pct").and_then(|v| v.as_f64()) {
+        Some(w) => format!("{w:.1}% du portefeuille"),
+        None if !unconverted.is_empty() => unconverted_label(unconverted),
+        None => "non detenue".to_string(),
+    };
     format!(
         "CONTEXTE PORTEFEUILLE (juge la ligne par rapport a la strategie et a l'argent disponible):\n\
          - Strategie de l'investisseur: {}\n\
@@ -309,8 +311,9 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     let mut rows = positions(run_state);
-    let total = positions_value(&rows);
-    let value_of = |p: &Value| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let total = crate::native_collection_helpers::valued_positions_total(&rows);
+    // Unconverted foreign lines (no EUR value) sort last.
+    let value_of = |p: &Value| crate::native_collection_helpers::position_eur_value(p).unwrap_or(-1.0);
     rows.sort_by(|a, b| value_of(b).total_cmp(&value_of(a)));
 
     let strategy = text(run_state.get("agent_guidelines"));
@@ -322,27 +325,41 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
             fmt_eur(portfolio.get("plus_value_totale").and_then(|v| v.as_f64())),
             render_cash_for_prompt(&portfolio),
         ),
+    ];
+    let unconverted = crate::native_collection_helpers::unconverted_positions(&rows);
+    if !unconverted.is_empty() {
+        let names: Vec<String> = unconverted.iter().map(|(t, c)| format!("{t} ({c})")).collect();
+        out.push(format!(
+            "LIGNES NON VALORISEES (cours en devise etrangere non converti, hors valeur et poids): {}",
+            names.join(", ")
+        ));
+    }
+    out.extend([
         format!(
             "STRATEGIE DE L'INVESTISSEUR (a respecter): {}",
             if strategy.is_empty() { "non renseignee" } else { strategy }
         ),
         String::new(),
         "LIGNES DETENUES (poids decroissant) — ticker | poids | signal | conviction | attractivite nouvel euro | PV | niveau cle".to_string(),
-    ];
+    ]);
     for p in &rows {
         let ticker = text(p.get("ticker")).to_ascii_uppercase();
         let rec = recs.iter().find(|r| {
             text(r.get("ticker")).eq_ignore_ascii_case(&ticker)
                 && text(r.get("type")) != "watchlist"
         });
-        let weight = crate::native_collection_helpers::compute_weight_pct(value_of(p), total);
-        let pnl = p
-            .get("plus_moins_value_pct")
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:+.1}%"))
-            .unwrap_or_else(|| "—".to_string());
+        let (weight, pnl) = match crate::native_collection_helpers::unconverted_quote_currency(p) {
+            Some(currency) => (unconverted_label(currency), "—".to_string()),
+            None => (
+                format!("{:.1}%", crate::native_collection_helpers::compute_weight_pct(value_of(p), total)),
+                p.get("plus_moins_value_pct")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:+.1}%"))
+                    .unwrap_or_else(|| "—".to_string()),
+            ),
+        };
         out.push(format!(
-            "- {ticker} | {weight:.1}% | {} | {} | {} | {pnl} | {}{}",
+            "- {ticker} | {weight} | {} | {} | {} | {pnl} | {}{}",
             rec_cell(rec, "signal"),
             rec_cell(rec, "conviction"),
             attractiveness_cell(rec),
@@ -482,5 +499,37 @@ mod tests {
         assert!(rendered.contains("2.5% du portefeuille"), "{rendered}");
         let watch = line_portfolio_context(&run_state(), "WWW");
         assert!(render_line_portfolio_context(Some(&watch)).contains("non detenue"));
+    }
+
+    /// A CSV foreign holding left unpriced (USD quote, no conversion) is out
+    /// of the weights — never a 0 % line — and named as such, at line and
+    /// synthesis level.
+    fn with_unconverted_line() -> Value {
+        let mut rs = run_state();
+        let mut usx = json!({
+            "ticker": "USX", "quantite": 10.0, "prix_revient": 50.0, "valeur_actuelle": 0.0,
+            "plus_moins_value_pct": 0.0,
+        });
+        usx[crate::native_collection_helpers::UNCONVERTED_QUOTE_FIELD] = json!("USD");
+        rs["portfolio"]["positions"].as_array_mut().unwrap().push(usx);
+        rs
+    }
+
+    #[test]
+    fn unconverted_foreign_line_is_out_of_the_weights_and_named() {
+        let rs = with_unconverted_line();
+        let ctx = build_synthesis_decision_context(&rs);
+        assert!(ctx.contains("- BIG | 97.5% |"), "weights over the valued lines only: {ctx}");
+        assert!(ctx.contains("- USX | non valorisee (cours USD non converti en EUR) |"), "{ctx}");
+        assert!(!ctx.contains("- USX | 0.0%"), "{ctx}");
+        assert!(ctx.contains("LIGNES NON VALORISEES (cours en devise etrangere non converti, hors valeur et poids): USX (USD)"), "{ctx}");
+        assert!(!build_synthesis_decision_context(&run_state()).contains("NON VALORISEES"), "absent when every line is valued");
+
+        let line = line_portfolio_context(&rs, "usx");
+        assert_eq!(line["poids_ligne_pct"], Value::Null);
+        assert_eq!(line["devise_non_convertie"], json!("USD"));
+        let rendered = render_line_portfolio_context(Some(&line));
+        assert!(rendered.contains("non valorisee (cours USD non converti en EUR)"), "{rendered}");
+        assert_eq!(line_portfolio_context(&rs, "BIG")["poids_ligne_pct"], json!(97.5));
     }
 }

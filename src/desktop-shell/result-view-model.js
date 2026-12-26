@@ -155,9 +155,26 @@ export function isPriceUnavailable(position) {
   return !Number.isFinite(price) || price === 0;
 }
 
+/**
+ * Marker of a held line left without an EUR price because its only quote is
+ * in another currency (CSV foreign holding, no FX conversion) — mirror of
+ * Rust `native_collection_helpers::UNCONVERTED_QUOTE_FIELD`. Such a line is
+ * out of the totals and weights; it shows this label, never « 0 € ».
+ */
+export const UNCONVERTED_QUOTE_FIELD = "cours_devise_non_convertie";
+export const UNCONVERTED_QUOTE_LABEL = "Cours en devise étrangère, non converti";
+
+/** The label of an unconverted foreign line ("" otherwise). */
+export function unconvertedQuoteLabel(position) {
+  const currency = position && typeof position === "object" ? String(position[UNCONVERTED_QUOTE_FIELD] || "").trim() : "";
+  return currency ? UNCONVERTED_QUOTE_LABEL : "";
+}
+
 /** Row figures of a position (value, unrealised %). */
 export function positionFigures(rec) {
   const pos = rec?.details?.position || {};
+  const unconverted = unconvertedQuoteLabel(pos);
+  if (unconverted) return { value: "—", pv: unconverted, tone: "" };
   if (isPriceUnavailable(pos)) return { value: "—", pv: "cours indisponible", tone: "" };
   const value = Number.isFinite(pos.valorisation) ? pos.valorisation : null;
   const pv = Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
@@ -177,8 +194,12 @@ export function buildLineKpis(rec) {
   const priceCurrency = hasQuote ? quoteCurrency : "EUR";
   const eurPrice = hasQuote && quoteCurrency === "EUR" ? market.prix_actuel : pos.prix_actuel;
   const qty = Number.isFinite(pos.quantite) ? pos.quantite : null;
-  const value = Number.isFinite(pos.valorisation) ? pos.valorisation : (qty !== null && Number.isFinite(eurPrice) ? qty * eurPrice : null);
-  const pv = Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
+  // An unconverted foreign line has no EUR value nor gain (labelled by the
+  // detail header, see `unconvertedQuoteLabel`).
+  const unconverted = Boolean(unconvertedQuoteLabel(pos));
+  const value = unconverted ? null
+    : Number.isFinite(pos.valorisation) ? pos.valorisation : (qty !== null && Number.isFinite(eurPrice) ? qty * eurPrice : null);
+  const pv = !unconverted && Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
   return [
     { label: "Titres", data: false, value: qty === null ? "—" : plainSpaces(new Intl.NumberFormat("fr-FR").format(qty)) },
     { label: "Cours", data: true, value: money(price, priceCurrency) },

@@ -10,7 +10,7 @@
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import { signalChipHtml, signalTone, convictionLabel } from "/desktop-shell/signal-view.js";
 import { coveragePictograms, coverageIconHtml, describeWebSearches, EXTRA_BLOCK_LABELS, COVERAGE_STATE_LABELS } from "/desktop-shell/line-provenance-model.js";
-import { buildLineKpis, buildLineFacts, previousSignals, lineActionText } from "/desktop-shell/result-view-model.js";
+import { buildLineKpis, buildLineFacts, previousSignals, lineActionText, unconvertedQuoteLabel } from "/desktop-shell/result-view-model.js";
 import { longDate } from "/desktop-shell/orders-model.js";
 import { renderVenueHint, renderSectorChip, renderWeightDeltaChip, renderSignalScorecardHtml } from "/desktop-shell/line-detail-helpers.js";
 import { renderDiscussionThreadsList } from "/desktop-shell/line-modal-helpers.js";
@@ -141,11 +141,15 @@ export function renderLineDetail(host, rec, ctx) {
   const partial = rec.dataQuality === "fundamentals_missing"
     ? '<span class="chip warn" title="Fondamentaux partiels : le signal s\'appuie sur la mémoire et la technique">données partielles</span>'
     : "";
+  const unconverted = unconvertedQuoteLabel(details.position);
+  const unconvertedChip = unconverted
+    ? `<span class="chip warn" title="Ligne cotée en devise étrangère sans conversion en euros : exclue de la valeur et des poids du portefeuille">${escapeHtml(unconverted)}</span>`
+    : "";
   host.innerHTML = `
     <div class="det-h">
       <button class="btn det-back" type="button" data-act="back">← Positions</button>
       <div class="det-title"><div><h3>${escapeHtml(rec.name || ticker)}</h3><p>${meta}</p></div>
-        <span class="ctrl">${partial}${signalChipHtml(rec.signal, convictionLabel(rec.conviction))}</span></div>
+        <span class="ctrl">${unconvertedChip}${partial}${signalChipHtml(rec.signal, convictionLabel(rec.conviction))}</span></div>
       <div class="kpis">${buildLineKpis(rec).map(kpiHtml).join("")}</div>
     </div>
     <div class="reco tone-${signalTone(rec.signal)}">

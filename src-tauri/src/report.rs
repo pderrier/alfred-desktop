@@ -194,12 +194,63 @@ fn signal_priority(signal: &str) -> u8 {
     10
 }
 
-/// Enrich LLM-generated actions_immediates with any actionable line recommendations
-/// that the LLM missed. Sorts by conviction (forte first) then signal priority.
+/// Maximum number of `actions_immediates` in a report (validated by
+/// `validate_immediate_actions` and the MCP `validate_synthesis` tool).
+pub(crate) const MAX_IMMEDIATE_ACTIONS: usize = 5;
+
+fn rec_text<'a>(rec: &'a serde_json::Value, key: &str) -> &'a str {
+    rec.get(key).and_then(|v| v.as_str()).unwrap_or_default()
+}
+
+/// An `actions_immediates` entry derived from an actionable line
+/// recommendation — valid by construction: the limit price and quantity come
+/// from the line's own `action_recommandee` (P2-7 extraction), and the order
+/// type follows the price (LIMIT when a limit price exists, else MARKET).
+fn action_from_recommendation(rec: &serde_json::Value) -> serde_json::Value {
+    let signal = rec_text(rec, "signal").to_uppercase();
+    let conviction = rec_text(rec, "conviction");
+    let action_rec = rec_text(rec, "action_recommandee");
+    let mut action = json!({
+        "ticker": rec_text(rec, "ticker").to_uppercase(),
+        "nom": rec_text(rec, "nom"),
+        "action": signal,
+        "limit_price": serde_json::Value::Null,
+        "quantity": serde_json::Value::Null,
+        "estimated_amount_eur": serde_json::Value::Null,
+        "rationale": if action_rec.is_empty() {
+            format!("Signal {} (conviction {})", signal, conviction)
+        } else {
+            action_rec.to_string()
+        },
+        "_source": "auto_from_recommendation",
+        "_conviction": conviction,
+    });
+    crate::llm_post_processing::backfill_action_immediate(&mut action);
+    normalize_action_order_type(&mut action);
+    action
+}
+
+fn action_sort_key(action: &serde_json::Value) -> (u8, u8) {
+    let conviction = action
+        .get("_conviction")
+        .or_else(|| action.get("conviction"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("faible");
+    (
+        conviction_priority(conviction),
+        signal_priority(action.get("action").and_then(|v| v.as_str()).unwrap_or("")),
+    )
+}
+
+/// Complete LLM-generated actions_immediates with actionable line
+/// recommendations the LLM missed, up to `MAX_IMMEDIATE_ACTIONS` in total
+/// (the strongest candidates — conviction, then signal — fill the free
+/// slots), then order everything by conviction (forte first) then signal and
+/// renumber priorities.
 ///
 /// `pub(crate)` so the type-guard regression test in `tests.rs` can exercise the
-/// `type == "watchlist"` exclusion directly (the load-bearing exclusion at the
-/// `continue` below), without driving the whole compose pipeline.
+/// `type == "watchlist"` exclusion directly (the load-bearing exclusion below),
+/// without driving the whole compose pipeline.
 pub(crate) fn enrich_actions_from_recommendations(
     llm_actions: &[serde_json::Value],
     recommendations: &[serde_json::Value],
@@ -211,60 +262,35 @@ pub(crate) fn enrich_actions_from_recommendations(
         .map(|t| t.to_uppercase())
         .collect();
 
-    for rec in recommendations {
-        let signal = rec.get("signal").and_then(|v| v.as_str()).unwrap_or_default().to_uppercase();
-        let ticker = rec.get("ticker").and_then(|v| v.as_str()).unwrap_or_default().to_uppercase();
-        let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("position");
-        if ticker.is_empty() || rec_type == "watchlist" { continue; }
-        let is_actionable = ACTIONABLE_SIGNALS.iter().any(|s| signal.contains(s));
-        if !is_actionable || existing_tickers.contains(&ticker) { continue; }
+    let mut candidates: Vec<serde_json::Value> = recommendations
+        .iter()
+        .filter(|rec| {
+            let signal = rec_text(rec, "signal").to_uppercase();
+            let ticker = rec_text(rec, "ticker").to_uppercase();
+            let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("position");
+            !ticker.is_empty()
+                && rec_type != "watchlist"
+                && ACTIONABLE_SIGNALS.iter().any(|s| signal.contains(s))
+                && !existing_tickers.contains(&ticker)
+        })
+        .map(action_from_recommendation)
+        .collect();
+    candidates.sort_by_key(action_sort_key);
+    let free_slots = MAX_IMMEDIATE_ACTIONS.saturating_sub(actions.len());
+    let injected = candidates.len().min(free_slots);
+    actions.extend(candidates.into_iter().take(free_slots));
 
-        let conviction = rec.get("conviction").and_then(|v| v.as_str()).unwrap_or_default();
-        let action_rec = rec.get("action_recommandee").and_then(|v| v.as_str()).unwrap_or_default();
-
-        actions.push(json!({
-            "ticker": ticker,
-            "action": signal,
-            "order_type": "MARKET",
-            "limit_price": serde_json::Value::Null,
-            "quantity": serde_json::Value::Null,
-            "estimated_amount_eur": serde_json::Value::Null,
-            "priority": actions.len() + 1,
-            "rationale": if action_rec.is_empty() {
-                format!("Signal {} (conviction {})", signal, conviction)
-            } else {
-                action_rec.to_string()
-            },
-            "_source": "auto_from_recommendation",
-            "_conviction": conviction
-        }));
-    }
-
-    // Sort: conviction forte first, then by signal priority
-    actions.sort_by(|a, b| {
-        let conv_a = conviction_priority(a.get("_conviction").and_then(|v| v.as_str()).unwrap_or(
-            a.get("conviction").and_then(|v| v.as_str()).unwrap_or("faible")
-        ));
-        let conv_b = conviction_priority(b.get("_conviction").and_then(|v| v.as_str()).unwrap_or(
-            b.get("conviction").and_then(|v| v.as_str()).unwrap_or("faible")
-        ));
-        let sig_a = signal_priority(a.get("action").and_then(|v| v.as_str()).unwrap_or(""));
-        let sig_b = signal_priority(b.get("action").and_then(|v| v.as_str()).unwrap_or(""));
-        conv_a.cmp(&conv_b).then(sig_a.cmp(&sig_b))
-    });
-
-    // Re-assign priorities after sorting
+    actions.sort_by_key(action_sort_key);
     for (i, action) in actions.iter_mut().enumerate() {
         if let Some(obj) = action.as_object_mut() {
             obj.insert("priority".to_string(), json!(i + 1));
         }
     }
 
-    if actions.len() > llm_actions.len() {
+    if injected > 0 {
         eprintln!(
-            "[report] enriched actions_immediates: {} from LLM + {} auto-injected from recommendations",
+            "[report] enriched actions_immediates: {} from LLM + {injected} auto-injected from recommendations",
             llm_actions.len(),
-            actions.len() - llm_actions.len()
         );
     }
 
@@ -353,7 +379,7 @@ fn validate_synthesis_quality(synthese: &str) -> Vec<String> {
 pub(crate) fn validate_immediate_actions(actions: &[serde_json::Value]) -> (Vec<String>, serde_json::Map<String, serde_json::Value>) {
     let mut errors = Vec::new();
     let mut by_ticker = serde_json::Map::new();
-    if actions.len() > 5 {
+    if actions.len() > MAX_IMMEDIATE_ACTIONS {
         errors.push("actions_immediates_too_many".to_string());
     }
     let mut seen_priorities = std::collections::HashSet::new();
@@ -392,7 +418,7 @@ pub(crate) fn validate_immediate_actions(actions: &[serde_json::Value]) -> (Vec<
         if rationale.is_empty() {
             action_errors.push(format!("{prefix}:rationale_required"));
         }
-        if !matches!(priority, Some(value) if (1..=5).contains(&value)) {
+        if !matches!(priority, Some(value) if (1..=MAX_IMMEDIATE_ACTIONS as i64).contains(&value)) {
             action_errors.push(format!("{prefix}:priority_invalid"));
         } else if !seen_priorities.insert(priority.unwrap()) {
             action_errors.push(format!("actions_immediates_duplicate_priority:{}", priority.unwrap()));
@@ -681,6 +707,8 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
         "liquidites": run_state.get("portfolio").and_then(|v| v.get("liquidites")).and_then(|v| v.as_f64()).unwrap_or(0.0),
         "synthese_marche": synthese,
         "actions_immediates": actions,
+        // A2 — structured envelope allocation (additive; absent → null).
+        "allocation_enveloppe": inner.get("allocation_enveloppe").cloned().unwrap_or(serde_json::Value::Null),
         "llm_utilise": generated_draft.get("llm_utilise").cloned().unwrap_or_else(|| json!("litellm")),
         "recommandations": enriched_recommendations,
         "theme_concentration": theme_concentration

@@ -77,6 +77,7 @@ import { buildGlobalPortfolioSynthesis } from "/desktop-shell/global-portfolio-s
 // P0-20 (2026-05-23) — home backbone v0.4.1
 import { buildCrossAccountThemeView, findConcentrationThemeToTrigger, shouldNotifyConcentration } from "/desktop-shell/report-view-model.js";
 import { getThemeLabel } from "/desktop-shell/theme-labels.js";
+import { scopeRunDiffChanges, summarizeRunDiff, runDiffChangeClass } from "/desktop-shell/run-diff-view.js";
 import { getLocalQuotaState, resetLocalQuotaCache } from "/desktop-shell/quota-local-counter.js";
 import { buildFreeTierExhaustedModalCopy, buildQuotaStripResetClause, buildQuotaStripContent, displayQuotaAwareError, friendlyErrorSummary } from "/desktop-shell/quota-copy.js";
 import { extractFirstSentence, countPendingRecos } from "/desktop-shell/home-last-synthesis.js";
@@ -600,20 +601,10 @@ async function renderRunDiff(recommendations = []) {
     if (!diff?.has_previous || !diff.changes?.length) { container.classList.add("hidden"); return; }
     // Scope diff to tickers in the current run's portfolio (prevents stale cross-account data)
     const runTickers = new Set(recommendations.map((r) => (r.ticker || "").toUpperCase()).filter(Boolean));
-    const scopedChanges = runTickers.size > 0
-      ? diff.changes.filter((c) => runTickers.has((c.ticker || "").toUpperCase()))
-      : diff.changes;
+    const scopedChanges = scopeRunDiffChanges(diff.changes, runTickers);
     if (scopedChanges.length === 0) { container.classList.add("hidden"); return; }
-    // Recompute summary from scoped changes
-    const s = { signal_changes: 0, upgrades: 0, downgrades: 0, significant_moves: 0 };
-    for (const c of scopedChanges) {
-      if (c.signal_changed) {
-        s.signal_changes++;
-        if (c.curr_signal > c.prev_signal) s.upgrades++;
-        else if (c.curr_signal < c.prev_signal) s.downgrades++;
-      }
-      if (c.significant_price_move) s.significant_moves++;
-    }
+    // Recompute summary from scoped changes (direction comes from Rust)
+    const s = summarizeRunDiff(scopedChanges);
     // P1-21 (2026-05-23) \u2014 FR-tutoiement rewrite. Pierre's voice :
     // factuel ou actionnable, jamais g\u00e9n\u00e9rique.
     let html = `<section class="card run-diff-section">`;
@@ -633,7 +624,7 @@ async function renderRunDiff(recommendations = []) {
     for (const c of scopedChanges) {
       const parts = [];
       if (c.signal_changed) {
-        const cls = c.curr_signal > c.prev_signal ? "diff-upgrade" : "diff-downgrade";
+        const cls = runDiffChangeClass(c);
         parts.push(`<span class="${cls}">${c.prev_signal} \u2192 ${c.curr_signal}</span>`);
       }
       if (c.conviction_changed) parts.push(`conviction : ${c.prev_conviction} \u2192 ${c.curr_conviction}`);

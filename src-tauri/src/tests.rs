@@ -64,13 +64,8 @@ use crate::storage::read_json_file;
             if reco_count == 0 {
                 return Ok(json!({"ok": true, "mock": true, "skipped": "no_recommendations"}));
             }
-            let draft = json!({
-                "synthese_marche": "Synthese mock: portefeuille equilibre avec des fondamentaux solides et une diversification adequate.",
-                "actions_immediates": [],
-                "llm_utilise": "codex-mock",
-            });
-            let _ = crate::report::persist_retry_global_synthesis(&run_id, &draft)?;
-            Ok(json!({"ok": true, "mock": true, "orchestration_status": "completed"}))
+            mock_model_finalizes_synthesis(&run_id)?;
+            Ok(json!({"ok": true, "mock": true}))
         } else {
             // Batch analysis mock: read run_state, write mock recommendations
             let run_state = crate::load_run_by_id_direct(&run_id)?;
@@ -129,6 +124,28 @@ use crate::storage::read_json_file;
         }
     }
 
+    /// What a well-behaved synthesis model does through the MCP tools:
+    /// `validate_synthesis` (ok) then `finalize_report`. Both only append to
+    /// the sidecar; the desktop process commits the report after the turn.
+    fn mock_model_finalizes_synthesis(run_id: &str) -> anyhow::Result<()> {
+        let data_dir = crate::resolve_runtime_state_dir()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .expect("runtime-state has a parent data dir");
+        let validation = crate::mcp_server::dispatch_tool_direct(&data_dir, "validate_synthesis", &json!({
+            "run_id": run_id,
+            "synthese_marche": "Synthese mock: portefeuille equilibre avec des fondamentaux solides, \
+                une diversification adequate et aucune decision urgente a prendre ce mois-ci.",
+            "actions_immediates": "[]",
+            "prochaine_analyse": "",
+            "opportunites_watchlist": "",
+        }));
+        anyhow::ensure!(validation["ok"] == true, "mock synthesis must validate: {validation}");
+        let finalize = crate::mcp_server::dispatch_tool_direct(&data_dir, "finalize_report", &json!({"run_id": run_id}));
+        anyhow::ensure!(finalize.get("error").is_none(), "mock finalize failed: {finalize}");
+        Ok(())
+    }
+
     // ── Coverage-reprise mock (synthesis-turn targeted re-analysis) ──────
     //
     // `CodexMockFn` is a bare `fn` pointer with no captured state, so the
@@ -183,21 +200,8 @@ use crate::storage::read_json_file;
             if reco_count == 0 {
                 return Ok(json!({"ok": true, "mock": true, "skipped": "no_recommendations"}));
             }
-            let draft = json!({
-                "synthese_marche": "Synthese mock: portefeuille equilibre avec des fondamentaux solides et une diversification adequate pour la couverture.",
-                "actions_immediates": [],
-                "llm_utilise": "codex-mock",
-            });
-            // Evict BEFORE persist so the (cache-bypassing) `completed` write
-            // is authoritative: `evict` flushes the cached `running`+recs to
-            // disk and DROPS the entry, so persist reads a synced disk and no
-            // stale cached `running` can clobber the `completed` afterwards.
-            // (The real codex path evicts the main-process cache likewise; the
-            // MCP `finalize_report` write happens in a separate sidecar process
-            // with its own cache.)
-            crate::run_state_cache::evict(&run_id);
-            let _ = crate::report::persist_retry_global_synthesis(&run_id, &draft)?;
-            return Ok(json!({"ok": true, "mock": true, "orchestration_status": "completed"}));
+            mock_model_finalizes_synthesis(&run_id)?;
+            return Ok(json!({"ok": true, "mock": true}));
         }
 
         // Batch analysis: write a mock recommendation for each requested line
@@ -749,6 +753,10 @@ use crate::storage::read_json_file;
             }],
             "llm_utilise": "codex-mcp",
         });
+        // Same order as the desktop commit (`commit_synthesis_report`): evict
+        // the resident cache entry before the authoritative direct write, or
+        // the 2 s background flush can clobber it (run-state-durability).
+        crate::run_state_cache::evict(&run_id);
         let finalized = persist_retry_global_synthesis_report(&run_id, &draft)
             .expect("report finalization should succeed");
 
@@ -891,6 +899,13 @@ use crate::storage::read_json_file;
             result.get("error").is_none(),
             "finalize_report should not error: {result}"
         );
+        // The tool only records the finalize draft in the sidecar; the run
+        // file is untouched until the desktop process commits it.
+        let after_tool = read_json_file(&state_dir.join(format!("{run_id}.json"))).expect("run file");
+        assert_ne!(after_tool["orchestration"]["status"], "completed", "MCP tool must not write the run file");
+        crate::native_mcp_analysis::commit_synthesis_report(&run_id, cache_dd.to_str().unwrap())
+            .expect("commit")
+            .expect("finalize draft recorded → report committed");
 
         // (5) Force any pending dirty cache flush so a *stale* surviving entry
         // (the old bug) would clobber disk here. With the fix, the entry was
@@ -1076,6 +1091,13 @@ use crate::storage::read_json_file;
             result.get("error").is_none(),
             "finalize_report should not error: {result}"
         );
+        // The tool only records the finalize draft in the sidecar; the run
+        // file is untouched until the desktop process commits it.
+        let after_tool = read_json_file(&state_dir.join(format!("{run_id}.json"))).expect("run file");
+        assert_ne!(after_tool["orchestration"]["status"], "completed", "MCP tool must not write the run file");
+        crate::native_mcp_analysis::commit_synthesis_report(&run_id, cache_dd.to_str().unwrap())
+            .expect("commit")
+            .expect("finalize draft recorded → report committed");
 
         // (5) Force any pending dirty cache flush so a *stale* surviving entry
         // (the old bug) would clobber disk here. With the fix, the entry was
@@ -1411,6 +1433,184 @@ use crate::storage::read_json_file;
         );
     }
 
+
+    // ── Bug 1 (run 01a2b270f2fd): a completed finalize_report was overwritten
+    // by the "finalize_report not called" fallback. In codex mode the MCP tools
+    // run in a SUBPROCESS; finalize used to write the completed report there
+    // while the desktop process kept a stale `running` cache entry whose
+    // flush clobbered it. These mocks reproduce the subprocess boundary: after
+    // the tools ran, the desktop cache still holds the pre-turn snapshot,
+    // dirty. ───────────────────────────────────────────────────────────────
+
+    fn seed_synthesis_run(tag: &str) -> (std::path::PathBuf, String) {
+        let (base_dir, run_id) = seed_coverage_run_state(tag, &["MC", "AI"], &["MC", "AI"]);
+        let path = base_dir.join("runtime-state").join(format!("{run_id}.json"));
+        let mut state = read_json_file(&path).expect("seeded run");
+        state["pending_recommandations"][0]["signal"] = json!("ALLEGEMENT");
+        state["pending_recommandations"][0]["conviction"] = json!("forte");
+        fs::write(&path, serde_json::to_string(&state).unwrap()).expect("rewrite run");
+        (base_dir, run_id)
+    }
+
+    /// Re-install the desktop cache entry the subprocess cannot see: the
+    /// pre-turn `running` snapshot, marked dirty.
+    fn reprime_stale_desktop_cache(run_id: &str, snapshot: serde_json::Value) {
+        let data_dir = crate::resolve_runtime_state_dir().parent().unwrap().to_path_buf();
+        crate::run_state_cache::patch(&data_dir, run_id, |state| *state = snapshot)
+            .expect("reprime stale cache");
+    }
+
+    fn mock_run_id(prompt: &str) -> String {
+        prompt
+            .find("run_id=\"")
+            .and_then(|start| {
+                let rest = &prompt[start + 8..];
+                rest.find('"').map(|end| rest[..end].to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Synthesis model that validates one LIMIT trim and finalizes.
+    fn finalizing_subprocess_mock(prompt: &str) -> anyhow::Result<serde_json::Value> {
+        let run_id = mock_run_id(prompt);
+        let snapshot = crate::run_state_cache::read(&run_id).expect("desktop cache resident during the turn");
+        let data_dir = crate::resolve_runtime_state_dir().parent().unwrap().to_path_buf();
+        let actions = json!([{
+            "ticker": "MC", "nom": "MC SA", "action": "ALLEGEMENT", "order_type": "LIMIT",
+            "limit_price": 105.0, "quantity": 2, "estimated_amount_eur": 210.0, "priority": 1,
+            "rationale": "Alleger 2 titres a 105 EUR pour ramener le poids sous la cible."
+        }]);
+        let validation = crate::mcp_server::dispatch_tool_direct(&data_dir, "validate_synthesis", &json!({
+            "run_id": run_id,
+            "synthese_marche": "Synthese du modele : le portefeuille reste coherent avec la strategie, \
+                un allegement cible sur MC finance la prochaine tranche sans toucher aux revenus.",
+            "actions_immediates": actions.to_string(),
+            "prochaine_analyse": "Dans un mois",
+            "opportunites_watchlist": "",
+        }));
+        anyhow::ensure!(validation["ok"] == true, "validate_synthesis: {validation}");
+        let finalize = crate::mcp_server::dispatch_tool_direct(&data_dir, "finalize_report", &json!({"run_id": run_id}));
+        anyhow::ensure!(finalize.get("error").is_none(), "finalize: {finalize}");
+        reprime_stale_desktop_cache(&run_id, snapshot);
+        Ok(json!({"ok": true, "mcp_turn": true, "agent_text": "Rapport valide et enregistre."}))
+    }
+
+    /// Synthesis model that validates but never calls finalize_report.
+    fn unfinalized_subprocess_mock(prompt: &str) -> anyhow::Result<serde_json::Value> {
+        let run_id = mock_run_id(prompt);
+        let data_dir = crate::resolve_runtime_state_dir().parent().unwrap().to_path_buf();
+        let validation = crate::mcp_server::dispatch_tool_direct(&data_dir, "validate_synthesis", &json!({
+            "run_id": run_id,
+            "synthese_marche": "Synthese validee mais jamais finalisee par le modele : le tour s'est arrete \
+                avant l'appel a finalize_report, le rapport doit apparaitre comme partiel.",
+            "actions_immediates": "[]",
+            "prochaine_analyse": "",
+            "opportunites_watchlist": "",
+        }));
+        anyhow::ensure!(validation["ok"] == true, "validate_synthesis: {validation}");
+        Ok(json!({"ok": true, "mcp_turn": true, "agent_text": "Termine."}))
+    }
+
+    #[test]
+    fn codex_finalize_report_is_honoured_despite_stale_desktop_cache() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        crate::codex::set_codex_mock(Some(finalizing_subprocess_mock));
+        let (base_dir, run_id) = seed_synthesis_run("finalize_honoured");
+
+        let result = crate::native_mcp_analysis::run_synthesis_turn(&run_id, base_dir.to_str().unwrap())
+            .expect("synthesis turn");
+        crate::run_state_cache::flush_to_disk();
+        let persisted = read_json_file(&base_dir.join("runtime-state").join(format!("{run_id}.json")))
+            .expect("run file");
+        crate::codex::set_codex_mock(Some(codex_test_mock));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(result["orchestration_status"], "completed", "{result}");
+        assert!(result.get("degraded_reason").is_none(), "{result}");
+        assert_eq!(persisted["orchestration"]["status"], "completed");
+        let payload = &persisted["composed_payload"];
+        assert_eq!(payload["llm_utilise"], "codex-mcp", "the model's report, not the fallback");
+        assert!(payload["synthese_marche"].as_str().unwrap().starts_with("Synthese du modele"));
+        let actions = payload["actions_immediates"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0]["ticker"], "MC");
+        assert!(actions[0].get("_source").is_none(), "model action kept, not auto-derived");
+    }
+
+    #[test]
+    fn codex_synthesis_without_finalize_is_visible_degraded() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        crate::codex::set_codex_mock(Some(unfinalized_subprocess_mock));
+        let (base_dir, run_id) = seed_synthesis_run("finalize_missing");
+
+        let result = crate::native_mcp_analysis::run_synthesis_turn(&run_id, base_dir.to_str().unwrap())
+            .expect("synthesis turn");
+        crate::run_state_cache::flush_to_disk();
+        let persisted = read_json_file(&base_dir.join("runtime-state").join(format!("{run_id}.json")))
+            .expect("run file");
+        crate::codex::set_codex_mock(Some(codex_test_mock));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(result["orchestration_status"], "completed_degraded", "{result}");
+        assert_eq!(result["degraded_reason"], "synthesis_not_finalized");
+        assert_eq!(persisted["orchestration"]["status"], "completed_degraded");
+        assert_eq!(persisted["composed_payload"]["llm_utilise"], "codex-mcp-partial");
+        assert!(
+            persisted["composed_payload"]["synthese_marche"].as_str().unwrap().starts_with("Synthese validee"),
+            "the validated synthesis is used, not a placeholder"
+        );
+    }
+
+    /// The auto-derived action of an actionable line is valid by construction:
+    /// a limit price named in `action_recommandee` makes it a LIMIT order (run
+    /// 01a2b270f2fd: MARKET + limit_price → price_limit_forbidden_for_market),
+    /// and auto-injection never pushes the list past the 5-action cap.
+    #[test]
+    fn auto_derived_actions_are_valid_and_capped() {
+        let recs: Vec<serde_json::Value> = (0..7)
+            .map(|i| json!({
+                "ticker": format!("T{i}"), "type": "position", "signal": "ALLEGEMENT",
+                "conviction": if i == 6 { "forte" } else { "moderee" },
+                "action_recommandee": format!("Vendre {} titres a cours limite a 1{i},50 EUR.", i + 1),
+            }))
+            .collect();
+        let actions = crate::report::enrich_actions_from_recommendations(&[], &recs);
+        assert_eq!(actions.len(), crate::report::MAX_IMMEDIATE_ACTIONS);
+        assert_eq!(actions[0]["ticker"], "T6", "strongest conviction fills the first slot");
+        for a in &actions {
+            assert_eq!(a["order_type"], "LIMIT", "{a}");
+            assert!(a["limit_price"].as_f64().unwrap() > 0.0, "{a}");
+        }
+        let (errors, _) = crate::report::validate_immediate_actions(&actions);
+        assert!(errors.is_empty(), "derived actions must validate: {errors:?}");
+    }
+
+    /// validate_synthesis applies the report's own action validator, so the
+    /// model is told about a MARKET order carrying a limit price BEFORE it
+    /// finalizes (instead of a silent warning at compose time).
+    #[test]
+    fn validate_synthesis_rejects_market_order_with_limit_price() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, run_id) = seed_synthesis_run("validate_market");
+        let result = crate::mcp_server::dispatch_tool_direct(&base_dir, "validate_synthesis", &json!({
+            "run_id": run_id,
+            "synthese_marche": "Synthese suffisamment longue pour passer le controle de longueur et tester \
+                uniquement la validation des actions immediates du modele.",
+            "actions_immediates": json!([{
+                "ticker": "MC", "action": "ALLEGEMENT", "order_type": "MARKET", "limit_price": 105.0,
+                "quantity": 2, "estimated_amount_eur": 210.0, "priority": 1, "rationale": "Alleger 2 titres."
+            }]).to_string(),
+            "prochaine_analyse": "",
+            "opportunites_watchlist": "",
+        }));
+        let _ = fs::remove_dir_all(&base_dir);
+        assert_eq!(result["ok"], false, "{result}");
+        let issues = result["issues"].to_string();
+        assert!(issues.contains("price_limit_forbidden_for_market"), "{issues}");
+    }
     // ── Coverage-reprise: synthesis-turn targeted re-analysis (bug
     // 019e9455124c — run finalized `completed` with 5/34 lines uncovered).
     // The four scenarios from the brief: (a) reprise fires, (c) reprise heals

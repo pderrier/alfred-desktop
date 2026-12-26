@@ -863,22 +863,26 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
         } else {
             let path = crate::resolve_runtime_state_dir().join("line-memory.json");
             if !path.exists() {
-                return Ok(json!({ "has_previous": false, "changes": [], "summary": { "signal_changes": 0, "upgrades": 0, "downgrades": 0, "significant_moves": 0, "total_positions": 0 } }));
+                return Ok(run_diff_from_line_memory(&json!({})));
             }
             crate::storage::read_json_file(&path)?
         }
     };
-    let by_ticker = match store.get("by_ticker").and_then(|v| v.as_object()) {
-        Some(bt) => bt,
-        None => return Ok(json!({ "has_previous": false, "changes": [], "summary": {} })),
-    };
+    Ok(run_diff_from_line_memory(&store))
+}
 
-    let buy_strength = |s: &str| -> i32 {
-        match s.to_uppercase().as_str() {
-            "VENTE" => 1, "ALLEGEMENT" => 2, "SURVEILLANCE" => 3,
-            "CONSERVER" => 4, "RENFORCEMENT" => 5, "ACHAT" => 6, "ACHAT_FORT" => 7,
-            _ => 3,
-        }
+/// « Ce qui a bougé »: per ticker, the latest line-memory signal vs the one
+/// before. Signals compare by stance (`llm_prompts::signal_change_direction`),
+/// so a legacy `SURVEILLANCE` on a watchlist line followed by today's
+/// `SURVEILLER` is NOT a change, and each change carries its `direction`
+/// (`upgrade` / `downgrade` / `changed`) — the UI never re-derives it.
+pub(crate) fn run_diff_from_line_memory(store: &serde_json::Value) -> serde_json::Value {
+    let Some(by_ticker) = store.get("by_ticker").and_then(|v| v.as_object()) else {
+        return json!({
+            "has_previous": false,
+            "changes": [],
+            "summary": { "signal_changes": 0, "upgrades": 0, "downgrades": 0, "significant_moves": 0, "total_positions": 0 },
+        });
     };
 
     let mut changes = Vec::new();
@@ -891,8 +895,7 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
     for (ticker, entry) in by_ticker {
         // Skip synthetic keys (e.g. _PORTFOLIO used for portfolio-level insights)
         if ticker.starts_with('_') { continue; }
-        let raw_history = entry.get("signal_history").and_then(|v| v.as_array());
-        let raw_history = match raw_history {
+        let raw_history = match entry.get("signal_history").and_then(|v| v.as_array()) {
             Some(h) if h.len() >= 2 => h,
             _ => continue,
         };
@@ -913,21 +916,25 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
         let curr_price = curr.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let prev_price = prev.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let price_change = if prev_price > 0.0 { (curr_price - prev_price) / prev_price * 100.0 } else { 0.0 };
-        let sig_changed = curr_signal != prev_signal;
+        let direction = crate::llm_prompts::signal_change_direction(prev_signal, curr_signal);
+        let sig_changed = direction.is_some();
         let conv_changed = curr_conv != prev_conv;
         let big_move = price_change.abs() > 5.0;
 
         if sig_changed || conv_changed || big_move {
             if sig_changed {
                 signal_changes += 1;
-                // W-3: explicit equality check — equal-strength signals are not upgrades or downgrades
-                if buy_strength(curr_signal) > buy_strength(prev_signal) { upgrades += 1; }
-                else if buy_strength(curr_signal) < buy_strength(prev_signal) { downgrades += 1; }
+                match direction {
+                    Some("upgrade") => upgrades += 1,
+                    Some("downgrade") => downgrades += 1,
+                    _ => {}
+                }
             }
             if big_move { significant_moves += 1; }
             changes.push(json!({
                 "ticker": ticker,
                 "signal_changed": sig_changed,
+                "direction": direction,
                 "prev_signal": prev_signal,
                 "curr_signal": curr_signal,
                 "conviction_changed": conv_changed,
@@ -939,7 +946,7 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
         }
     }
 
-    Ok(json!({
+    json!({
         "has_previous": total > 0,
         "changes": changes,
         "summary": {
@@ -949,7 +956,39 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
             "significant_moves": significant_moves,
             "total_positions": total,
         }
-    }))
+    })
+}
+
+#[cfg(test)]
+mod run_diff_tests {
+    use super::run_diff_from_line_memory;
+    use serde_json::json;
+
+    fn entry(prev: &str, curr: &str) -> serde_json::Value {
+        json!({ "signal_history": [
+            { "date": "2026-01-02", "signal": curr, "conviction": "moderee", "price_at_signal": 10.0 },
+            { "date": "2026-01-01", "signal": prev, "conviction": "moderee", "price_at_signal": 10.0 },
+        ]})
+    }
+
+    #[test]
+    fn run_diff_ignores_watch_synonym_and_classifies_by_stance() {
+        let store = json!({ "by_ticker": {
+            "AAA": entry("SURVEILLANCE", "SURVEILLER"),
+            "BBB": entry("CONSERVER", "SURVEILLANCE"),
+            "CCC": entry("ALLEGEMENT", "RENFORCEMENT"),
+        }});
+        let diff = run_diff_from_line_memory(&store);
+        let changes = diff["changes"].as_array().unwrap();
+        assert!(changes.iter().all(|c| c["ticker"] != "AAA"), "watch synonym is no change: {diff}");
+        let bbb = changes.iter().find(|c| c["ticker"] == "BBB").unwrap();
+        assert_eq!(bbb["direction"], "downgrade", "CONSERVER -> SURVEILLANCE is not an upgrade");
+        let ccc = changes.iter().find(|c| c["ticker"] == "CCC").unwrap();
+        assert_eq!(ccc["direction"], "upgrade");
+        assert_eq!(diff["summary"]["signal_changes"], 2);
+        assert_eq!(diff["summary"]["upgrades"], 1);
+        assert_eq!(diff["summary"]["downgrades"], 1);
+    }
 }
 
 pub fn run_account_positions(account: String) -> Result<serde_json::Value> {

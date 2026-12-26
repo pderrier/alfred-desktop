@@ -205,6 +205,10 @@ fn append_progress(data_dir: &Path, run_id: &str, event: &Value) {
     }
 }
 
+/// Sidecar entry type written by `finalize_report`: carries the draft the
+/// desktop process composes and persists after the synthesis turn.
+pub(crate) const FINALIZE_RESULT_TYPE: &str = "finalize";
+
 /// Append a result entry to the MCP results sidecar file.
 /// The main process merges these into the run state after each batch.
 fn append_mcp_result(data_dir: &Path, run_id: &str, result: &Value) {
@@ -391,7 +395,8 @@ fn tool_definitions() -> Value {
                     "synthese_marche": { "type": "string", "description": "Market synthesis text (>= 100 chars)" },
                     "actions_immediates": { "type": "string", "description": "JSON string of actions array (max 5)" },
                     "prochaine_analyse": { "type": "string", "description": "Next analysis schedule/notes" },
-                    "opportunites_watchlist": { "type": "string", "description": "Watchlist opportunities summary" }
+                    "opportunites_watchlist": { "type": "string", "description": "Watchlist opportunities summary" },
+                    "allocation_enveloppe": { "type": "string", "description": "JSON string {enveloppe_eur, lignes:[{ticker, montant_eur, limit_price}], justification_cash} — required when cash is available" }
                 },
                 "required": ["run_id", "synthese_marche", "actions_immediates", "prochaine_analyse", "opportunites_watchlist"]
             }
@@ -409,7 +414,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "finalize_report",
-            "description": "Compose the final report from pending recommendations and synthesis, persist to disk, mark run as completed.",
+            "description": "Finalize the report from the validated synthesis (call after validate_synthesis returned ok=true). Alfred composes and saves the report once your turn ends.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -956,6 +961,9 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         // ── Additive fields (snapshot UI contract: never replaces existing) ──
         "technical_snapshot": technical_snapshot,
         "collection_quality": collection_quality,
+        // Strategy coherence (A1): the investor's strategy, the cash and the
+        // line's weight, so the line is judged against the portfolio.
+        "portfolio_context": crate::strategy_context::line_portfolio_context(&run_state, &ticker),
     }))
 }
 
@@ -1314,7 +1322,23 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
     }
 
     let attempts = bump_validation_attempt("quality", &run_id, &line_id);
-    let (hard_issues, warnings) = classify_recommendation_issues(&rec);
+    // One canonical signal per line kind before anything reads it (sidecar,
+    // line memory, run diff): case/accents, the cross-kind watch word and the
+    // held order verbs fold onto the enum; an unknown value stays as-is and
+    // `classify_recommendation_issues` rejects it as `invalid_signal`.
+    crate::llm_prompts::canonicalize_recommendation_signal(&mut rec);
+    let (mut hard_issues, mut warnings) = classify_recommendation_issues(&rec);
+    // Strategy coherence: attractiveness range (A1) and the model's own
+    // conformity verdict on a sale/trim when the investor wrote guidelines
+    // (A3 — the free-text guidelines are judged by the model, never parsed).
+    let (attractiveness_hard, attractiveness_warning) =
+        crate::strategy_context::attractiveness_issues(&rec);
+    hard_issues.extend(attractiveness_hard);
+    warnings.extend(attractiveness_warning);
+    let has_guidelines = load_run_state(data_dir, &run_id)
+        .map(|rs| !as_text(rs.get("agent_guidelines")).trim().is_empty())
+        .unwrap_or(false);
+    hard_issues.extend(crate::strategy_context::strategy_conformity_issue(&rec, has_guidelines));
 
     // Re-derive these locals — they're used by progress events below.
     let synthese = as_text(rec.get("synthese"));
@@ -1457,6 +1481,15 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
     let actions_str = as_text(params.get("actions_immediates"));
     let prochaine_analyse = as_text(params.get("prochaine_analyse"));
     let opportunites_watchlist = as_text(params.get("opportunites_watchlist"));
+    // Structured envelope allocation (A2). Accepted as an object or as a JSON
+    // string (tool arguments are strings for the codex agent).
+    let allocation = match params.get("allocation_enveloppe") {
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Some(
+            serde_json::from_str::<Value>(raw).map_err(|e| anyhow!("invalid_allocation_enveloppe_json:{e}"))?,
+        ),
+        Some(v) if v.is_object() => Some(v.clone()),
+        _ => None,
+    };
 
     let mut actions: Vec<Value> = serde_json::from_str(&actions_str)
         .map_err(|e| anyhow!("invalid_actions_immediates_json:{e}"))?;
@@ -1489,29 +1522,19 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
         issues.push("synthese_marche_too_short".to_string());
     }
 
-    // actions_immediates max 5
-    if actions.len() > 5 {
-        issues.push("actions_immediates_too_many".to_string());
-    }
-
-    // Each action needs ticker/action/rationale/priority
-    for (i, action) in actions.iter().enumerate() {
-        if as_text(action.get("ticker")).is_empty() {
-            issues.push(format!("action_{}_missing_ticker", i));
-        }
-        if as_text(action.get("action")).is_empty() {
-            issues.push(format!("action_{}_missing_action", i));
-        }
-        if as_text(action.get("rationale")).is_empty() {
-            issues.push(format!("action_{}_missing_rationale", i));
-        }
-        if action.get("priority").and_then(|v| v.as_u64()).is_none() {
-            issues.push(format!("action_{}_missing_priority", i));
-        }
-    }
+    // The actions must pass the SAME validator the report is composed with
+    // (`report::validate_immediate_actions`): a draft accepted here and
+    // flagged at compose time (e.g. `price_limit_forbidden_for_market`) left
+    // the report with warnings the model never saw.
+    let mut actions_value = Value::Array(actions);
+    crate::report::normalize_actions_order_type(&mut actions_value);
+    let actions = actions_value.as_array().cloned().unwrap_or_default();
+    let (action_errors, _) = crate::report::validate_immediate_actions(&actions);
+    issues.extend(action_errors);
 
     // Cross-check: actions must be consistent with per-line signals
     let run_state = load_run_state(data_dir, &run_id)?;
+    issues.extend(crate::strategy_context::envelope_allocation_issues(&run_state, allocation.as_ref()));
     let recs = run_state.get("pending_recommandations")
         .and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let actionable_signals = ["ACHAT_FORT", "ACHAT", "VENTE", "ALLEGEMENT", "RENFORCEMENT"];
@@ -1531,21 +1554,6 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
         }
     }
 
-    // Priorities 1-5, unique
-    let priorities: Vec<u64> = actions
-        .iter()
-        .filter_map(|a| a.get("priority").and_then(|v| v.as_u64()))
-        .collect();
-    let priority_set: HashSet<u64> = priorities.iter().copied().collect();
-    if priority_set.len() != priorities.len() {
-        issues.push("priorities_not_unique".to_string());
-    }
-    for p in &priorities {
-        if *p < 1 || *p > 5 {
-            issues.push(format!("priority_{}_out_of_range", p));
-        }
-    }
-
     if !issues.is_empty() {
         return Ok(json!({
             "ok": false,
@@ -1559,6 +1567,7 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
         "actions_immediates": actions,
         "prochaine_analyse": prochaine_analyse,
         "opportunites_watchlist": opportunites_watchlist,
+        "allocation_enveloppe": allocation.unwrap_or(Value::Null),
     });
     append_mcp_result(data_dir, &run_id, &json!({
         "type": "synthesis",
@@ -1635,68 +1644,60 @@ fn tool_check_coverage(data_dir: &Path, params: &Value) -> Result<Value> {
     }))
 }
 
+/// Record the model's decision to finalize the report. The tool does NOT
+/// write the run-state file: in codex mode it runs inside the MCP-server
+/// SUBPROCESS, and a direct write there raced the desktop process' run-state
+/// cache (still resident with the pre-synthesis `running` snapshot), whose
+/// flushes clobbered the completed report — the desktop then concluded
+/// "finalize_report not called" and overwrote the model's synthesis with a
+/// fallback (run 01a2b270f2fd). Like every other MCP result, finalize goes
+/// through the sidecar; the desktop process — the run-state's single writer —
+/// composes and persists the report after the turn
+/// (`native_mcp_analysis::commit_synthesis_report`), identically for codex and
+/// native (which dispatches this same tool in-process).
 fn tool_finalize_report(data_dir: &Path, params: &Value) -> Result<Value> {
     let run_id = as_text(params.get("run_id"));
 
     let run_state = load_run_state(data_dir, &run_id)?;
-    let composed = run_state.get("composed_payload").cloned().unwrap_or(json!({}));
     let pending = run_state.get("pending_recommandations")
         .and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
     if pending.is_empty() {
         return Err(anyhow!("no_recommendations_to_finalize"));
     }
+    let composed = run_state.get("composed_payload").cloned().unwrap_or(json!({}));
+    if as_text(composed.get("synthese_marche")).is_empty() {
+        return Err(anyhow!(
+            "synthesis_not_validated: call validate_synthesis until ok=true, then finalize_report"
+        ));
+    }
 
-    // Build a draft in the same format that persist_retry_global_synthesis expects
     let draft = json!({
-        "ok": true,
         "synthese_marche": composed.get("synthese_marche").cloned().unwrap_or(json!("")),
         "actions_immediates": composed.get("actions_immediates").cloned().unwrap_or(json!([])),
         "prochaine_analyse": composed.get("prochaine_analyse").cloned().unwrap_or(json!("")),
         "opportunites_watchlist": composed.get("opportunites_watchlist").cloned().unwrap_or(json!("")),
+        "allocation_enveloppe": composed.get("allocation_enveloppe").cloned().unwrap_or(Value::Null),
         "llm_utilise": "codex-mcp",
     });
-
-    // Evict (flush dirty cache to disk, then DROP the in-memory entry) BEFORE
-    // composing the report. `persist_retry_global_synthesis` reads run_state
-    // from disk and writes the composed report back to disk, bypassing the
-    // cache entirely. If the cache entry were still resident, the 2s background
-    // flush (or a later evict) would overwrite the disk file with the now-stale
-    // cache snapshot — clobbering composed_payload, validation_corrections, and
-    // the completed orchestration status (the "Partial latest-run artifact" bug
-    // in native mode). Evicting first makes disk the single
-    // source of truth for the whole compose step: the read sees the freshly
-    // flushed state (positions + watchlist.items + recommendations + done
-    // line_status, all written through the cache), and nothing flushes over the
-    // write afterwards. (Same fix independently reached by bugs #1 and #4.)
-    crate::run_state_cache::evict(&run_id);
-
-    // Delegate to the same function the legacy path uses — ensures identical format,
-    // validation, composed_payload writing, report artifacts, orchestration status.
-    let result = crate::report::persist_retry_global_synthesis(&run_id, &draft)?;
-
-    // Write progress event
+    append_mcp_result(data_dir, &run_id, &json!({
+        "type": FINALIZE_RESULT_TYPE,
+        "draft": draft,
+        "at": now_iso(),
+    }));
     append_progress(
         data_dir,
         &run_id,
         &json!({
-            "type": "stage",
-            "stage": "completed",
+            "type": "synthesis_progress",
+            "progress": "report finalized — composing\u{2026}",
             "at": now_iso(),
         }),
     );
 
-    let reco_count = result.get("report")
-        .and_then(|r| r.get("num_recommandations"))
-        .and_then(|v| v.as_u64()).unwrap_or(0);
-    let report_path = result.get("report")
-        .and_then(|r| r.get("latest_report_path"))
-        .and_then(|v| v.as_str()).unwrap_or("");
-
     Ok(json!({
         "ok": true,
-        "report_path": report_path,
-        "recommendation_count": reco_count,
+        "recommendation_count": pending.len(),
+        "note": "Rapport accepte : Alfred le compose et l'enregistre a la fin de ce tour.",
     }))
 }
 

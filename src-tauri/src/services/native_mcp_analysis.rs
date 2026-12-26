@@ -183,18 +183,26 @@ pub fn line_memory_flush_now() {
 
 /// Merge MCP results from the sidecar JSONL file into the run state.
 /// Called by the main process after batches complete — single writer.
-fn merge_mcp_results(run_id: &str, data_dir: &str) {
+/// What a sidecar merge found beyond recommendations: the draft of a
+/// `finalize_report` call, when the model made one.
+#[derive(Debug, Default)]
+pub(crate) struct McpMergeOutcome {
+    pub finalize_draft: Option<Value>,
+}
+
+fn merge_mcp_results(run_id: &str, data_dir: &str) -> McpMergeOutcome {
+    let mut outcome = McpMergeOutcome::default();
     let results_path = crate::run_state::mcp_results_path(&std::path::Path::new(data_dir).join("runtime-state"), run_id);
 
     // Atomic read: rename to .merging to prevent concurrent MCP writes from being lost
     let merging_path = results_path.with_extension("merging");
     if std::fs::rename(&results_path, &merging_path).is_err() {
-        return; // No sidecar or already being merged
+        return outcome; // No sidecar or already being merged
     }
 
     let content = match std::fs::read_to_string(&merging_path) {
         Ok(c) if !c.trim().is_empty() => c,
-        _ => { let _ = std::fs::remove_file(&merging_path); return; }
+        _ => { let _ = std::fs::remove_file(&merging_path); return outcome; }
     };
 
     let data_path = std::path::Path::new(data_dir);
@@ -297,6 +305,10 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) {
                 });
                 merged_count += 1;
             }
+            crate::mcp_server::FINALIZE_RESULT_TYPE => {
+                outcome.finalize_draft = entry.get("draft").cloned();
+                merged_count += 1;
+            }
             _ => {}
         }
     }
@@ -309,6 +321,7 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) {
         // Clear the merged file (new results go to a fresh sidecar)
         let _ = std::fs::remove_file(&merging_path);
     }
+    outcome
 }
 
 // ── Batch prompt ─────────────────────────────────────────────────
@@ -440,6 +453,8 @@ MEMOIRE LIGNE = accountability de nos analyses precedentes (signaux et theses Al
 {watchlist_framing}
 Ligne: {line_type}:{ticker} ({nom})
 
+{portfolio_context}
+
 === DONNEES ===
 
 Position:
@@ -472,6 +487,9 @@ Reponds UNIQUEMENT avec un objet JSON (pas de texte avant ou apres) contenant :
 - ticker: "{ticker}", type: "{line_type}", nom: "{nom}"
 - signal: {signal_enum}{verdict_validation_bullet}
 - conviction: faible | moderee | forte
+{conviction_rubric}
+- {attractiveness_line}
+- {conformity_line}
 - {target_weight_rule_line}
 - synthese: minimum 150 caracteres (explique comme a un ami)
 - memory_narrative: 4-8 phrases, construites comme un FIL HISTORIQUE (ce qui a change depuis les derniers runs), en integrant les signaux precedents, les operations recentes (transactions/orders), et les implications pour la suite
@@ -504,6 +522,10 @@ Les articles "RESUME APPROFONDI (cache)" sont deja resumes — utilise-les direc
         section_technical = section_technical,
         quality = quality,
         target_weight_rule_line = crate::llm_prompts::TARGET_WEIGHT_PCT_SCHEMA_LINE,
+        portfolio_context = crate::strategy_context::render_line_portfolio_context(line_data.get("portfolio_context")),
+        conviction_rubric = crate::strategy_context::CONVICTION_RUBRIC,
+        attractiveness_line = crate::strategy_context::ATTRACTIVENESS_SCHEMA_LINE,
+        conformity_line = crate::strategy_context::STRATEGY_CONFORMITY_SCHEMA_LINE,
         watchlist_framing = watchlist_framing,
         signal_enum = frame.signal_enum,
         verdict_validation_bullet = verdict_validation_bullet,
@@ -2505,7 +2527,7 @@ fn batch_line_kind_rules(tickers: &[(String, String, String)]) -> String {
     blocks.join("\n\n")
 }
 
-fn build_batch_prompt(run_id: &str, tickers: &[(String, String, String)]) -> String {
+pub(crate) fn build_batch_prompt(run_id: &str, tickers: &[(String, String, String)]) -> String {
     let lines_list = tickers
         .iter()
         .map(|(t, n, lt)| format!("  - {lt}:{t} ({n})"))
@@ -2527,7 +2549,9 @@ Pour CHAQUE ligne ci-dessus :
    - line_id: "type:ticker" (ex: "position:MC")
    - ticker, type, nom
    - signal (+ verdict_validation pour une ligne watchlist) : selon le type de ligne, voir "Vocabulaire par type de ligne"
-   - conviction: faible | moderee | forte
+   - conviction: faible | moderee | forte (voir CONVICTION ci-dessous)
+   - {attractiveness_line}
+   - {conformity_line}
    - synthese: minimum 150 caracteres (explique comme a un ami)
    - memory_narrative: 4-8 phrases, narratif historique qui relie les runs precedents, les nouveaux signaux, et l'historique des operations (transactions/orders)
    - analyse_technique, analyse_fondamentale, analyse_sentiment
@@ -2557,6 +2581,11 @@ Pour CHAQUE ligne ci-dessus :
 Vocabulaire par type de ligne :
 {line_kind_rules}
 
+{conviction_rubric}
+
+`get_line_data` renvoie `portfolio_context` (strategie de l'investisseur, liquidites, poids de la ligne) :
+juge chaque ligne par rapport a cette strategie et a l'argent disponible, pas isolement.
+
 Regles :
 - Analyse CHAQUE ligne. Ne saute aucune.
 - Toujours appeler validate_recommendation — ne presume pas que ton output est valide.
@@ -2569,6 +2598,9 @@ Regles :
         run_id = run_id,
         lines_list = lines_list,
         line_kind_rules = line_kind_rules,
+        conviction_rubric = crate::strategy_context::CONVICTION_RUBRIC,
+        attractiveness_line = crate::strategy_context::ATTRACTIVENESS_SCHEMA_LINE,
+        conformity_line = crate::strategy_context::STRATEGY_CONFORMITY_SCHEMA_LINE,
     )
 }
 
@@ -2617,16 +2649,20 @@ sont des FAITS produits par l'analyse detaillee. Tu ne dois PAS les
 re-evaluer, les contredire ou les changer. Ta synthese les RESUME et
 les MET EN PERSPECTIVE — elle ne reinvente pas l'analyse.
 
+{decision_context}
+
+{decision_rules}
+
 WORKFLOW STRICT — suis ces etapes dans l'ordre :
 
-1. Appelle `get_run_context(run_id="{run_id}")` pour obtenir le resume du portefeuille
-   et la liste des lignes analysees.
+1. Appelle `get_run_context(run_id="{run_id}")` (liste des lignes, watchlist, contexte
+   multi-comptes). Signaux, poids et strategie sont deja dans le CONTEXTE DE DECISION ci-dessus.
 
 2. Appelle `check_coverage(run_id="{run_id}")` pour verifier la couverture.
    Si des lignes manquent, note-les mais continue avec les recommandations disponibles.
    Une synthese partielle est mieux que pas de synthese.
 
-3. Genere la synthese avec ces 4 champs :
+3. Genere la synthese avec ces 5 champs :
 
    synthese_marche (minimum 300 caracteres):
    IMPORTANT — ne repete PAS les donnees ligne par ligne (l'utilisateur les voit
@@ -2687,9 +2723,12 @@ WORKFLOW STRICT — suis ces etapes dans l'ordre :
    (si des lignes watchlist existent). Sinon, chaine vide.
    Ne presente PAS les watchlist comme deja detenues.
 
+   {allocation_schema}
+
 4. Appelle `validate_synthesis(run_id="{run_id}",
      synthese_marche="...", actions_immediates=[...],
-     prochaine_analyse="...", opportunites_watchlist="...")`.
+     prochaine_analyse="...", opportunites_watchlist="...",
+     allocation_enveloppe={{...}})`.
    Si ok=false, corrige les issues et re-appelle jusqu'a ok=true.
 
 5. Appelle `finalize_report(run_id="{run_id}")` pour composer et persister le rapport.
@@ -2709,6 +2748,9 @@ CRITIQUE — si tu ne fais pas les etapes 4 ET 5, le rapport est PERDU.
 Le travail d'analyse de toutes les lignes sera gache. Tu DOIS appeler
 validate_synthesis puis finalize_report. Pas d'exception."#,
         run_id = run_id,
+        decision_context = crate::strategy_context::build_synthesis_decision_context(run_state),
+        decision_rules = crate::strategy_context::SYNTHESIS_DECISION_RULES,
+        allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
         concentration_section = concentration_section,
         macro_section = macro_section,
         cross_account_section = cross_account_section,
@@ -3560,10 +3602,28 @@ pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
     // finalization (`analysis_ops.rs` reads `result.orchestration_status`) and
     // the UI both reflect the degradation.
     if coverage == CoverageOutcome::Degraded {
-        return finalize_as_degraded(run_id, synthesis_result);
+        return finalize_as_degraded(run_id, synthesis_result, DegradedReason::CoverageIncomplete);
     }
 
     synthesis_result
+}
+
+/// Why a run finalized `completed_degraded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradedReason {
+    /// Lines still uncovered after the coverage-reprise cap.
+    CoverageIncomplete,
+    /// The model never finalized the global synthesis (fallback report).
+    SynthesisNotFinalized,
+}
+
+impl DegradedReason {
+    fn code(self) -> &'static str {
+        match self {
+            DegradedReason::CoverageIncomplete => "coverage_incomplete",
+            DegradedReason::SynthesisNotFinalized => "synthesis_not_finalized",
+        }
+    }
 }
 
 /// Force the run to `completed_degraded` regardless of the (clean) status the
@@ -3571,7 +3631,11 @@ pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
 /// returned `orchestration_status` so the finalization read in
 /// `analysis_ops.rs` degrades the record. A synthesis error is propagated
 /// unchanged (a failed run is already non-clean).
-fn finalize_as_degraded(run_id: &str, synthesis_result: Result<Value>) -> Result<Value> {
+fn finalize_as_degraded(
+    run_id: &str,
+    synthesis_result: Result<Value>,
+    reason: DegradedReason,
+) -> Result<Value> {
     match synthesis_result {
         Ok(mut payload) => {
             let _ = crate::run_state::set_native_run_stage(run_id, "completed_degraded", None, None);
@@ -3584,7 +3648,10 @@ fn finalize_as_degraded(run_id: &str, synthesis_result: Result<Value>) -> Result
                     "orchestration_status".to_string(),
                     Value::String("completed_degraded".to_string()),
                 );
-                obj.insert("coverage_degraded".to_string(), Value::Bool(true));
+                obj.insert("degraded_reason".to_string(), Value::String(reason.code().to_string()));
+                if reason == DegradedReason::CoverageIncomplete {
+                    obj.insert("coverage_degraded".to_string(), Value::Bool(true));
+                }
             }
             Ok(payload)
         }
@@ -3653,54 +3720,43 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
     relay_stop.store(true, Ordering::Relaxed);
     let _ = relay_handle.join();
 
-    // Merge synthesis results from MCP sidecar
-    merge_mcp_results(run_id, data_dir);
-
-    match last_result.unwrap_or_else(|| Err(anyhow::anyhow!("synthesis_no_result"))) {
-        Ok(turn_result) => {
-            line_memory_flush_now();
-            // The MCP `finalize_report` tool runs in the separate MCP-server
-            // process and, on success, writes the authoritative completed report
-            // (composed_payload + validation_corrections + completed
-            // orchestration) straight to the on-disk run_state file. This
-            // desktop-process cache entry is the OLDER "running" snapshot (plus
-            // the recos `merge_mcp_results` just folded in) — strictly staler
-            // than disk. `evict` would flush that stale snapshot over the
-            // finalized disk state, reverting orchestration to "running" and
-            // dropping validation_corrections (the production clobber).
-            //
-            // So we read the on-disk orchestration status directly (bypassing
-            // the cache) to learn whether finalize ran:
-            //   * finalize ran  → DROP the cache without flushing; disk is
-            //     authoritative.
-            //   * finalize did NOT run → the desktop cache (with merged recos)
-            //     is what `codex_synthesis_fallback` must compose from, so
-            //     flush it to disk before falling back.
-            let on_disk = crate::load_run_by_id_direct(run_id)?;
-            let status = on_disk
-                .get("orchestration")
-                .and_then(|o| o.get("status"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("running")
-                .to_string();
-            let finalize_ran = status == "completed" || status == "completed_degraded";
-
-            if finalize_ran {
-                crate::run_state_cache::drop_without_flush(run_id);
-                Ok(json!({
-                    "ok": true,
-                    "orchestration_status": status,
-                    "run_id": run_id,
-                }))
-            } else {
-                // Model didn't call finalize_report — persist the merged recos,
-                // then extract a report from the turn output.
-                crate::run_state_cache::flush_now(run_id);
-                codex_synthesis_fallback(run_id, &turn_result)
-            }
-        }
-        Err(e) => Err(e),
+    // The desktop process is the run-state's single writer: the MCP tools
+    // only append to the sidecar (validated synthesis, finalize draft), so
+    // nothing written in the subprocess can be clobbered by this process'
+    // cache. A finalize recorded before a late turn error is still honoured.
+    let committed = commit_synthesis_report(run_id, data_dir)?;
+    line_memory_flush_now();
+    match (committed, last_result.unwrap_or_else(|| Err(anyhow::anyhow!("synthesis_no_result")))) {
+        (Some(_), _) => Ok(completed_synthesis_result(run_id)),
+        (None, Ok(turn_result)) => codex_synthesis_fallback(run_id, &turn_result),
+        (None, Err(e)) => Err(e),
     }
+}
+
+fn completed_synthesis_result(run_id: &str) -> Value {
+    json!({
+        "ok": true,
+        "orchestration_status": "completed",
+        "run_id": run_id,
+    })
+}
+
+/// Fold the synthesis turn's sidecar into the run state and, when the model
+/// called `finalize_report`, compose + persist the report from its draft.
+/// Returns `None` when finalize was not called (the caller decides the
+/// degraded fallback). Shared by codex and native (parity): both dispatch the
+/// same MCP tools, and only this function — in the desktop process — writes
+/// the completed report.
+pub(crate) fn commit_synthesis_report(run_id: &str, data_dir: &str) -> Result<Option<Value>> {
+    let outcome = merge_mcp_results(run_id, data_dir);
+    let Some(draft) = outcome.finalize_draft else {
+        return Ok(None);
+    };
+    // Flush the merged state (recos + validated synthesis) and drop the
+    // cache entry: `persist_retry_global_synthesis` reads and writes the file
+    // directly, so no resident entry may outlive it (run-state-durability).
+    crate::run_state_cache::evict(run_id);
+    crate::report::persist_retry_global_synthesis(run_id, &draft).map(Some)
 }
 
 /// Native backend synthesis: LLM returns JSON, we validate (with retry) + finalize.
@@ -3714,6 +3770,7 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
 
     const MAX_RETRIES: u32 = 2;
     let mut last_issues: Vec<String> = Vec::new();
+    let mut last_draft: Option<Value> = None;
     let progress = native_progress_callback(
         dd,
         run_id,
@@ -3776,24 +3833,26 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
             "actions_immediates": actions_str,
             "prochaine_analyse": draft.get("prochaine_analyse").and_then(|v| v.as_str()).unwrap_or(""),
             "opportunites_watchlist": draft.get("opportunites_watchlist").and_then(|v| v.as_str()).unwrap_or(""),
+            "allocation_enveloppe": draft.get("allocation_enveloppe").cloned().unwrap_or(Value::Null),
         }));
 
         let valid = validation.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        if valid || attempt == MAX_RETRIES {
-            if !valid {
-                crate::debug_log(&format!("[native-synthesis] accepting after {MAX_RETRIES} retries despite issues"));
-            }
+        if valid {
             crate::debug_log(&format!("[native-synthesis] synthesis ({} chars), finalizing", synthese.len()));
-            crate::mcp_server::dispatch_tool_direct(dd, "finalize_report", &json!({"run_id": run_id}));
+            let finalize = crate::mcp_server::dispatch_tool_direct(dd, "finalize_report", &json!({"run_id": run_id}));
+            if let Some(err) = finalize.get("error") {
+                return Err(anyhow::anyhow!("synthesis_finalize_failed:{err}"));
+            }
+            let committed = commit_synthesis_report(run_id, data_dir)?;
             line_memory_flush_now();
-            return Ok(json!({
-                "ok": true,
-                "orchestration_status": "completed",
-                "run_id": run_id,
-            }));
+            return match committed {
+                Some(_) => Ok(completed_synthesis_result(run_id)),
+                None => Err(anyhow::anyhow!("synthesis_finalize_failed:no finalize draft recorded")),
+            };
         }
 
         // Validation failed — collect issues for retry prompt
+        last_draft = Some(draft.clone());
         last_issues = validation
             .get("issues")
             .and_then(|v| v.as_array())
@@ -3806,13 +3865,40 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
         ));
     }
 
-    unreachable!("last attempt always accepts")
+    // Retries exhausted without a valid synthesis: the same visible degraded
+    // fallback as a codex turn that never finalized (parity).
+    crate::debug_log(&format!(
+        "[native-synthesis] no valid synthesis after {} attempts: {:?}",
+        MAX_RETRIES + 1, last_issues
+    ));
+    merge_mcp_results(run_id, data_dir);
+    compose_degraded_synthesis(run_id, last_draft)
 }
 
-/// Codex fallback: model didn't call finalize_report — extract synthesis from
-/// the turn output (agent text or composed_payload) and persist directly.
+/// Codex: the model ended its turn without calling `finalize_report`.
 fn codex_synthesis_fallback(run_id: &str, turn_result: &Value) -> Result<Value> {
-    crate::run_state_cache::flush_now(run_id);
+    let agent_text = turn_result.get("agent_text")
+        .or_else(|| turn_result.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let from_text = crate::llm_parsing::extract_json_object(agent_text);
+    compose_degraded_synthesis(run_id, from_text)
+}
+
+/// Placeholder synthesis when the model produced none we can use. Says so —
+/// never dressed up as a real synthesis.
+const UNFINALIZED_SYNTHESIS_TEXT: &str = "Synthese globale non finalisee : le modele n'a pas termine \
+la synthese de ce run. Les recommandations par ligne sont completes et restent valables ; \
+relancez la synthese pour obtenir les arbitrages d'ensemble.";
+
+/// The synthesis was NOT finalized by the model (codex turn ended without
+/// `finalize_report`, or native retries exhausted). Compose the report from
+/// what exists — the validated synthesis if `validate_synthesis` accepted one,
+/// else a synthesis JSON found in the model's text, else an explicit
+/// placeholder — and mark the run `completed_degraded` so the UI shows it as
+/// partial (with « Relancer la synthèse »), never as a normal synthesis.
+fn compose_degraded_synthesis(run_id: &str, from_text: Option<Value>) -> Result<Value> {
+    crate::run_state_cache::evict(run_id);
     line_memory_flush_now();
     let run_state = crate::load_run_by_id_direct(run_id)?;
     let reco_count = run_state
@@ -3820,140 +3906,36 @@ fn codex_synthesis_fallback(run_id: &str, turn_result: &Value) -> Result<Value> 
         .and_then(|v| v.as_array())
         .map(|a| a.len())
         .unwrap_or(0);
-
-    if reco_count > 0 {
-        crate::debug_log(&format!(
-            "[synthesis-fallback] finalize_report not called, attempting with {reco_count} recommendations"
-        ));
-
-        // Try to extract synthesis from the model's text output first
-        let agent_text = turn_result.get("agent_text")
-            .or_else(|| turn_result.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let extracted = if !agent_text.is_empty() {
-            crate::llm_parsing::extract_json_object(agent_text)
-        } else {
-            None
-        };
-
-        // Priority: extracted from agent text > composed_payload from MCP tool > empty
-        let composed = extracted.as_ref()
-            .or_else(|| run_state.get("composed_payload"))
-            .cloned()
-            .unwrap_or(json!({}));
-
-        let synthese = composed.get("synthese_marche")
-            .and_then(|v| v.as_str())
-            .filter(|s| s.len() > 20)
-            .unwrap_or("Synthese partielle — le rapport a ete compose a partir des recommandations disponibles.");
-        let mut actions = composed.get("actions_immediates").cloned().unwrap_or(json!([]));
-
-        // If actions_immediates is empty, derive from per-line recommendations
-        if actions.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-            let recs = run_state.get("pending_recommandations")
-                .and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let mut derived: Vec<Value> = recs.iter()
-                .filter(|r| {
-                    let sig = r.get("signal").and_then(|v| v.as_str()).unwrap_or("");
-                    matches!(sig, "ACHAT_FORT" | "ACHAT" | "VENTE" | "ALLEGEMENT" | "RENFORCEMENT")
-                })
-                .map(|r| {
-                    let ticker = r.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
-                    let nom = r.get("nom").and_then(|v| v.as_str()).unwrap_or("");
-                    let signal = r.get("signal").and_then(|v| v.as_str()).unwrap_or("");
-                    let action_text = r.get("action_recommandee").and_then(|v| v.as_str()).unwrap_or("");
-                    let rationale = if !action_text.is_empty() {
-                        action_text.chars().take(200).collect::<String>()
-                    } else {
-                        r.get("synthese").and_then(|v| v.as_str())
-                            .map(|s| s.chars().take(120).collect::<String>())
-                            .unwrap_or_default()
-                    };
-                    json!({
-                        "ticker": ticker,
-                        "nom": nom,
-                        "action": signal,
-                        "rationale": rationale,
-                        "priority": signal,
-                    })
-                })
-                .collect();
-            derived.truncate(5);
-            if !derived.is_empty() {
-                // Assign unique priorities 1..N
-                for (i, a) in derived.iter_mut().enumerate() {
-                    if let Some(obj) = a.as_object_mut() {
-                        obj.insert("priority".to_string(), json!(i + 1));
-                    }
-                }
-                actions = json!(derived);
-                crate::debug_log(&format!(
-                    "[synthesis-fallback] derived {} actions from per-line recommendations", derived.len()
-                ));
-            }
-        }
-        let draft = json!({
-            "synthese_marche": synthese,
-            "actions_immediates": actions,
-            "prochaine_analyse": composed.get("prochaine_analyse").cloned().unwrap_or(json!("")),
-            "opportunites_watchlist": composed.get("opportunites_watchlist").cloned().unwrap_or(json!("")),
-            "llm_utilise": "codex-mcp-partial",
-        });
-        // persist_retry_global_synthesis builds a full composed_payload (with
-        // portfolio KPIs: valeur_portefeuille, plus_value_totale, liquidites)
-        // and writes it to run_state + report artifacts.  If it succeeds we
-        // must NOT overwrite composed_payload — the persisted version is richer.
-        match crate::report::persist_retry_global_synthesis(run_id, &draft) {
-            Ok(result) => {
-                crate::debug_log(&format!(
-                    "[synthesis-fallback] persist_retry_global_synthesis succeeded for {run_id}"
-                ));
-                // `persist_retry_global_synthesis` wrote the authoritative
-                // completed report straight to disk (bypassing the cache). The
-                // resident cache entry is the staler "running" snapshot; drop it
-                // WITHOUT flushing so the 2s background flush can't clobber the
-                // finalized disk state. (Same clobber class as the finalize path.)
-                crate::run_state_cache::drop_without_flush(run_id);
-                return Ok(result);
-            }
-            Err(e) => {
-                // persist failed (e.g. no recommendations yet) — fall back to
-                // manual composed_payload, but include portfolio KPIs so UI
-                // doesn't show "—" for portfolio value.
-                crate::debug_log(&format!(
-                    "[synthesis-fallback] persist_retry_global_synthesis failed ({e}), building manual payload"
-                ));
-                let portfolio = run_state.get("portfolio").cloned().unwrap_or(json!({}));
-                let full_payload = json!({
-                    "date": chrono::Utc::now().to_rfc3339(),
-                    "valeur_portefeuille": portfolio.get("valeur_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "plus_value_totale": portfolio.get("plus_value_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "liquidites": portfolio.get("liquidites").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "synthese_marche": synthese,
-                    "actions_immediates": actions,
-                    "prochaine_analyse": composed.get("prochaine_analyse").cloned().unwrap_or(json!("")),
-                    "opportunites_watchlist": composed.get("opportunites_watchlist").cloned().unwrap_or(json!("")),
-                    "llm_utilise": "codex-mcp-partial",
-                });
-                let payload_clone = full_payload.clone();
-                let _ = crate::run_state::patch_run_state_with(run_id, |rs| {
-                    if let Some(obj) = rs.as_object_mut() {
-                        obj.insert("composed_payload".to_string(), payload_clone);
-                    }
-                });
-            }
-        }
-        // Mark orchestration as completed so sidebar/UI stops showing "running"
-        let _ = crate::run_state::set_native_run_stage(run_id, "completed", None, None);
-        Ok(json!({
-            "ok": true,
-            "orchestration_status": "completed",
-            "run_id": run_id,
-        }))
-    } else {
-        Err(anyhow::anyhow!("synthesis_incomplete:no_recommendations_and_finalize_not_called"))
+    if reco_count == 0 {
+        return Err(anyhow::anyhow!("synthesis_incomplete:no_recommendations_and_finalize_not_called"));
     }
+    let has_synthesis = |v: &Value| {
+        v.get("synthese_marche").and_then(|s| s.as_str()).is_some_and(|s| s.chars().count() > 20)
+    };
+    let composed = run_state
+        .get("composed_payload")
+        .filter(|v| has_synthesis(v))
+        .cloned()
+        .or(from_text.filter(has_synthesis))
+        .unwrap_or_else(|| json!({ "synthese_marche": UNFINALIZED_SYNTHESIS_TEXT }));
+    crate::debug_log(&format!(
+        "[synthesis-fallback] finalize_report not called for {run_id} — composing a DEGRADED report \
+         from {reco_count} recommendations"
+    ));
+    let draft = json!({
+        "synthese_marche": composed.get("synthese_marche").cloned().unwrap_or(json!("")),
+        "actions_immediates": composed.get("actions_immediates").cloned().unwrap_or(json!([])),
+        "prochaine_analyse": composed.get("prochaine_analyse").cloned().unwrap_or(json!("")),
+        "opportunites_watchlist": composed.get("opportunites_watchlist").cloned().unwrap_or(json!("")),
+        "allocation_enveloppe": composed.get("allocation_enveloppe").cloned().unwrap_or(Value::Null),
+        "llm_utilise": "codex-mcp-partial",
+    });
+    crate::report::persist_retry_global_synthesis(run_id, &draft)?;
+    finalize_as_degraded(
+        run_id,
+        Ok(completed_synthesis_result(run_id)),
+        DegradedReason::SynthesisNotFinalized,
+    )
 }
 
 // ── Bug B follow-up — line-memory zero-price repair (one-shot) ─────

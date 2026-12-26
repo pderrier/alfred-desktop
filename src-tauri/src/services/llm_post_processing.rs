@@ -120,7 +120,7 @@ pub fn enforce_data_quality_guards(rec: &mut Value) -> bool {
 ///
 /// Returns `None` if no price is found, the parser fails, or the parsed
 /// value is non-finite.
-fn extract_price_from_rationale(rationale: &str) -> Option<f64> {
+pub(crate) fn extract_price_from_rationale(rationale: &str) -> Option<f64> {
     // The regex is compiled once per call — this runs at most ~5 times per
     // synthesis, so the cost is negligible. If profiling ever shows up we can
     // promote to a `OnceLock<Regex>`.
@@ -191,18 +191,24 @@ pub fn backfill_action_immediate(action: &mut Value) -> bool {
         return false;
     };
     let mut mutated = false;
+    let rationale_price = extract_price_from_rationale(
+        obj.get("rationale").and_then(|v| v.as_str()).unwrap_or(""),
+    );
+    // An explicit MARKET order carries no limit price (the validator rejects
+    // `price_limit_forbidden_for_market`): a price in its rationale is the
+    // expected execution price, used for the amount estimate only.
+    let is_market = obj
+        .get("order_type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("MARKET"));
 
-    // 1. limit_price: only fill if null/missing.
+    // 1. limit_price: only fill if null/missing (and not a MARKET order).
     let limit_price_missing = obj
         .get("limit_price")
         .map(|v| v.is_null())
         .unwrap_or(true);
-    if limit_price_missing {
-        let rationale = obj
-            .get("rationale")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if let Some(price) = extract_price_from_rationale(rationale) {
+    if limit_price_missing && !is_market {
+        if let Some(price) = rationale_price {
             obj.insert("limit_price".to_string(), json!(price));
             mutated = true;
         }
@@ -225,7 +231,8 @@ pub fn backfill_action_immediate(action: &mut Value) -> bool {
         .map(|v| v.is_null())
         .unwrap_or(true);
     if est_missing {
-        let price = read_positive_number(obj.get("limit_price"));
+        let price = read_positive_number(obj.get("limit_price"))
+            .or(if is_market { rationale_price } else { None });
         let qty = read_positive_number(obj.get("quantity"));
         if let (Some(p), Some(q)) = (price, qty) {
             // Round to 2 decimals to avoid float artefacts in the JSON.
@@ -258,6 +265,20 @@ pub fn backfill_actions_immediates(actions: &mut Value) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Run 01a2b270f2fd: a MARKET action whose rationale names a price got a
+    /// `limit_price` backfilled → `price_limit_forbidden_for_market`.
+    #[test]
+    fn backfill_never_adds_limit_price_to_explicit_market_order() {
+        let mut action = json!({
+            "ticker": "AAA", "action": "VENTE", "order_type": "MARKET",
+            "limit_price": null, "quantity": 5, "estimated_amount_eur": null,
+            "rationale": "Vendre 5 titres vers 75,00 EUR"
+        });
+        backfill_action_immediate(&mut action);
+        assert!(action["limit_price"].is_null(), "MARKET keeps no limit price: {action}");
+        assert_eq!(action["estimated_amount_eur"], json!(375.0), "estimate from rationale price");
+    }
 
     // ── P2-6 ─────────────────────────────────────────────────────────────
 

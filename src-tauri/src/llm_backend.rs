@@ -183,20 +183,28 @@ impl ToolScope {
 }
 
 /// Token usage carried by a `tokens:` progress label:
-/// `tokens:<total>:<input>:<output>:<stream>:<auth_kind>:<model>`.
+/// `tokens:<total>:<input>:<output>:<cached_input>:<last_input>:<last_output>:<stream>:<auth_kind>:<model>`.
 ///
-/// - native: one label per completed call (`stream` empty) → summed.
-/// - codex: cumulative usage of one app-server thread (`stream` = thread id)
-///   → max per stream, summed across streams (batches run on parallel
+/// - native: one label per completed call (`stream` empty) → summed; the
+///   `last_*` counters equal the call's own.
+/// - codex: `total`/`input`/`output`/`cached_input` are the CUMULATIVE usage
+///   of one app-server thread (`tokenUsage.total`, `stream` = thread id) →
+///   max per stream, summed across streams (batches run on parallel
 ///   threads), so both engines' totals mean "tokens consumed by the run".
+///   `last_input`/`last_output` are the latest model response alone
+///   (`tokenUsage.last`): `last_input` is the context that response re-sent.
 ///
-/// `auth_kind` is `codex-oauth` | `codex-apikey` | `siwc` | `apikey`;
+/// `cached_input` is the part of `input` served from the provider's prompt
+/// cache. `auth_kind` is `codex-oauth` | `codex-apikey` | `siwc` | `apikey`;
 /// `model` is the model the provider reports having used.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenTelemetry {
     pub total: u64,
     pub input: u64,
     pub output: u64,
+    pub cached_input: u64,
+    pub last_input: u64,
+    pub last_output: u64,
     pub stream: String,
     pub auth_kind: String,
     pub model: String,
@@ -206,24 +214,32 @@ impl TokenTelemetry {
     pub fn label(&self) -> String {
         let field = |s: &str| s.replace(':', "_");
         format!(
-            "tokens:{}:{}:{}:{}:{}:{}",
+            "tokens:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             self.total,
             self.input,
             self.output,
+            self.cached_input,
+            self.last_input,
+            self.last_output,
             field(&self.stream),
             field(&self.auth_kind),
             self.model
         )
     }
 
-    /// Parse a `tokens:` label. The three counters are required; the engine
-    /// fields are empty on labels that predate them.
+    /// Parse a `tokens:` label. The three totals are required; the other
+    /// counters are 0 and the engine fields empty when absent.
     pub fn parse(label: &str) -> Option<Self> {
-        let mut parts = label.strip_prefix("tokens:")?.splitn(6, ':');
-        let mut count = || parts.next().and_then(|s| s.trim().parse::<u64>().ok());
-        let (total, input, output) = (count()?, count()?, count()?);
-        let mut text = || parts.next().unwrap_or_default().to_string();
-        Some(Self { total, input, output, stream: text(), auth_kind: text(), model: text() })
+        let mut parts = label.strip_prefix("tokens:")?.splitn(9, ':');
+        let mut next = || parts.next().unwrap_or_default().trim().to_string();
+        let required = |s: String| s.parse::<u64>().ok();
+        let (total, input, output) = (required(next())?, required(next())?, required(next())?);
+        let optional = |s: String| s.parse::<u64>().unwrap_or(0);
+        let (cached_input, last_input, last_output) = (optional(next()), optional(next()), optional(next()));
+        Some(Self {
+            total, input, output, cached_input, last_input, last_output,
+            stream: next(), auth_kind: next(), model: next(),
+        })
     }
 }
 
@@ -368,12 +384,13 @@ mod tests {
     #[test]
     fn token_label_round_trips_engine_fields() {
         let t = TokenTelemetry {
-            total: 300, input: 250, output: 50,
+            total: 300, input: 250, output: 50, cached_input: 200, last_input: 120, last_output: 20,
             stream: "thr:1".into(), auth_kind: "codex-oauth".into(), model: "gpt-5.1-codex".into(),
         };
         let parsed = TokenTelemetry::parse(&t.label()).unwrap();
         assert_eq!(parsed.stream, "thr_1", "':' in a stream id cannot break the label");
         assert_eq!((parsed.total, parsed.input, parsed.output), (300, 250, 50));
+        assert_eq!((parsed.cached_input, parsed.last_input, parsed.last_output), (200, 120, 20));
         assert_eq!(parsed.auth_kind, "codex-oauth");
         assert_eq!(parsed.model, "gpt-5.1-codex");
     }
@@ -382,6 +399,7 @@ mod tests {
     fn legacy_token_label_parses_without_engine_fields() {
         let parsed = TokenTelemetry::parse("tokens:279262:277909:1353").unwrap();
         assert_eq!(parsed.total, 279262);
+        assert_eq!((parsed.cached_input, parsed.last_input, parsed.last_output), (0, 0, 0));
         assert!(parsed.stream.is_empty() && parsed.auth_kind.is_empty() && parsed.model.is_empty());
         assert!(TokenTelemetry::parse("rate_limit:12%").is_none());
         assert!(TokenTelemetry::parse("tokens:x:1:2").is_none());

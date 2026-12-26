@@ -51,6 +51,7 @@ mod enrichment;
 mod finary;
 mod health;
 mod helpers;
+mod line_memory_view;
 mod line_provenance;
 mod llm;
 mod llm_backend;

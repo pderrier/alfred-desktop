@@ -7,8 +7,17 @@
  * Inter (text), both SIL Open Font License 1.1 — see shared/fonts/OFL-*.txt.
  *
  * Theme: `data-theme` on <html> — "light", "dark", "midnight" (darker dark),
- * or "system" (follows the OS). Provenance colours (--data steel blue,
- * --ai Alfred green) are kept separate from the semantic ones.
+ * or "system" (follows the OS).
+ *
+ * Colour semantics (v0.5.2): chrome is neutral; meaning has its own colours.
+ * - Provenance markers only: --data (steel blue, facts collected by Alfred)
+ *   and --ai (violet, text written by the model). Never green: AI-written is
+ *   not good news.
+ * - Signal / trend, derived from the line's data (signal-view.js tones,
+ *   P&L sign): --good green = buy / strengthen / gain; --warn amber = watch /
+ *   caution; --trim orange = reduce; --bad red = sell / loss / failure;
+ *   --neutral-chip = hold / no signal.
+ * Every text/background pair below is WCAG AA (>= 4.5:1) in both themes.
  */
 
 @font-face {
@@ -47,9 +56,9 @@
 :root {
   --bg: #0c1218; --surface: #131b23; --surface-2: #18222c; --line: #243140;
   --fg: #e5ecf2; --muted: #93a3b3; --faint: #6c7c8c;
-  --data: #79b2e0; --data-soft: #16283a; --ai: #62d08c; --ai-soft: #143024; --on-ai: #08140d;
-  --warn: #e3a93f; --warn-soft: #33270f; --bad: #ef7d73; --bad-soft: #3a1b19;
-  --good: #62d08c; --neutral-chip: #1e2a35; --side: #0f161d;
+  --data: #79b2e0; --data-soft: #16283a; --ai: #b4a3f2; --ai-soft: #221d38; --on-ai: #140f26;
+  --warn: #e3a93f; --warn-soft: #33270f; --trim: #f0935a; --trim-soft: #3a2316; --bad: #ef7d73; --bad-soft: #3a1b19;
+  --good: #62d08c; --good-soft: #143024; --neutral-chip: #1e2a35; --side: #0f161d;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.25);
   --scrim: rgba(0, 0, 0, 0.6);
   color-scheme: dark;
@@ -64,9 +73,9 @@
   --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
   --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
   --data: #2e6a9a; --data-soft: #e3eef7;
-  --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
-  --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
-  --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
+  --ai: #5b45c2; --ai-soft: #efebfb; --on-ai: #ffffff;
+  --warn: #8f5a00; --warn-soft: #fbf0db; --trim: #a8471a; --trim-soft: #fbe7da; --bad: #b3372f; --bad-soft: #f9e4e2;
+  --good: #1d7a45; --good-soft: #e2f4e9; --neutral-chip: #e8edf1; --side: #eaeef2;
   --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
   --scrim: rgba(12, 18, 24, 0.45);
   color-scheme: light;
@@ -76,9 +85,9 @@
     --bg: #f4f6f8; --surface: #ffffff; --surface-2: #eef2f5; --line: #dbe2e8;
     --fg: #14202b; --muted: #5c6b7a; --faint: #8a98a6;
     --data: #2e6a9a; --data-soft: #e3eef7;
-    --ai: #1d8a4d; --ai-soft: #e2f4e9; --on-ai: #ffffff;
-    --warn: #a86a06; --warn-soft: #fbf0db; --bad: #b3372f; --bad-soft: #f9e4e2;
-    --good: #1d8a4d; --neutral-chip: #e8edf1; --side: #eaeef2;
+    --ai: #5b45c2; --ai-soft: #efebfb; --on-ai: #ffffff;
+    --warn: #8f5a00; --warn-soft: #fbf0db; --trim: #a8471a; --trim-soft: #fbe7da; --bad: #b3372f; --bad-soft: #f9e4e2;
+    --good: #1d7a45; --good-soft: #e2f4e9; --neutral-chip: #e8edf1; --side: #eaeef2;
     --shadow: 0 1px 2px rgba(20, 32, 43, 0.06), 0 8px 24px rgba(20, 32, 43, 0.06);
     --scrim: rgba(12, 18, 24, 0.45);
     color-scheme: light;

@@ -87,3 +87,34 @@ export function countSignals(recommendations) {
     .sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
     .map(([signal, count]) => ({ signal, label: SIGNALS[signal].label, tone: SIGNALS[signal].tone, count }));
 }
+
+// ── Signal filter (« Résultat » positions + actions) ─────────────────────
+
+/**
+ * Next signal filter after a click on `clicked` (a signal, or "" / null for
+ * « Toutes »): clicking the active signal again — or « Toutes » — clears it.
+ * @returns {string|null} canonical signal key, null = no filter
+ */
+export function toggleSignalFilter(current, clicked) {
+  const key = clicked ? signalKey(clicked) : "";
+  if (!key || !SIGNALS[key] || key === current) return null;
+  return key;
+}
+
+/** The items (recommendations, order rows — anything with `signal`) shown under `filter`. */
+export function filterBySignal(items, filter) {
+  const list = Array.isArray(items) ? items : [];
+  return filter ? list.filter((item) => signalKey(item?.signal) === filter) : list;
+}
+
+/**
+ * The signal counts as filter buttons: « Toutes · N » then one chip per
+ * signal present (count always visible), `aria-pressed` on the active one.
+ */
+export function signalFilterBarHtml(counts, active) {
+  const list = Array.isArray(counts) ? counts : [];
+  if (list.length === 0) return "";
+  const total = list.reduce((sum, c) => sum + c.count, 0);
+  const all = `<button type="button" class="chip sigfilter all" data-sigfilter="" aria-pressed="${!active}">Toutes · ${total}</button>`;
+  return all + list.map((c) => `<button type="button" class="chip ai sig-${c.tone} sigfilter" data-sigfilter="${escapeHtml(c.signal)}" aria-pressed="${c.signal === active}" title="Afficher seulement « ${escapeHtml(c.label)} »">${escapeHtml(c.label)} · ${c.count}</button>`).join("");
+}

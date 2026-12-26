@@ -229,10 +229,6 @@
             <div><h2 id="main-account-label"></h2><div class="sub" id="main-run-label"></div></div>
             <div class="spacer"></div>
             <div class="ws-actions" id="ws-actions"></div>
-            <div class="seg hidden" id="ws-seg" role="tablist" aria-label="Vue">
-              <button role="tab" type="button" id="ws-tab-live" data-view="live" aria-controls="ws-live">Pendant l'analyse</button>
-              <button role="tab" type="button" id="ws-tab-result" data-view="result" aria-controls="ws-result">Résultat</button>
-            </div>
           </div>
           <div class="legend">
             <span><span class="src d"><i>◧</i>Données Alfred</span> faits collectés</span>
@@ -240,16 +236,19 @@
           </div>
 
           <!-- « Pendant l'analyse » (shell-live-run.js) -->
-          <div id="ws-live" class="ws hidden" role="tabpanel" aria-labelledby="ws-tab-live">
+          <div id="ws-live" class="ws hidden" aria-label="Pendant l'analyse">
             <section class="panel" aria-label="Progression">
               <div class="panel-h"><h3>Progression</h3>
                 <div class="ctrl">
                   <span class="note num" id="live-count"></span>
-                  <button class="btn primary hidden" type="button" id="live-see-result">Voir le résultat</button>
                   <button class="btn" type="button" id="live-stop">Arrêter l'analyse</button>
                 </div>
               </div>
               <div class="stages" id="live-stages"></div>
+              <div class="live-act hidden" id="live-activity" aria-live="off">
+                <span class="pulse" aria-hidden="true"></span><span class="tag">En direct</span>
+                <b data-who></b><span class="what" data-what></span><time></time>
+              </div>
               <div class="live-badges"><span id="run-narration-status" class="chip warn hidden"></span><span id="run-ticker-collection-status" class="hidden"></span></div>
             </section>
             <div class="livegrid">
@@ -266,7 +265,7 @@
           </div>
 
           <!-- « Résultat » (result-view.js) -->
-          <div id="ws-result" class="ws" role="tabpanel" aria-labelledby="ws-tab-result">
+          <div id="ws-result" class="ws" aria-label="Résultat">
             <div class="notices" id="report-notices"></div>
             <div class="over">
               <section class="panel" id="report-synthesis-card" aria-label="Synthèse du plan">
@@ -306,6 +305,14 @@
         </section>
       </main>
     </div>
+
+    <!-- ── Line detail during a run (shell-live-run.js → app.js) ───── -->
+    <section id="live-line-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Détail de la ligne">
+      <div class="modal-card live-line-card">
+        <button id="live-line-close" class="modal-close-btn" type="button" aria-label="Fermer">&times;</button>
+        <section class="panel detail" id="live-line-detail"></section>
+      </div>
+    </section>
 
     <!-- ── Toast container ─────────────────────────────────────────── -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>

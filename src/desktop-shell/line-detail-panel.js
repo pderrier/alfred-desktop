@@ -8,7 +8,7 @@
  * this module only builds DOM.
  */
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
-import { signalChipHtml, convictionLabel } from "/desktop-shell/signal-view.js";
+import { signalChipHtml, signalTone, convictionLabel } from "/desktop-shell/signal-view.js";
 import { coveragePictograms, coverageIconHtml, describeWebSearches, EXTRA_BLOCK_LABELS, COVERAGE_STATE_LABELS } from "/desktop-shell/line-provenance-model.js";
 import { buildLineKpis, buildLineFacts, previousSignals, lineActionText } from "/desktop-shell/result-view-model.js";
 import { longDate } from "/desktop-shell/orders-model.js";
@@ -148,7 +148,7 @@ export function renderLineDetail(host, rec, ctx) {
         <span class="ctrl">${partial}${signalChipHtml(rec.signal, convictionLabel(rec.conviction))}</span></div>
       <div class="kpis">${buildLineKpis(rec).map(kpiHtml).join("")}</div>
     </div>
-    <div class="reco">
+    <div class="reco tone-${signalTone(rec.signal)}">
       <div class="who"><span class="src a"><i>✦</i>Ce qu'Alfred te propose</span><span class="based">S'appuie sur ${based}</span></div>
       <p class="q">${escapeHtml(rec.summary || "")}</p>
       <div class="act">${action ? `<p>${escapeHtml(action)}</p>` : "<p></p>"}${orderBtn}<button class="btn" type="button" data-act="discuss">En discuter</button></div>

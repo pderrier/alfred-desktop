@@ -9,7 +9,9 @@
  * opened in the user's mail app; the CSV is written to the exports folder.
  */
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
-import { signalChipHtml, convictionLabel, countSignals } from "/desktop-shell/signal-view.js";
+import {
+  signalChipHtml, signalTone, convictionLabel, countSignals, toggleSignalFilter, filterBySignal, signalFilterBarHtml,
+} from "/desktop-shell/signal-view.js";
 import { coverageDotsHtml, coverageIconHtml, COVERAGE_KINDS, COVERAGE_STATE_LABELS } from "/desktop-shell/line-provenance-model.js";
 import { splitSynthesis, buildPlanFacts, buildBasedOnBadges, orderPositions, positionFigures } from "/desktop-shell/result-view-model.js";
 import {
@@ -28,7 +30,7 @@ let ordersEmailLoaded = false;
 
 function stateFor(runId, rows) {
   if (!runState.has(runId)) {
-    runState.set(runId, { picked: defaultSelection(rows), skipped: {}, composing: false, note: "", body: null, subject: null, selected: null, more: false });
+    runState.set(runId, { picked: defaultSelection(rows), skipped: {}, composing: false, note: "", body: null, subject: null, selected: null, more: false, signalFilter: null });
   }
   return runState.get(runId);
 }
@@ -62,16 +64,16 @@ function renderSynthesis(model, latestRun, st) {
 // ── Actions + composer ───────────────────────────────────────────────────
 
 function renderActions(st) {
-  const rows = current.rows;
+  const rows = filterBySignal(current.rows, st.signalFilter);
   const host = $("actions-now");
-  $("actions-note").textContent = ordersTotalsNote(rows);
-  if (rows.length === 0) {
+  $("actions-note").textContent = ordersTotalsNote(current.rows);
+  if (current.rows.length === 0) {
     host.innerHTML = '<p class="panel-empty">Aucun ordre proposé pour cette analyse : Alfred te conseille de ne rien changer pour l\'instant.</p>';
     $("actions-foot").innerHTML = "";
     $("orders-composer").innerHTML = "";
     return;
   }
-  host.innerHTML = rows.map((r) => {
+  host.innerHTML = rows.length === 0 ? '<p class="panel-empty">Aucun ordre pour ce signal.</p>' : rows.map((r) => {
     const skipped = Boolean(st.skipped[r.id]);
     return `<label class="actrow${skipped ? " skipped" : ""}" for="pick-${escapeHtml(r.id)}">
       <span class="pick"><input type="checkbox" id="pick-${escapeHtml(r.id)}" data-pick="${escapeHtml(r.id)}" ${st.picked[r.id] && !skipped ? "checked" : ""} ${skipped ? "disabled" : ""}><span class="prio">${r.priority}</span></span>
@@ -82,7 +84,7 @@ function renderActions(st) {
                   : `<button class="btn" type="button" data-skip="${escapeHtml(r.id)}">Ignorer</button>`}</div>
     </label>`;
   }).join("");
-  const n = selectedRows(rows, st.picked, st.skipped).length;
+  const n = selectedRows(current.rows, st.picked, st.skipped).length;
   $("actions-foot").innerHTML = `<div class="actfoot"><span class="note">${n} ordre${n > 1 ? "s" : ""} sélectionné${n > 1 ? "s" : ""}</span>
     <span class="btns"><button class="btn" type="button" data-act="csv" ${n ? "" : "disabled"}>Exporter (CSV)</button>
     <button class="btn primary" type="button" data-act="compose" ${n ? "" : "disabled"}>${st.composing ? "Fermer le brouillon" : "Envoyer par e-mail"}</button></span></div>`;
@@ -178,10 +180,12 @@ export function setOrdersEmail(address) {
 // ── Positions + detail ───────────────────────────────────────────────────
 
 function renderPositions(model, st) {
-  const recs = orderPositions(model.recommendations || []);
+  const all = orderPositions(model.recommendations || []);
+  const recs = filterBySignal(all, st.signalFilter);
   const list = $("positions-list");
   $("positions-empty").classList.toggle("hidden", recs.length > 0);
-  $("positions-signal-counts").innerHTML = countSignals(recs).map((c) => signalChipHtml(c.signal, String(c.count))).join("");
+  $("positions-empty").textContent = all.length ? "Aucune position avec ce signal." : "Aucune position à afficher.";
+  $("positions-signal-counts").innerHTML = signalFilterBarHtml(countSignals(all), st.signalFilter);
   const alloc = $("allocation-bar");
   const items = Array.isArray(model.allocation) ? model.allocation.filter((a) => a.weight > 0) : [];
   alloc.classList.toggle("hidden", items.length === 0);
@@ -195,7 +199,7 @@ function renderPositions(model, st) {
     }
     const fig = positionFigures(rec);
     const conv = convictionLabel(rec.conviction);
-    html += `<button class="prow" type="button" role="option" data-ticker="${escapeHtml(rec.ticker)}" aria-selected="${rec.ticker === st.selected}">
+    html += `<button class="prow tone-${signalTone(rec.signal)}" type="button" role="option" data-ticker="${escapeHtml(rec.ticker)}" aria-selected="${rec.ticker === st.selected}">
       <div class="nm"><b>${escapeHtml(rec.ticker)}</b><div>${escapeHtml(rec.name || "")}</div></div>
       <div class="val">${escapeHtml(fig.value)}<small class="${fig.tone}">${escapeHtml(fig.pv)}</small></div>
       ${coverageDotsHtml(rec.lineProvenance)}
@@ -306,6 +310,17 @@ function bindEvents() {
       if (fresh) renderComposerFooter(s);
     }
     if (e.target.id === "mail-subj") s.subject = e.target.value;
+  });
+  $("positions-signal-counts").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-sigfilter]");
+    if (!chip) return;
+    const s = st();
+    s.signalFilter = toggleSignalFilter(s.signalFilter, chip.dataset.sigfilter);
+    // The detail follows the filtered list: a hidden line is not left open.
+    const shown = filterBySignal(orderPositions(current.model?.recommendations || []), s.signalFilter);
+    if (!shown.some((r) => r.ticker === s.selected)) s.selected = !isNarrow() && shown.length ? shown[0].ticker : null;
+    renderActions(s);
+    renderPositionsAndDetail(s);
   });
   $("positions-list").addEventListener("click", (e) => {
     const row = e.target.closest("[data-ticker]");

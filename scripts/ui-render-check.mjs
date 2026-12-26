@@ -136,6 +136,19 @@ for (const theme of ["light", "dark"]) {
   await page.waitForSelector("#positions-list .prow");
   await check(page, errors, `result-${theme}`, "#actions-now .actrow");
   await shot(page, `01-result-${theme}`);
+  // Signal counts filter the positions and the actions.
+  {
+    const first = page.locator("#positions-signal-counts [data-sigfilter]:not([data-sigfilter=''])").first();
+    const key = await first.getAttribute("data-sigfilter");
+    const before = await page.locator("#positions-list .prow").count();
+    await first.click();
+    const after = await page.locator("#positions-list .prow").count();
+    if (!(after > 0 && after <= before)) failures.push(`signal filter (${theme}): ${before} → ${after}`);
+    if ((await first.getAttribute("aria-pressed")) !== "true") failures.push(`signal filter (${theme}): ${key} not pressed`);
+    await shot(page, `01b-result-filtered-${theme}`);
+    await page.click("#positions-signal-counts [data-sigfilter='']");
+    if ((await page.locator("#positions-list .prow").count()) !== before) failures.push(`signal filter (${theme}): not cleared`);
+  }
   await page.locator("#positions-panel").scrollIntoViewIfNeeded();
   await shot(page, `02-positions-detail-${theme}`);
   if (theme === "light") {
@@ -177,12 +190,24 @@ for (const theme of ["light", "dark"]) {
     });
     shell.updateSingleLineProgress(tickers[6], { status: "analyzing", progress: "writing recommendation…" });
     shell.updateSingleLineProgress(tickers[7], { status: "analyzing", progress: "web search (1)…" });
+    // Live activity between narrations (alfred://run-activity).
+    shell.noteLiveActivity(tickers[7], "searching: résultats trimestriels marge…");
+    shell.noteLiveActivity(tickers[6], "…la marge opérationnelle recule de deux points sur le semestre");
     shell.addNarration("Les lignes de croissance avancent : deux prises de bénéfices partielles se dessinent, sans toucher au cœur des positions.");
     shell.renderSidebar({ snapshot: { runs: fixture.runs.map((r, i) => (i === 0 ? r : r)).concat([{ run_id: "live-run", account: fixture.account, status: "running", updated_at: "2026-12-21T09:40:00.000Z" }]), latest_finary_snapshot: { accounts: fixture.accounts } } });
   }, FIXTURE);
   await page.waitForTimeout(300);
   await check(page, errors, `live-${theme}`, "#live-lines .ln.st-done");
+  await check(page, errors, `live-activity-${theme}`, "#live-activity:not(.hidden) [data-what]");
+  if (!/marge opérationnelle/.test(await page.textContent("#live-activity"))) failures.push(`live-activity-${theme}: streamed text missing`);
+  if (!/recherche web/.test(await page.textContent("#live-lines"))) failures.push(`live-activity-${theme}: line activity missing`);
+  if (await page.locator("#ws-seg, #ws-tab-live, #live-see-result").count()) failures.push(`live-${theme}: view toggle still present`);
   await shot(page, `05-live-${theme}`);
+  // A finished line opens its detail while the run goes on.
+  await page.click("#live-lines .ln.open");
+  await page.waitForSelector("#live-line-modal:not(.hidden) #live-line-detail .reco", { timeout: 5000 }).catch(() => failures.push(`live-${theme}: finished line did not open its detail`));
+  await shot(page, `05b-live-line-detail-${theme}`);
+  await page.click("#live-line-close");
   if (theme === "light") {
     await page.evaluate(async () => {
       const shell = await import("/desktop-shell/shell-layout.js");

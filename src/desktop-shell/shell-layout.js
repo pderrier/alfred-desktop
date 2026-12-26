@@ -1,7 +1,8 @@
 /**
  * Shell layout (v0.5.0) — sidebar accounts with live status, the workspace of
- * the selected account (header, run history, « Pendant l'analyse » /
- * « Résultat » switch), command bar, status pill, toasts and modals.
+ * the selected account (header, run history; « Pendant l'analyse » while its
+ * run goes, « Résultat » otherwise — decided by the run, see
+ * `workspaceModeFor`), command bar, status pill, toasts and modals.
  *
  * The live view is shell-live-run.js, the result view result-view.js.
  */
@@ -23,11 +24,13 @@ import {
   setActiveRunInProgress,
   getLiveRunActiveId,
   getLiveSummary,
-  hasLiveViewFor,
+  isLiveRunFor,
 } from "/desktop-shell/shell-live-run.js";
+import { workspaceModeFor } from "/desktop-shell/live-run-model.js";
 import { resetResultView } from "/desktop-shell/result-view.js";
 
 export {
+  getLiveRunActiveId,
   renderLivePositions,
   updateSingleLineProgress,
   renderTopBarProgress,
@@ -39,6 +42,7 @@ export {
   updateLiveStage,
   noteSynthesisProgress,
   addNarration,
+  noteLiveActivity,
   endLiveRun,
 } from "/desktop-shell/shell-live-run.js";
 
@@ -129,15 +133,11 @@ export function initShellLayout(cbs) {
     const open = e.target.closest("[data-account]");
     if (open) openAccount(open.dataset.account);
   });
-  $("ws-seg")?.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-view]");
-    if (b) setWorkspaceMode(b.dataset.view);
-  });
   $("ws-actions")?.addEventListener("click", onWorkspaceAction);
 
   initLiveRunView({
     onStop: () => callbacks.stopAnalysis?.(),
-    onSeeResult: () => setWorkspaceMode("result"),
+    onOpenLine: (ticker) => callbacks.openLiveLine?.(ticker),
     onChange: (summary) => {
       updateLiveAccountRow(summary);
       if (summary.account && summary.account === selectedAccount) updateWorkspaceHeader();
@@ -236,7 +236,7 @@ function openAccount(name) {
   if (!acct) return;
   selectedAccount = name;
   markSelectedAccount();
-  if (hasLiveViewFor(name)) {
+  if (isLiveRunFor(name)) {
     restoreLiveRunView();
     return;
   }
@@ -319,27 +319,29 @@ function updateWorkspaceHeader() {
   if (workspaceMode === "live") {
     const live = getLiveSummary();
     const since = live.startedAt ? new Date(live.startedAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }) : "";
-    sub.textContent = live.ended === "completed" ? "Analyse terminée · le résultat est prêt"
-      : live.ended ? "Analyse interrompue · les lignes terminées sont conservées"
+    // Ended: the result replaces this view as soon as it is loaded.
+    sub.textContent = live.ended === "completed" ? "Analyse terminée · ouverture du résultat…"
+      : live.ended ? "Analyse interrompue · ouverture des lignes terminées…"
       : `Analyse en cours${since ? ` depuis ${since}` : ""}${live.eta ? ` · ${live.eta}` : ""}`;
   } else {
     sub.textContent = resultSubtitle;
   }
 }
 
-/** Switch the workspace between « Pendant l'analyse » and « Résultat ». */
-export function setWorkspaceMode(mode) {
-  const canLive = hasLiveViewFor(selectedAccount);
-  workspaceMode = mode === "live" && canLive ? "live" : "result";
-  $("ws-seg")?.classList.toggle("hidden", !canLive);
-  $("ws-tab-live")?.setAttribute("aria-selected", String(workspaceMode === "live"));
-  $("ws-tab-result")?.setAttribute("aria-selected", String(workspaceMode === "result"));
+/** Show the view the run state calls for (live while the run on screen goes). */
+function applyWorkspaceMode() {
+  const live = getLiveSummary();
+  workspaceMode = workspaceModeFor({
+    runActive: isActiveRunInProgress(),
+    liveAccount: live.account,
+    liveRunId: live.runId,
+    selectedAccount,
+    selectedRunId,
+  });
   $("ws-live")?.classList.toggle("hidden", workspaceMode !== "live");
   $("ws-result")?.classList.toggle("hidden", workspaceMode !== "result");
   updateWorkspaceHeader();
 }
-
-export function getWorkspaceMode() { return workspaceMode; }
 
 function showWorkspace() {
   mainAccountViewNode?.classList.add("hidden");
@@ -369,16 +371,17 @@ export function renderMainPanel(viewModel, dashboardPayload) {
     status === "completed_degraded" ? "incomplète" : status === "failed" ? "en échec" : status === "aborted" ? "arrêtée" : "",
   ].filter(Boolean).join(" · ");
   showWorkspace();
-  setWorkspaceMode(workspaceMode === "live" && hasLiveViewFor(selectedAccount) ? "live" : "result");
+  applyWorkspaceMode();
 }
 
 /** A new run starts on `account`: show its live view. */
 export function showRunView({ starting = false, account = "" } = {}) {
   if (account) selectedAccount = account;
+  selectedRunId = getLiveSummary().runId;
   markSelectedAccount();
   if (starting) resetResultView();
   showWorkspace();
-  setWorkspaceMode("live");
+  applyWorkspaceMode();
 }
 
 /** Back to the live view of the running analysis (sidebar / history). */
@@ -389,7 +392,7 @@ export function restoreLiveRunView() {
   selectedRunId = live.runId;
   markSelectedAccount();
   showWorkspace();
-  setWorkspaceMode("live");
+  applyWorkspaceMode();
 }
 
 export function setActiveRunState(active) {

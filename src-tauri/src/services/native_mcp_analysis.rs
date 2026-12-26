@@ -184,9 +184,7 @@ pub fn line_memory_flush_now() {
 /// Merge MCP results from the sidecar JSONL file into the run state.
 /// Called by the main process after batches complete — single writer.
 fn merge_mcp_results(run_id: &str, data_dir: &str) {
-    let results_path = std::path::Path::new(data_dir)
-        .join("runtime-state")
-        .join(format!("{run_id}_mcp_results.jsonl"));
+    let results_path = crate::run_state::mcp_results_path(&std::path::Path::new(data_dir).join("runtime-state"), run_id);
 
     // Atomic read: rename to .merging to prevent concurrent MCP writes from being lost
     let merging_path = results_path.with_extension("merging");
@@ -2800,15 +2798,6 @@ const MAX_BATCH_RETRIES: u32 = 2;
 /// cancellation and the wait deadline while no batch result arrives.
 const JOIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Progress labels never written to a line during batch dispatch: byte
-/// counters (`writing (1.2kB)…`), tool-loop rounds (`round N`) and agent-text
-/// previews (`…<last chars of the answer>`). In a batch the agent text is the
-/// batch-level answer ("…analyser les 10 autres"), not the lead line's
-/// analysis — prod run 01a297f73f6e ended with it as a line's progress.
-fn is_batch_noise_label(label: &str) -> bool {
-    label.starts_with("writing (") || label.starts_with("round ") || label.starts_with('\u{2026}')
-}
-
 /// Progress callback of one native LLM call made for `line` (a ticker, or
 /// `run_stats::SYNTHESIS_LINE`): telemetry labels become per-line
 /// `token_usage` / `llm_retry` events, human labels the line's progress
@@ -2829,7 +2818,13 @@ fn native_progress_callback(
             crate::run_stats::append_line_telemetry_event(&data_dir, &run_id, &line, label, "native");
             return;
         }
-        if !line.is_empty() && !is_batch_noise_label(label) {
+        if line.is_empty() {
+            return;
+        }
+        if crate::run_activity::is_batch_noise(label) {
+            // Streaming counter / text preview: live activity, never the line's progress.
+            crate::run_activity::publish(&run_id, &line, label);
+        } else {
             crate::mcp_progress_relay::write_progress_event(
                 &data_dir, &run_id, &line, status, &label.replace('\u{2026}', "..."),
             );
@@ -3237,7 +3232,12 @@ impl McpBatchDispatchQueue {
                         return;
                     }
 
-                    if lead_ticker.is_empty() || is_batch_noise_label(label) { return; }
+                    if crate::run_activity::is_batch_noise(label) {
+                        // Batch-level streaming text: live activity of the batch, not of its lead line.
+                        crate::run_activity::publish(&prid, "", label);
+                        return;
+                    }
+                    if lead_ticker.is_empty() { return; }
                     crate::mcp_progress_relay::write_progress_event(
                         &pdd, &prid, &lead_ticker, "analyzing", &label.replace('\u{2026}', "..."),
                     );
@@ -4071,16 +4071,6 @@ pub fn maybe_run_zero_price_repair_at_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn batch_noise_labels_are_filtered_but_step_labels_kept() {
-        assert!(is_batch_noise_label("writing (1.2kB)\u{2026}"));
-        assert!(is_batch_noise_label("round 3"));
-        assert!(is_batch_noise_label("\u{2026}er les 10 autres. - **V\u{e9}toquinol**"));
-        assert!(!is_batch_noise_label("writing recommendation\u{2026}"));
-        assert!(!is_batch_noise_label("calling tool\u{2026}"));
-        assert!(!is_batch_noise_label("thinking: why the margin fell\u{2026}"));
-    }
 
     // ── P2-63 (2026-05-24) — Pin the wiring between `join_all` returning
     // with at least one completed ticker and the signal-accuracy TTL cache

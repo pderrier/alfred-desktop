@@ -276,6 +276,13 @@ fn write_line_status(run_id: &str, ticker: &str, value: Value, reopen: bool) -> 
     true
 }
 
+/// The cached state of a run when this process holds it (the active run).
+/// No disk I/O; never loads a run into the cache.
+pub fn read(run_id: &str) -> Option<Value> {
+    let guard = cache().lock().unwrap_or_else(|p| p.into_inner());
+    guard.entries.get(run_id).map(|e| e.state.clone())
+}
+
 /// Read cached line_status for a run (for polling).
 pub fn read_cached_line_status(run_id: &str) -> Option<Value> {
     let guard = cache().lock().ok()?;

@@ -465,7 +465,7 @@ impl TokenTally {
             ("token_updates", json!(token_updates)),
             ("rate_limit_pct", json!(last_rate_limit_pct)),
             ("model", self.model_label()),
-            ("cost_eur", json!(compute_cost_eur(all.input, all.output))),
+            ("cost_eur", json!(compute_cost_eur(all.input, all.cached_input, all.output, self.single_model()))),
             // Per-engine sub-totals (same "consumed by the run" meaning).
             ("native_total_tokens", json!(self.analysis.direct.total)),
             ("codex_total_tokens", json!(self.analysis.streamed().total)),
@@ -474,6 +474,15 @@ impl TokenTally {
             summary.insert(key.into(), value);
         }
         Value::Object(summary)
+    }
+
+    /// The one model that served the analysis (`None` when none or several
+    /// were reported) — what the cost estimate prices.
+    fn single_model(&self) -> Option<&str> {
+        match self.models.len() {
+            1 => self.models.iter().next().map(String::as_str),
+            _ => None,
+        }
     }
 
     /// Models the provider reported, joined (`null` when no event named one:
@@ -750,21 +759,57 @@ fn per_line_summary(calls: &CallTally, batches: &BatchTally, timeline: &LineTime
     Value::Object(map)
 }
 
-// ── Cost exposure for the report footer ──
+// ── Cost exposure for the report footer (« Coût estimé ») ──
 //
-// GPT-5 published pricing (2025): $1.25 per 1M input tokens, $10 per 1M
-// output tokens. Conversion rate USD→EUR defaults to 0.92 (broad mid-2025
-// average) and is overridable via `ALFRED_USD_TO_EUR` for users on
-// different rate desks.
-const GPT5_USD_PER_INPUT_M: f64 = 1.25;
-const GPT5_USD_PER_OUTPUT_M: f64 = 10.0;
+// Published OpenAI pricing, USD per 1M tokens. Conversion rate USD→EUR
+// defaults to 0.92 (broad mid-2025 average) and is overridable via
+// `ALFRED_USD_TO_EUR` for users on different rate desks.
+
+/// USD per 1M tokens of one model.
+struct ModelPricing {
+    input: f64,
+    /// Prompt-cache hits (`cached_input_tokens`). `None` = no known cached
+    /// rate for the model: cached tokens are billed at the full input rate.
+    cached_input: Option<f64>,
+    output: f64,
+}
+
+/// GPT-5 (2025): $1.25 input, $0.125 cached input, $10 output.
+const GPT5_PRICING: ModelPricing = ModelPricing { input: 1.25, cached_input: Some(0.125), output: 10.0 };
+
+/// Rates per provider model id (exact match).
+const MODEL_PRICING: &[(&str, ModelPricing)] = &[
+    ("gpt-5", GPT5_PRICING),
+    ("gpt-5-codex", GPT5_PRICING),
+    ("gpt-5-mini", ModelPricing { input: 0.25, cached_input: Some(0.025), output: 2.0 }),
+];
+
+/// Estimate for a model absent from [`MODEL_PRICING`] (or a run that mixed
+/// models): the GPT-5 input/output rates the footer always used. Its cached
+/// rate is not known, so cached tokens keep the full input rate — the
+/// estimate overstates such runs rather than guessing a discount.
+const UNKNOWN_MODEL_PRICING: ModelPricing = ModelPricing { cached_input: None, ..GPT5_PRICING };
+
 const DEFAULT_USD_TO_EUR: f64 = 0.92;
 
-/// Compute the EUR cost for a given pair of token counts using GPT-5
-/// pricing and the resolved USD→EUR rate. Returns `0.0` when no tokens
-/// were used.
-pub fn compute_cost_eur(input_tokens: u64, output_tokens: u64) -> f64 {
-    if input_tokens == 0 && output_tokens == 0 {
+/// USD cost of a run's tokens on `model` (`None` when the run reported no
+/// single model). `cached_input` is the part of `input` served from cache.
+fn cost_usd(input: u64, cached_input: u64, output: u64, model: Option<&str>) -> f64 {
+    let pricing = model
+        .and_then(|m| MODEL_PRICING.iter().find(|(id, _)| *id == m))
+        .map(|(_, p)| p)
+        .unwrap_or(&UNKNOWN_MODEL_PRICING);
+    let cached = cached_input.min(input);
+    let per_m = |tokens: u64, rate: f64| tokens as f64 * rate / 1_000_000.0;
+    per_m(input - cached, pricing.input)
+        + per_m(cached, pricing.cached_input.unwrap_or(pricing.input))
+        + per_m(output, pricing.output)
+}
+
+/// Estimated EUR cost of a run's tokens (see [`cost_usd`]) at the resolved
+/// USD→EUR rate. `0.0` when no tokens were used.
+pub fn compute_cost_eur(input: u64, cached_input: u64, output: u64, model: Option<&str>) -> f64 {
+    if input == 0 && output == 0 {
         return 0.0;
     }
     let usd_to_eur = std::env::var("ALFRED_USD_TO_EUR")
@@ -772,9 +817,7 @@ pub fn compute_cost_eur(input_tokens: u64, output_tokens: u64) -> f64 {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(DEFAULT_USD_TO_EUR);
-    let input_usd = (input_tokens as f64) * GPT5_USD_PER_INPUT_M / 1_000_000.0;
-    let output_usd = (output_tokens as f64) * GPT5_USD_PER_OUTPUT_M / 1_000_000.0;
-    (input_usd + output_usd) * usd_to_eur
+    cost_usd(input, cached_input, output, model) * usd_to_eur
 }
 
 /// Persist stats to run_state. Called at run end (success or failure).
@@ -848,6 +891,24 @@ mod tests {
 
     fn done_event(ticker: &str, at: &str) -> Value {
         json!({"type": "line_done", "ticker": ticker, "at": at, "recommendation": {"signal": "CONSERVER"}})
+    }
+
+    /// Cached input is billed at the model's cached-input rate when known;
+    /// a model without a known cached rate keeps the full input rate.
+    #[test]
+    fn cost_prices_cached_input_at_the_models_cached_rate() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // gpt-5: 1M input of which 900k cached → 100k × $1.25 + 900k × $0.125.
+        assert!(close(cost_usd(1_000_000, 900_000, 0, Some("gpt-5")), 0.125 + 0.1125));
+        assert!(close(cost_usd(0, 0, 1_000_000, Some("gpt-5")), 10.0));
+        // No cached tokens: unchanged from the uncached formula.
+        assert!(close(cost_usd(1_000_000, 0, 1_000_000, Some("gpt-5")), 11.25));
+        // Unknown model (or a mixed run): GPT-5 rates, cached at the FULL
+        // input rate (no known cached rate for it).
+        assert!(close(cost_usd(1_000_000, 900_000, 0, Some("gpt-6.3-astra")), 1.25));
+        assert!(close(cost_usd(1_000_000, 900_000, 0, None), 1.25));
+        // cached > input (inconsistent event) never makes the cost negative.
+        assert!(cost_usd(100, 500, 0, Some("gpt-5")) >= 0.0);
     }
 
     #[test]

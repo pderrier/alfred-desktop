@@ -83,9 +83,15 @@ batch size and the growth term is almost entirely cached. A smaller batch
 would trim cached tokens only, at the cost of more threads (rate limit) and
 wall-clock. Revisit with `per_batch` + `cached_input_tokens` from real runs.
 
-Open item: `token_usage.cost_eur` prices all input at the uncached rate, so it
-overstates codex cost ~5-10x. Discounting cached input changes a user-facing
-figure — needs a product decision.
+`token_usage.cost_eur` (« Coût estimé ») prices cached input at the model's
+cached-input rate (`run_stats::MODEL_PRICING`, exact model id: gpt-5,
+gpt-5-codex $0.125/M, gpt-5-mini $0.025/M). A model absent from the table, or
+a run that mixed models, keeps the GPT-5 input/output estimate with cached
+tokens at the FULL input rate (no known cached rate — the estimate overstates
+rather than guesses). The production model of the owner's codex runs
+(`gpt-6.3-astra`) is not in the table yet, so its estimate is unchanged until
+a published rate is added. The footer shows the cached part:
+« 356 000 tokens (in 344 000 dont 327 000 en cache / out 12 000) ».
 
 ## Run statistics (`run_state.run_statistics`)
 

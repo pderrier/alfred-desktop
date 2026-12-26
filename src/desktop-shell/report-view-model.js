@@ -788,6 +788,9 @@ export function buildTokenUsageView(latestRun) {
   const totalTokens = asNumber(usage.total_tokens, 0);
   const inputTokens = asNumber(usage.input_tokens, 0);
   const outputTokens = asNumber(usage.output_tokens, 0);
+  // Part of the input served from the provider's prompt cache (priced at the
+  // cached-input rate by Rust `run_stats::compute_cost_eur`).
+  const cachedInputTokens = asNumber(usage.cached_input_tokens, 0);
   const costEur = asNumber(usage.cost_eur, 0);
   const model = asText(usage.model, "");
   // Suppress the section entirely when nothing was measured — keeps the
@@ -797,11 +800,14 @@ export function buildTokenUsageView(latestRun) {
     totalTokens,
     inputTokens,
     outputTokens,
+    cachedInputTokens,
     costEur,
     // Model(s) the provider reported for the run; null on older runs.
     model: model || null,
     // Pre-formatted display strings so the renderer stays trivial.
-    tokensLabel: `${totalTokens.toLocaleString("fr-FR")} tokens (in ${inputTokens.toLocaleString("fr-FR")} / out ${outputTokens.toLocaleString("fr-FR")})`,
+    tokensLabel: `${totalTokens.toLocaleString("fr-FR")} tokens (in ${inputTokens.toLocaleString("fr-FR")}${
+      cachedInputTokens > 0 ? ` dont ${cachedInputTokens.toLocaleString("fr-FR")} en cache` : ""
+    } / out ${outputTokens.toLocaleString("fr-FR")})`,
     costLabel: `Coût estimé : ${costEur.toFixed(2)} €`,
   };
 }

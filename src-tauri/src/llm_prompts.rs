@@ -1116,8 +1116,23 @@ pub(crate) fn build_memory_section(memory: Option<&Value>) -> String {
         let conviction = m.get("conviction").and_then(|v| v.as_str()).unwrap_or("");
         let date = pt.get("last_signal_date").and_then(|v| v.as_str()).unwrap_or("");
         let price = pt.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let ret = pt.get("return_since_signal_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        // Anchor currency: the anchor's own when recorded, else the tracking
+        // currency; a legacy entry states none (no unit printed, never "€").
+        let price_unit = pt
+            .get("price_at_signal_currency")
+            .or_else(|| pt.get("currency"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(" {}", quote_currency_label(c)))
+            .unwrap_or_default();
+        let ret = pt.get("return_since_signal_pct").and_then(|v| v.as_f64());
         let accuracy = pt.get("signal_accuracy").and_then(|v| v.as_str()).unwrap_or("");
+        let return_part = match (accuracy, ret) {
+            ("currency_mismatch", _) => {
+                "rendement: non calculable (cours au signal et cours actuel dans des devises differentes)".to_string()
+            }
+            (_, r) => format!("rendement: {:+.1}%", r.unwrap_or(0.0)),
+        };
         let accuracy_mark = match accuracy {
             "correct" => " \u{2713} correct",
             "incorrect" => " \u{2717} incorrect",
@@ -1130,7 +1145,7 @@ pub(crate) fn build_memory_section(memory: Option<&Value>) -> String {
                 ));
             } else {
                 lines.push(format!(
-                    "- Signal: {signal} ({conviction}) depuis {date} | prix: {price:.2}\u{20ac} | rendement: {ret:+.1}%{accuracy_mark}"
+                    "- Signal: {signal} ({conviction}) depuis {date} | prix: {price:.2}{price_unit} | {return_part}{accuracy_mark}"
                 ));
             }
         }
@@ -2696,6 +2711,29 @@ mod tests {
         // Pence are spelled out.
         let gbp = json!({ "prix_actuel": 1234.5, "currency": "GBp", "source": "yahoo:spot" });
         assert!(build_market_section_no_web(Some(&gbp)).contains("1234.50 GBp (pence)"));
+    }
+
+    #[test]
+    fn memory_section_prices_carry_their_currency_and_mismatch_is_not_a_return() {
+        let memory = |pt: Value| json!({
+            "schema_version": 2, "conviction": "moderee",
+            "signal_history": [{ "date": "2026-12-01", "signal": "CONSERVER" }],
+            "price_tracking": pt,
+        });
+        let dkk = build_memory_section(Some(&memory(json!({
+            "last_signal": "CONSERVER", "last_signal_date": "2026-12-01",
+            "price_at_signal": 269.25, "currency": "DKK",
+            "return_since_signal_pct": 1.7, "signal_accuracy": "unknown"
+        }))));
+        assert!(dkk.contains("prix: 269.25 DKK | rendement: +1.7%"), "{dkk}");
+        assert!(!dkk.contains('\u{20ac}'), "{dkk}");
+
+        let mismatch = build_memory_section(Some(&memory(json!({
+            "last_signal": "CONSERVER", "last_signal_date": "2026-12-01",
+            "price_at_signal": 269.25, "price_at_signal_currency": "DKK", "currency": "EUR",
+            "return_since_signal_pct": null, "signal_accuracy": "currency_mismatch"
+        }))));
+        assert!(mismatch.contains("prix: 269.25 DKK | rendement: non calculable"), "{mismatch}");
     }
 
     #[test]

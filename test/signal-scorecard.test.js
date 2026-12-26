@@ -29,3 +29,12 @@ test("summary, verdicts, pending tooltip, missed-drop flag, stale marker", () =>
   assert.match(html, /<td>surveillance<\/td>/);
   assert.doesNotMatch(html, /[\u{1F300}-\u{1FAFF}✅❌➖]/u);
 });
+
+test("a signal priced in another currency than today's price is shown as not comparable", () => {
+  const html = renderSignalScorecardHtml({
+    overall_accuracy_pct: 0, scored_count: 0, correct_count: 0,
+    signals: [{ date: "2026-12-01", signal: "CONSERVER", accuracy: "neutral", price_at_signal: 269.25, return_pct: null, flag: "currency_mismatch" }],
+  });
+  assert.match(html, /<td>—<\/td><td>non comparable<\/td>/);
+  assert.match(html, /title="Cours au signal et cours actuel dans des devises différentes"/);
+});

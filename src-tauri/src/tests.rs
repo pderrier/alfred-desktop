@@ -4501,7 +4501,10 @@ use crate::storage::read_json_file;
             "price_data_unavailable": false,
         });
         let rendered_healthy = crate::llm_prompts::build_memory_section(Some(&memory_healthy));
-        assert!(rendered_healthy.contains("800.00\u{20ac}"));
+        // Legacy entry without a recorded currency: the price is rendered
+        // without a unit (never assumed "€" — a DKK history was once shown
+        // as euros). Entries written since 2026-12-26 carry `currency`.
+        assert!(rendered_healthy.contains("prix: 800.00 | rendement: +0.6%"), "{rendered_healthy}");
     }
 
     #[test]
@@ -7355,6 +7358,119 @@ use crate::storage::read_json_file;
     }
 
     #[test]
+    fn line_memory_price_follows_the_quote_currency_of_a_foreign_listing() {
+        // EUR line (Finary 36.70 €) on a Copenhagen listing quoted 273.95 DKK.
+        // Line memory has always been anchored on the spot (quote currency);
+        // recording the EUR position price would fake a −86 % move.
+        let position = json!({
+            "ticker": "DKSHARE", "resolved_symbol": "DKSHARE.CO",
+            "prix_actuel": 36.70, "quantite": 20.0,
+        });
+        let market = json!({
+            "prix_actuel": 273.95, "currency": "DKK",
+            "source": "yahoo:spot:resolved:DKSHARE.CO",
+        });
+        let resolved = crate::native_mcp_analysis::resolve_current_price_for_test(
+            Some(&position),
+            Some(&market),
+            None,
+            None,
+        );
+        assert_eq!(resolved, Some((273.95, false)));
+        let full = crate::native_mcp_analysis::resolve_line_price_for_test(
+            Some(&position), Some(&market), None, None,
+        )
+        .expect("price");
+        assert_eq!(full.currency.as_deref(), Some("DKK"));
+    }
+
+    #[test]
+    fn line_memory_price_keeps_the_position_price_for_eur_and_unknown_quotes() {
+        use crate::native_mcp_analysis::resolve_line_price_for_test as resolve;
+        let position = json!({ "ticker": "MC", "resolved_symbol": "MC.PA", "prix_actuel": 472.6 });
+        // EUR quote → position price (EUR), unchanged behaviour.
+        let eur = json!({ "prix_actuel": 480.0, "currency": "EUR", "source": "boursorama:spot" });
+        let p = resolve(Some(&position), Some(&eur), None, None).unwrap();
+        assert_eq!((p.price, p.currency.as_deref()), (472.6, Some("EUR")));
+        // Unstated quote currency → position price (EUR).
+        let unknown = json!({ "prix_actuel": 480.0, "source": "unknown+refresh" });
+        let p = resolve(Some(&position), Some(&unknown), None, None).unwrap();
+        assert_eq!((p.price, p.currency.as_deref()), (472.6, Some("EUR")));
+        // Unresolved held position (P0-55): a foreign-quoted spot may be a
+        // false match — the position price wins.
+        let unresolved = json!({ "ticker": "PARTS", "prix_actuel": 1.0 });
+        let usd = json!({ "prix_actuel": 3406.5, "currency": "USD", "source": "google_finance:spot" });
+        let p = resolve(Some(&unresolved), Some(&usd), None, None).unwrap();
+        assert_eq!((p.price, p.currency.as_deref()), (1.0, Some("EUR")));
+        // Watchlist line (no position) → the spot in its currency.
+        let p = resolve(None, Some(&usd), None, None).unwrap();
+        assert_eq!((p.price, p.currency.as_deref()), (3406.5, Some("USD")));
+        // Last-known-good keeps its recorded currency, stale.
+        let p = resolve(None, None, None, Some((269.25, Some("DKK".into())))).unwrap();
+        assert_eq!((p.price, p.stale, p.currency.as_deref()), (269.25, true, Some("DKK")));
+    }
+
+    #[test]
+    fn signal_return_is_only_computed_between_prices_in_the_same_currency() {
+        use crate::native_mcp_analysis::score_return_and_accuracy_for_test as score;
+        // DKK anchor vs EUR price: not comparable, not scored.
+        assert_eq!(
+            score(Some(269.25), Some("DKK"), Some(36.7), Some("EUR"), "CONSERVER"),
+            (serde_json::Value::Null, "currency_mismatch")
+        );
+        // Same currency: scored as before.
+        assert_eq!(score(Some(269.25), Some("DKK"), Some(273.95), Some("DKK"), "ACHAT").0, json!(1.7));
+        // Legacy anchor (no currency) vs a stated currency: compared as the
+        // store always did (both came from the spot path).
+        assert_eq!(score(Some(269.25), None, Some(273.95), Some("DKK"), "ACHAT"), (json!(1.7), "correct"));
+    }
+
+    #[test]
+    fn sync_line_memory_records_the_quote_currency_and_never_mixes_currencies() {
+        use crate::native_mcp_analysis::{sync_line_memory_for_test, sync_line_memory_priced_for_test, LinePrice};
+        let _guard = env_lock();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("runtime-state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state_dir");
+        std::env::set_var("ALFRED_STATE_DIR", state_dir.as_os_str());
+        crate::native_mcp_analysis::line_memory_reset_for_tests();
+
+        let rec = |signal: &str| json!({
+            "ticker": "DKSHARE", "signal": signal, "conviction": "moderee",
+            "synthese": "s", "memory_narrative": "n",
+        });
+        let read_entry = || {
+            let store = crate::native_mcp_analysis::line_memory_read_for_test();
+            crate::native_mcp_analysis::read_line_memory_entry(&store, "DKSHARE", Some("DKSHARE.CO"))
+        };
+
+        // Legacy history: a DKK spot recorded without a currency.
+        sync_line_memory_for_test("run-legacy", "DKSHARE", Some("DKSHARE.CO"), &rec("ACHAT"), Some((269.25, false)));
+
+        // Today's spot in DKK: compared with the legacy anchor, currency recorded.
+        let dkk = LinePrice { price: 273.95, stale: false, currency: Some("DKK".into()) };
+        sync_line_memory_priced_for_test("run-dkk", "DKSHARE", Some("DKSHARE.CO"), &rec("CONSERVER"), Some(dkk));
+        let entry = read_entry();
+        let pt = &entry["price_tracking"];
+        assert_eq!(pt["currency"], json!("DKK"));
+        assert_eq!(pt["return_since_signal_pct"], json!(1.7));
+        assert_eq!(entry["signal_history"][0]["currency"], json!("DKK"));
+
+        // A later run that only has the EUR position price: never compared
+        // with the DKK anchor (no fake −86 %, no drift-forced reanalysis).
+        let eur = LinePrice { price: 36.7, stale: false, currency: Some("EUR".into()) };
+        sync_line_memory_priced_for_test("run-eur", "DKSHARE", Some("DKSHARE.CO"), &rec("ALLEGER"), Some(eur));
+        let pt = read_entry()["price_tracking"].clone();
+        assert_eq!(pt["signal_accuracy"], json!("currency_mismatch"));
+        assert!(pt["return_since_signal_pct"].is_null(), "{pt}");
+        assert_eq!(pt["price_at_signal_currency"], json!("DKK"));
+        assert_eq!(pt["currency"], json!("EUR"));
+
+        std::env::remove_var("ALFRED_STATE_DIR");
+        crate::native_mcp_analysis::line_memory_reset_for_tests();
+    }
+
+    #[test]
     fn sync_line_memory_uses_prix_actuel_for_finary_positions() {
         // P1 of the resolve_current_price fallback chain — portfolio prix_actuel
         // wins when > 0 (covers ~99% of cases: Finary positions, priced CSVs,
@@ -8192,7 +8308,7 @@ use crate::storage::read_json_file;
         ];
         let (repaired, count) =
             crate::native_mcp_analysis::migrate_zero_price_at_signal_entries(
-                prior_zero_hist, 51.9,
+                prior_zero_hist, 51.9, None,
             );
         assert_eq!(count, 3, "all three zero entries must be repaired");
         for (i, entry) in repaired.iter().enumerate() {
@@ -8239,7 +8355,7 @@ use crate::storage::read_json_file;
         let snapshot = already_migrated.clone();
         let (after, count) =
             crate::native_mcp_analysis::migrate_zero_price_at_signal_entries(
-                already_migrated, 51.9,
+                already_migrated, 51.9, None,
             );
         assert_eq!(count, 0, "second pass must migrate nothing — idempotency");
         assert_eq!(after, snapshot, "history vector unchanged byte-for-byte");
@@ -8259,7 +8375,7 @@ use crate::storage::read_json_file;
         ];
         let snapshot = zero_hist.clone();
         let (after, count) =
-            crate::native_mcp_analysis::migrate_zero_price_at_signal_entries(zero_hist, 0.0);
+            crate::native_mcp_analysis::migrate_zero_price_at_signal_entries(zero_hist, 0.0, None);
         assert_eq!(count, 0, "0 proxy must skip migration");
         assert_eq!(after, snapshot);
 
@@ -8268,6 +8384,7 @@ use crate::storage::read_json_file;
             crate::native_mcp_analysis::migrate_zero_price_at_signal_entries(
                 after,
                 f64::NAN,
+                None,
             );
         assert_eq!(count_nan, 0);
         assert_eq!(after_nan, snapshot);

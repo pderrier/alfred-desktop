@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.5.2
+
+**Required update.** More reliable analyses, a livelier analysis view, and an app that keeps working on flaky networks.
+
+### Fixed
+
+- **Every line is analysed with Alfred's data.** In some analyses, a batch of lines was analysed from web searches only, without the price, fundamentals, technicals, news and line memory Alfred had collected (their data icons showed red). Alfred now refuses a recommendation for a line whose data the AI did not load: the AI corrects itself, and if it still cannot, the line is shown as failed instead of looking complete.
+- **Works when IPv6 is broken.** On networks where IPv6 is announced but does not work, Alfred timed out on every connection (slow startup, Finary login failing, activation codes not going through). Alfred now tries IPv6 and IPv4 side by side, like your browser.
+- **Clear network errors.** A connection problem is now reported as such (« Connexion au serveur impossible »), including at Finary login and when activating a code, instead of a generic message.
+- **Smoother updates on Windows.** Updates install with a simple progress bar and relaunch Alfred, without the "already installed" installer page.
+
+### Analysis view
+
+- **See Alfred working.** A « En direct » strip shows which line is being worked on, the current step and how recent the last activity is; each line in progress shows its current step. If nothing happens for a while, the strip says so.
+- **Open finished lines during the analysis.** Click a finished line to read its detail without waiting for the end of the run.
+- **No more « Pendant l'analyse / Résultat » switch.** The view follows the analysis and shows the result automatically when it ends. Past analyses stay available in « Historique ».
+
+### Results
+
+- **Filter by signal.** Click a signal (« Entrer », « Achat sur repli »…) to show only the positions concerned; click again or « Toutes » to show everything.
+- **Colours that mean something.** Green is now reserved for buy signals and gains, amber for « surveiller », orange for « alléger », red for « vendre ». Sections and texts written by the AI use a neutral style with a violet accent, which is also the new colour of buttons and links.
+
 ## v0.5.1
 
 **Required update.** Alfred is dark again by default.

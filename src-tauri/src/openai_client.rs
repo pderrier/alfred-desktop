@@ -1707,6 +1707,9 @@ mod tests {
 
     #[test]
     fn web_search_only_call_is_one_request_with_no_function_tool() {
+        // The call captures the process-wide interrupt epoch: a concurrent
+        // test moving it (wait-budget abandon) would interrupt this call.
+        let _epoch = crate::llm_backend::interrupt_test_lock();
         let message = json!([{"type": "message", "content": [{"type": "output_text", "text": "{\"line_id\": \"position:MC\"}"}]}]);
         let server = MockServer::start(move |_| MockResponse::sse(&[completed(message.clone())]));
         let auth = scripted_native_auth(&server.base);
@@ -1721,6 +1724,9 @@ mod tests {
 
     #[test]
     fn web_search_only_call_never_runs_a_second_round() {
+        // The call captures the process-wide interrupt epoch: a concurrent
+        // test moving it (wait-budget abandon) would interrupt this call.
+        let _epoch = crate::llm_backend::interrupt_test_lock();
         let call = json!([{"type": "function_call", "call_id": "c1", "name": "get_run_context", "arguments": "{}"}]);
         let server = MockServer::start(move |_| MockResponse::sse(&[completed(call.clone())]));
         let auth = scripted_native_auth(&server.base);

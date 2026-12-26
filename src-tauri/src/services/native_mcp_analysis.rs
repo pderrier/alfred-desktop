@@ -4582,6 +4582,8 @@ mod tests {
     #[test]
     fn join_all_gives_up_after_the_wait_budget() {
         let _guard = crate::helpers::test_env_lock();
+        // Abandoning past the budget moves the process-wide interrupt epoch.
+        let _epoch = crate::llm_backend::interrupt_test_lock();
         let mut q = McpBatchDispatchQueue::for_test(&unique_run("budget"), Vec::new());
         let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let r = std::sync::Arc::clone(&release);

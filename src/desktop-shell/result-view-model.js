@@ -22,6 +22,17 @@ export function eur(value, digits = 2) {
   return `${plainSpaces((digits === 0 ? nf0 : nf2).format(value))} €`;
 }
 
+/**
+ * An amount in its quote currency: « 273,95 DKK », « 1 234,50 GBp ».
+ * EUR (or no stated currency) renders as `eur()`.
+ */
+export function money(value, currency, digits = 2) {
+  const code = String(currency || "").trim();
+  if (!code || code === "EUR") return eur(value, digits);
+  if (!Number.isFinite(value)) return "—";
+  return `${plainSpaces((digits === 0 ? nf0 : nf2).format(value))} ${code}`;
+}
+
 /** « +295,61 € » with an explicit sign. */
 export function signedEur(value, digits = 2) {
   if (!Number.isFinite(value)) return "—";
@@ -157,13 +168,20 @@ export function positionFigures(rec) {
 export function buildLineKpis(rec) {
   const pos = rec?.details?.position || {};
   const market = rec?.details?.market || {};
-  const price = Number.isFinite(market.prix_actuel) ? market.prix_actuel : pos.prix_actuel;
+  // The quote may be in the listing's currency (DKK, GBp…) while every
+  // position value is EUR: show the quote with its currency, and value the
+  // line from an EUR price only.
+  const hasQuote = Number.isFinite(market.prix_actuel);
+  const quoteCurrency = String(market.currency || "").trim() || "EUR";
+  const price = hasQuote ? market.prix_actuel : pos.prix_actuel;
+  const priceCurrency = hasQuote ? quoteCurrency : "EUR";
+  const eurPrice = hasQuote && quoteCurrency === "EUR" ? market.prix_actuel : pos.prix_actuel;
   const qty = Number.isFinite(pos.quantite) ? pos.quantite : null;
-  const value = Number.isFinite(pos.valorisation) ? pos.valorisation : (qty !== null && Number.isFinite(price) ? qty * price : null);
+  const value = Number.isFinite(pos.valorisation) ? pos.valorisation : (qty !== null && Number.isFinite(eurPrice) ? qty * eurPrice : null);
   const pv = Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
   return [
     { label: "Titres", data: false, value: qty === null ? "—" : plainSpaces(new Intl.NumberFormat("fr-FR").format(qty)) },
-    { label: "Cours", data: true, value: eur(price) },
+    { label: "Cours", data: true, value: money(price, priceCurrency) },
     { label: "Valeur", data: false, value: eur(value, 0) },
     { label: "Plus-value", data: false, value: pct(pv), tone: toneOf(pv) },
   ];
@@ -204,7 +222,7 @@ export function buildLineFacts(rec, provenance) {
   const num = (v) => Number.isFinite(v);
   const fmt = (v, digits = 2) => plainSpaces(new Intl.NumberFormat("fr-FR", { maximumFractionDigits: digits }).format(v));
   const facts = [
-    { label: "Cours", value: num(market.prix_actuel) ? eur(market.prix_actuel) : "absent", source: sourceLine("price", blocks.price), missing: !num(market.prix_actuel) },
+    { label: "Cours", value: num(market.prix_actuel) ? money(market.prix_actuel, market.currency) : "absent", source: sourceLine("price", blocks.price), missing: !num(market.prix_actuel) },
     { label: "PER", value: num(market.pe_ratio) ? fmt(market.pe_ratio) : "absent", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.pe_ratio) },
     { label: "Croissance des ventes", value: num(market.revenue_growth) ? pct(market.revenue_growth) : "absente", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.revenue_growth) },
     { label: "Marge nette", value: num(market.profit_margin) ? pct(market.profit_margin) : "absente", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.profit_margin) },

@@ -4194,13 +4194,13 @@ use crate::storage::read_json_file;
         });
         let market = json!({
             "prix_actuel": 150.0,
-            "source": "boursorama:spot",
+            "source": "boursorama:spot", "currency": "EUR",
         });
         let updated = crate::native_collection_helpers::sync_position_from_market(
             &mut position,
             &market,
         );
-        assert!(updated, "real provider price must be applied");
+        assert_eq!(updated, crate::native_collection_helpers::SpotSync::Applied, "real provider price must be applied");
         assert_eq!(position["prix_actuel"].as_f64().unwrap(), 150.0);
         assert_eq!(position["valeur_actuelle"].as_f64().unwrap(), 1500.0);
         assert_eq!(position["plus_moins_value"].as_f64().unwrap(), 500.0);
@@ -4231,7 +4231,7 @@ use crate::storage::read_json_file;
             &mut position,
             &market_with_pru_fallback,
         );
-        assert!(!updated, "source=none must be rejected");
+        assert!(!updated.applied(), "source=none must be rejected");
         assert_eq!(position["prix_actuel"].as_f64().unwrap(), 0.0);
         assert_eq!(position["valeur_actuelle"].as_f64().unwrap(), 0.0);
 
@@ -4262,7 +4262,7 @@ use crate::storage::read_json_file;
             &mut position,
             &market,
         );
-        assert!(updated);
+        assert!(updated.applied());
         assert_eq!(position["prix_actuel"].as_f64().unwrap(), 800.0);
         assert_eq!(position["valeur_actuelle"].as_f64().unwrap(), 2400.0);
         assert_eq!(position["plus_moins_value"].as_f64().unwrap(), 2400.0);
@@ -4282,7 +4282,7 @@ use crate::storage::read_json_file;
             &mut position2,
             &market_missing,
         );
-        assert!(!updated2);
+        assert!(!updated2.applied());
         assert_eq!(position2["prix_actuel"].as_f64().unwrap(), 0.0);
     }
 
@@ -9302,9 +9302,9 @@ use crate::storage::read_json_file;
             "prix_actuel": 472.6, "valeur_actuelle": 1417.8,
             "resolved_symbol": "MC.PA",
         });
-        let market = json!({"source": "yahoo:spot", "prix_actuel": 480.0});
+        let market = json!({"source": "yahoo:spot", "prix_actuel": 480.0, "currency": "EUR"});
         let synced = sync_position_from_market(&mut pos, &market);
-        assert!(synced, "real market source must sync");
+        assert!(synced.applied(), "real market source must sync");
         assert_eq!(pos.get("prix_actuel").and_then(|v| v.as_f64()), Some(480.0));
         assert_eq!(pos.get("valeur_actuelle").and_then(|v| v.as_f64()), Some(1440.0));
     }
@@ -9403,8 +9403,8 @@ use crate::storage::read_json_file;
             "resolved_symbol": "MC.PA",
         });
         assert!(has_canonical_resolution(&pos), "canonical resolve OK");
-        let market = json!({"source": "yahoo:spot", "prix_actuel": 480.0});
-        assert!(sync_position_from_market(&mut pos, &market));
+        let market = json!({"source": "yahoo:spot", "prix_actuel": 480.0, "currency": "EUR"});
+        assert!(sync_position_from_market(&mut pos, &market).applied());
         assert_eq!(pos.get("prix_actuel").and_then(|v| v.as_f64()), Some(480.0));
     }
 

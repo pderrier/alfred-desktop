@@ -127,14 +127,76 @@ pub(crate) fn has_canonical_resolution(position: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Currency every position value is expressed in (`prix_actuel`,
+/// `prix_revient`, `valeur_actuelle`, `plus_moins_value`). Finary reports its
+/// securities in the account display currency (EUR) and the CSV reconciler
+/// converts its cost basis to EUR (`reconcile_transactions`), so a market
+/// spot may only re-value a position when it is quoted in this currency.
+pub(crate) const POSITION_CURRENCY: &str = "EUR";
+
+/// Quote currency of a market row, as emitted by every alfred-api spot
+/// provider (`currency`: Yahoo chart `meta.currency`, Boursorama, Google
+/// Finance, AlphaVantage). Minor units keep Yahoo's casing (`GBp` = pence,
+/// `ZAc` = cents) so they never compare equal to a major currency.
+/// `None` when the row does not state it (legacy cache entries).
+pub(crate) fn market_quote_currency(market: &Value) -> Option<&str> {
+    market
+        .get("currency")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Usable spot price of a market row: the canonical `prix_actuel`, or the
+/// legacy `price` mirror of a raw `/api/market` payload. Finite and > 0 only.
+fn market_spot_price(market: &Value) -> Option<f64> {
+    market
+        .get("prix_actuel")
+        .or_else(|| market.get("price"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// What `sync_position_from_market` did with a market row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SpotSync {
+    /// Spot quoted in the position currency — position re-valued.
+    Applied,
+    /// Spot currency not stated and the position had no price of its own
+    /// (CSV reconcile row): the spot is the only price there is, so it was
+    /// applied and the line is flagged as unverified.
+    AppliedUnverified,
+    /// No real provider price (PRU fallback `source = "none"`, null price).
+    NoUsablePrice,
+    /// Spot quoted in another currency (DKK listing, GBp pence, USD…) —
+    /// never applied to EUR values; the position keeps its own price.
+    CurrencyMismatch { quote_currency: String },
+    /// Spot currency not stated and the position already carries its own
+    /// price (Finary) — the position keeps it.
+    CurrencyUnknown,
+}
+
+impl SpotSync {
+    /// True when the position fields were re-valued from the spot.
+    pub(crate) fn applied(&self) -> bool {
+        matches!(self, SpotSync::Applied | SpotSync::AppliedUnverified)
+    }
+
+    /// `collection_issues` data-quality reason for the outcomes where the
+    /// market spot could not be trusted as a position price.
+    pub(crate) fn data_quality_reason(&self) -> Option<&'static str> {
+        match self {
+            SpotSync::Applied | SpotSync::NoUsablePrice => None,
+            SpotSync::AppliedUnverified => Some("spot_currency_unverified"),
+            SpotSync::CurrencyMismatch { .. } => Some("spot_currency_mismatch"),
+            SpotSync::CurrencyUnknown => Some("spot_currency_unknown"),
+        }
+    }
+}
+
 /// Bug A fix — re-sync `prix_actuel` / `valeur_actuelle` / `plus_moins_value(_pct)`
-/// on a position row from the freshly enriched `market` row.
-///
-/// Returns `true` when the position was updated (real provider price applied),
-/// `false` when the market row had no usable price or only the `"none"`
-/// fallback source. Caller is responsible for the source guard via
-/// `is_real_market_source` — this helper enforces it again so it stays safe
-/// when unit-tested in isolation.
+/// on a position row from the freshly enriched `market` row, provided the
+/// spot is a real provider price quoted in [`POSITION_CURRENCY`].
 ///
 /// The position contract this writes back is the one consumed by the UI
 /// (`shell-layout.js` → `portfolio.positions[]`):
@@ -143,28 +205,46 @@ pub(crate) fn has_canonical_resolution(position: &Value) -> bool {
 /// - `plus_moins_value`      : valeur_actuelle - quantite * prix_revient
 /// - `plus_moins_value_pct`  : (prix_actuel / prix_revient - 1) * 100, or 0 if PRU is 0
 ///
+/// Currency gate (2026-12-26): a Copenhagen spot (273.95 DKK) used to
+/// overwrite a Finary EUR line (cost ≈ 39 €), faking a +601 % gain and
+/// inflating the portfolio total. Every field above is EUR, so a spot quoted
+/// in another currency is never applied — Finary already converted the line
+/// and stays authoritative. See [`SpotSync`] for each outcome.
+///
 /// P0-55 guard — `apply_collection_result` calls this only when
 /// `has_canonical_resolution` returns `true`, i.e. when `resolved_symbol`
 /// is present on the position. Without that signal the market row may be a
 /// Google Finance false-match on a generic name-derived ticker and must
 /// not be applied.
-pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) -> bool {
+pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) -> SpotSync {
     let source = market
         .get("source")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     if !is_real_market_source(source) {
-        return false;
+        return SpotSync::NoUsablePrice;
     }
-    let market_price = market
-        .get("prix_actuel")
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite() && *v > 0.0);
-    let Some(price) = market_price else {
-        return false;
+    let Some(price) = market_spot_price(market) else {
+        return SpotSync::NoUsablePrice;
     };
     let Some(obj) = position.as_object_mut() else {
-        return false;
+        return SpotSync::NoUsablePrice;
+    };
+    let outcome = match market_quote_currency(market) {
+        Some(POSITION_CURRENCY) => SpotSync::Applied,
+        Some(other) => {
+            return SpotSync::CurrencyMismatch { quote_currency: other.to_string() };
+        }
+        None => {
+            let has_own_price = obj
+                .get("prix_actuel")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|p| p.is_finite() && p > 0.0);
+            if has_own_price {
+                return SpotSync::CurrencyUnknown;
+            }
+            SpotSync::AppliedUnverified
+        }
     };
     let qty = obj.get("quantite").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let pru = obj.get("prix_revient").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -175,7 +255,28 @@ pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) ->
     obj.insert("valeur_actuelle".to_string(), json!(valeur));
     obj.insert("plus_moins_value".to_string(), json!(pnl));
     obj.insert("plus_moins_value_pct".to_string(), json!(pnl_pct));
-    true
+    outcome
+}
+
+/// Label a technical snapshot with the quote currency of the line's listing
+/// so its price levels (SMA, 52w high/low, ATR) are never read as EUR.
+///
+/// The OHLC series and the spot are both fetched on the line's canonical
+/// listing, so the spot's stated currency is the series' currency. A
+/// `currency` the server already put on the snapshot always wins; nothing is
+/// stamped when the spot is not a real provider quote (PRU fallback) or does
+/// not state its currency.
+pub(crate) fn stamp_technical_quote_currency(snapshot: &mut Value, market: &Value) {
+    let source = market.get("source").and_then(|v| v.as_str()).unwrap_or_default();
+    if !is_real_market_source(source) || market_quote_currency(snapshot).is_some() {
+        return;
+    }
+    let Some(currency) = market_quote_currency(market) else {
+        return;
+    };
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("currency".to_string(), json!(currency));
+    }
 }
 
 fn score_news(articles: &[Value]) -> i64 {
@@ -830,7 +931,11 @@ pub(crate) fn fetch_ticker_enrichment(
             "revenue_growth": market.get("revenue_growth").cloned().unwrap_or(Value::Null),
             "profit_margin": market.get("profit_margin").cloned().unwrap_or(Value::Null),
             "debt_to_equity": market.get("debt_to_equity").cloned().unwrap_or(Value::Null),
-            "source": market.get("source").cloned().unwrap_or(Value::Null)
+            "source": market.get("source").cloned().unwrap_or(Value::Null),
+            // Quote currency of the spot (parallel field, 2026-12-26): the
+            // position sync and the LLM context need it to tell a DKK / GBp
+            // listing apart from the EUR position values.
+            "currency": market.get("currency").cloned().unwrap_or(Value::Null)
         }),
         json!({
             "articles": news_items,
@@ -1455,5 +1560,127 @@ mod tests {
             "source": "yahoo:spot"
         }));
         assert_eq!(row.get("prix_actuel").and_then(|v| v.as_f64()), Some(179.08));
+    }
+
+    // ── Spot quote currency vs position currency (DKK spot on EUR line) ──
+
+    /// Generic fixture: a Copenhagen-listed share held in a EUR account.
+    /// Finary values the line in EUR (cost 40 €, price 36.70 €); the Yahoo
+    /// spot of the `.CO` listing is quoted in DKK (273.95).
+    fn eur_position_of_dkk_listing() -> Value {
+        json!({
+            "ticker": "DKSHARE", "isin": "DK0000000001",
+            "resolved_symbol": "DKSHARE.CO",
+            "quantite": 20.0, "prix_revient": 40.0,
+            "prix_actuel": 36.70, "valeur_actuelle": 734.0,
+            "plus_moins_value": -66.0, "plus_moins_value_pct": -8.25,
+        })
+    }
+
+    #[test]
+    fn foreign_currency_spot_never_overwrites_eur_position_values() {
+        let mut pos = eur_position_of_dkk_listing();
+        let market = json!({
+            "prix_actuel": 273.95, "currency": "DKK",
+            "source": "yahoo:spot:resolved:DKSHARE.CO",
+        });
+        let outcome = sync_position_from_market(&mut pos, &market);
+        assert_eq!(outcome, SpotSync::CurrencyMismatch { quote_currency: "DKK".into() });
+        assert_eq!(outcome.data_quality_reason(), Some("spot_currency_mismatch"));
+        assert!(!outcome.applied());
+        assert_eq!(pos["prix_actuel"].as_f64(), Some(36.70), "EUR price must survive a DKK spot");
+        assert_eq!(pos["valeur_actuelle"].as_f64(), Some(734.0));
+        assert_eq!(pos["plus_moins_value"].as_f64(), Some(-66.0));
+        assert_eq!(pos["plus_moins_value_pct"].as_f64(), Some(-8.25));
+    }
+
+    #[test]
+    fn market_row_carries_the_quote_currency() {
+        let row = run_enrichment_with_market(json!({
+            "symbol": "DKSHARE.CO", "prix_actuel": 273.95, "currency": "DKK",
+            "source": "yahoo:spot:resolved:DKSHARE.CO"
+        }));
+        assert_eq!(row.get("currency").and_then(|v| v.as_str()), Some("DKK"));
+        // An API payload without the field projects `null`, never a guess.
+        let legacy = run_enrichment_with_market(json!({
+            "prix_actuel": 712.4, "source": "boursorama:spot"
+        }));
+        assert!(legacy.get("currency").is_some_and(|v| v.is_null()));
+    }
+
+    #[test]
+    fn pence_quoted_lse_spot_is_a_currency_mismatch_not_a_price() {
+        // LSE quotes in GBp (pence): 1 234.5 GBp = 12.345 GBP. Minor units
+        // must never pass as EUR nor as GBP.
+        let mut pos = json!({
+            "ticker": "UKSHARE", "resolved_symbol": "UKSHARE.L",
+            "quantite": 10.0, "prix_revient": 14.0, "prix_actuel": 14.5,
+            "valeur_actuelle": 145.0,
+        });
+        let market = json!({ "prix_actuel": 1234.5, "currency": "GBp", "source": "yahoo:spot:resolved:UKSHARE.L" });
+        assert_eq!(
+            sync_position_from_market(&mut pos, &market),
+            SpotSync::CurrencyMismatch { quote_currency: "GBp".into() }
+        );
+        assert_eq!(pos["valeur_actuelle"].as_f64(), Some(145.0));
+    }
+
+    #[test]
+    fn eur_quoted_spot_still_revalues_the_position() {
+        // Regression: the EUR listing path is unchanged.
+        let mut pos = eur_position_of_dkk_listing();
+        let market = json!({ "prix_actuel": 38.0, "currency": "EUR", "source": "boursorama:spot" });
+        let outcome = sync_position_from_market(&mut pos, &market);
+        assert_eq!(outcome, SpotSync::Applied);
+        assert_eq!(outcome.data_quality_reason(), None);
+        assert_eq!(pos["prix_actuel"].as_f64(), Some(38.0));
+        assert_eq!(pos["valeur_actuelle"].as_f64(), Some(760.0));
+        assert_eq!(pos["plus_moins_value"].as_f64(), Some(-40.0));
+        let pct = pos["plus_moins_value_pct"].as_f64().unwrap();
+        assert!((pct - -5.0).abs() < 1e-9, "{pct}");
+    }
+
+    #[test]
+    fn unknown_spot_currency_keeps_an_own_price_and_flags_it() {
+        // Legacy cache entry without `currency` over a Finary-priced line:
+        // the authoritative EUR price stays, the line is flagged.
+        let mut pos = eur_position_of_dkk_listing();
+        let market = json!({ "prix_actuel": 273.95, "source": "unknown+refresh" });
+        let outcome = sync_position_from_market(&mut pos, &market);
+        assert_eq!(outcome, SpotSync::CurrencyUnknown);
+        assert_eq!(outcome.data_quality_reason(), Some("spot_currency_unknown"));
+        assert_eq!(pos["prix_actuel"].as_f64(), Some(36.70));
+    }
+
+    #[test]
+    fn unknown_spot_currency_on_an_unpriced_line_is_applied_but_flagged() {
+        // CSV reconcile row (prix_actuel 0): the spot is the only price
+        // there is — applied, and flagged as unverified.
+        let mut pos = json!({ "ticker": "X", "quantite": 2.0, "prix_revient": 10.0, "prix_actuel": 0.0 });
+        let market = json!({ "price": 12.0, "source": "google_finance:spot" });
+        let outcome = sync_position_from_market(&mut pos, &market);
+        assert_eq!(outcome, SpotSync::AppliedUnverified);
+        assert!(outcome.applied());
+        assert_eq!(outcome.data_quality_reason(), Some("spot_currency_unverified"));
+        assert_eq!(pos["valeur_actuelle"].as_f64(), Some(24.0));
+    }
+
+    #[test]
+    fn technical_snapshot_is_labelled_with_the_spot_quote_currency() {
+        let market = json!({ "prix_actuel": 273.95, "currency": "DKK", "source": "yahoo:spot:resolved:DKSHARE.CO" });
+        let mut snap = json!({ "source": "yahoo:chart:resolved:DKSHARE.CO", "indicators": { "high_52w": 409.95 } });
+        stamp_technical_quote_currency(&mut snap, &market);
+        assert_eq!(snap["currency"].as_str(), Some("DKK"));
+
+        // A server-stated currency always wins.
+        let mut server = json!({ "currency": "USD", "indicators": {} });
+        stamp_technical_quote_currency(&mut server, &market);
+        assert_eq!(server["currency"].as_str(), Some("USD"));
+
+        // PRU fallback (source none, EUR) or unstated currency: no label.
+        let mut a = json!({ "indicators": {} });
+        stamp_technical_quote_currency(&mut a, &json!({ "prix_actuel": 39.0, "currency": "EUR", "source": "none" }));
+        stamp_technical_quote_currency(&mut a, &json!({ "prix_actuel": 39.0, "source": "unknown" }));
+        assert!(a.get("currency").is_none());
     }
 }

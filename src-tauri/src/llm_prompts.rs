@@ -633,6 +633,42 @@ fn build_position_section(row: Option<&Value>, is_watchlist: bool) -> String {
     lines.join("\n")
 }
 
+/// Human label of a quote currency code; Yahoo minor units are spelled out so
+/// the model never reads pence as pounds (`GBp` → `GBp (pence)`).
+pub(crate) fn quote_currency_label(code: &str) -> String {
+    match code {
+        "GBp" | "GBX" => format!("{code} (pence)"),
+        "ZAc" => format!("{code} (cents de rand)"),
+        "ILA" => format!("{code} (agorot)"),
+        _ => code.to_string(),
+    }
+}
+
+/// `- {label}: 273.95 DKK` — the market spot (`prix_actuel`, or the legacy
+/// `price` key) with its stated quote currency. An unstated currency is
+/// said so, never assumed to be EUR.
+fn market_price_line(m: &Value, label: &str) -> Option<String> {
+    let p = m.get("prix_actuel").or_else(|| m.get("price")).and_then(|v| v.as_f64())?;
+    let currency = crate::native_collection_helpers::market_quote_currency(m)
+        .map(quote_currency_label)
+        .unwrap_or_else(|| "(devise de cotation non communiquee)".to_string());
+    Some(format!("- {label}: {p:.2} {currency}"))
+}
+
+/// One-line warning rendered next to the market data when the spot is quoted
+/// in another currency than the position values (EUR). Empty otherwise.
+/// Shared by the codex, repair and native line prompts (parity contract).
+pub(crate) fn build_price_currency_note(market: Option<&Value>) -> String {
+    let position_currency = crate::native_collection_helpers::POSITION_CURRENCY;
+    match market.and_then(crate::native_collection_helpers::market_quote_currency) {
+        Some(quote) if quote != position_currency => format!(
+            "DEVISES: le cours de marche et les niveaux techniques sont cotes en {}, la position (PRU, valeur, plus-value) est valorisee en {position_currency}. Ne compare jamais ce cours au PRU sans conversion de change.",
+            quote_currency_label(quote)
+        ),
+        _ => String::new(),
+    }
+}
+
 fn build_market_section(market: Option<&Value>) -> String {
     let m = match market {
         Some(v) if v.is_object() => v,
@@ -640,9 +676,12 @@ fn build_market_section(market: Option<&Value>) -> String {
     };
     let mut lines = vec!["DONNEES DE MARCHE:".to_string()];
 
-    if let Some(p) = m.get("price").and_then(|v| v.as_f64()) {
-        let currency = m.get("currency").and_then(|v| v.as_str()).unwrap_or("EUR");
-        lines.push(format!("- Prix actuel: {p:.2} {currency}"));
+    if let Some(line) = market_price_line(m, "Prix actuel") {
+        lines.push(line);
+    }
+    let note = build_price_currency_note(Some(m));
+    if !note.is_empty() {
+        lines.push(format!("- {note}"));
     }
     if let Some(p) = m.get("pe_ratio").and_then(|v| v.as_f64()) { lines.push(format!("- PER: {p:.1}")); }
     if let Some(r) = m.get("revenue_growth").and_then(|v| v.as_f64()) { lines.push(format!("- Croissance CA: {r:+.1}%")); }
@@ -917,9 +956,14 @@ pub(crate) fn build_technical_section(snapshot: Option<&Value>) -> String {
     let source = snap.get("source").and_then(|v| v.as_str()).unwrap_or("provider inconnu");
     let samples = snap.get("samples").and_then(|v| v.as_u64());
 
+    // Price levels (SMA, 52w, ATR) are in the listing's quote currency —
+    // labelled so a DKK / GBp series is never read as EUR.
+    let levels = crate::native_collection_helpers::market_quote_currency(snap)
+        .map(|c| format!(", niveaux en {}", quote_currency_label(c)))
+        .unwrap_or_default();
     let header = match samples {
-        Some(n) => format!("TECHNIQUE (au {as_of}, source {source}, samples {n}) :"),
-        None => format!("TECHNIQUE (au {as_of}, source {source}) :"),
+        Some(n) => format!("TECHNIQUE (au {as_of}, source {source}, samples {n}{levels}) :"),
+        None => format!("TECHNIQUE (au {as_of}, source {source}{levels}) :"),
     };
 
     let mut lines = vec![header];
@@ -1444,9 +1488,12 @@ fn build_market_section_no_web(market: Option<&Value>) -> String {
     };
     let mut lines = vec!["DONNEES DE MARCHE:".to_string()];
 
-    if let Some(p) = m.get("price").and_then(|v| v.as_f64()) {
-        let currency = m.get("currency").and_then(|v| v.as_str()).unwrap_or("EUR");
-        lines.push(format!("- Prix: {p:.2} {currency}"));
+    if let Some(line) = market_price_line(m, "Prix") {
+        lines.push(line);
+    }
+    let note = build_price_currency_note(Some(m));
+    if !note.is_empty() {
+        lines.push(format!("- {note}"));
     }
     if let Some(p) = m.get("pe_ratio").and_then(|v| v.as_f64()) { lines.push(format!("- PER: {p:.1}")); }
     if let Some(r) = m.get("revenue_growth").and_then(|v| v.as_f64()) { lines.push(format!("- Croissance CA: {r:+.1}%")); }
@@ -2624,5 +2671,55 @@ mod tests {
         assert!(HELD_SIGNALS.iter().all(|s| watchlist_verdict_for_signal(s).is_none()));
         assert!(is_watchlist_line_id("watchlist:ASML"));
         assert!(!is_watchlist_line_id("position:ASML"));
+    }
+
+    // ── Quote currency in the line context (DKK spot on an EUR line) ──
+
+    #[test]
+    fn market_sections_state_the_quote_currency_and_warn_on_mismatch() {
+        let dkk = json!({ "prix_actuel": 273.95, "currency": "DKK", "source": "yahoo:spot:resolved:DKSHARE.CO" });
+        for section in [build_market_section(Some(&dkk)), build_market_section_no_web(Some(&dkk))] {
+            assert!(section.contains(": 273.95 DKK"), "{section}");
+            assert!(section.contains("DEVISES:"), "{section}");
+            assert!(section.contains("valorisee en EUR"), "{section}");
+        }
+        assert!(build_price_currency_note(Some(&dkk)).contains("cotes en DKK"));
+
+        // EUR quote: no warning; unstated currency is never assumed EUR.
+        let eur = json!({ "prix_actuel": 20.85, "currency": "EUR", "source": "boursorama:spot" });
+        assert!(build_market_section(Some(&eur)).contains("Prix actuel: 20.85 EUR"));
+        assert!(build_price_currency_note(Some(&eur)).is_empty());
+        let unknown = json!({ "prix_actuel": 20.85, "source": "unknown+refresh" });
+        assert!(build_market_section(Some(&unknown)).contains("20.85 (devise de cotation non communiquee)"));
+        assert!(build_price_currency_note(Some(&unknown)).is_empty());
+
+        // Pence are spelled out.
+        let gbp = json!({ "prix_actuel": 1234.5, "currency": "GBp", "source": "yahoo:spot" });
+        assert!(build_market_section_no_web(Some(&gbp)).contains("1234.50 GBp (pence)"));
+    }
+
+    #[test]
+    fn technical_section_labels_levels_with_the_quote_currency() {
+        let snap = json!({
+            "as_of": "2026-12-26", "source": "yahoo:chart:resolved:DKSHARE.CO", "samples": 249,
+            "currency": "DKK",
+            "indicators": { "high_52w": 409.95, "low_52w": 224.25, "rsi_14": 42.75 }
+        });
+        let s = build_technical_section(Some(&snap));
+        assert!(s.starts_with("TECHNIQUE (au 2026-12-26, source yahoo:chart:resolved:DKSHARE.CO, samples 249, niveaux en DKK) :"), "{s}");
+        let mut unlabelled = snap.clone();
+        unlabelled.as_object_mut().unwrap().remove("currency");
+        assert!(!build_technical_section(Some(&unlabelled)).contains("niveaux en"));
+    }
+
+    #[test]
+    fn native_line_prompt_carries_the_currency_warning() {
+        let line_data = json!({
+            "position": { "ticker": "DKSHARE", "prix_actuel": 36.7, "prix_revient": 40.0 },
+            "market_data": { "prix_actuel": 273.95, "currency": "DKK", "source": "yahoo:spot:resolved:DKSHARE.CO" },
+        });
+        let prompt = crate::native_mcp_analysis::build_native_line_prompt("r", "DKSHARE", "Generic DK", "position", &line_data);
+        assert!(prompt.contains(&build_price_currency_note(line_data.get("market_data"))));
+        assert!(prompt.contains("\"currency\": \"DKK\""));
     }
 }

@@ -318,6 +318,10 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) {
 pub(crate) fn build_native_line_prompt(_run_id: &str, ticker: &str, nom: &str, line_type: &str, line_data: &Value) -> String {
     let position = serde_json::to_string_pretty(&line_data["position"]).unwrap_or_default();
     let market = serde_json::to_string_pretty(&line_data["market_data"]).unwrap_or_default();
+    // Shared with the codex/repair market sections (parity): warns when the
+    // spot is quoted in another currency than the EUR position values.
+    let price_currency_note =
+        crate::llm_prompts::build_price_currency_note(line_data.get("market_data"));
     let news = serde_json::to_string_pretty(&line_data["news"]).unwrap_or_default();
     let insights = serde_json::to_string_pretty(&line_data["shared_insights"]).unwrap_or_default();
     // Reuse the shared MEMOIRE LIGNE renderer (codex/MCP path uses the same
@@ -447,6 +451,7 @@ Position:
 
 Donnees de marche:
 {market}
+{price_currency_note}
 
 Actualites:
 {news}
@@ -496,6 +501,7 @@ Les articles "RESUME APPROFONDI (cache)" sont deja resumes — utilise-les direc
         line_type = line_type,
         position = position,
         market = market,
+        price_currency_note = price_currency_note,
         news = news,
         insights = insights,
         memory_block = memory_block,

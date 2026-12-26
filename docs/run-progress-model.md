@@ -35,6 +35,14 @@ analysis, in the desktop process:
 - **seq** — bumped on each change; the UI keeps the highest (`acceptProgress`),
   so a poll answer computed before a push never rolls the view back.
 
+**Wire contract** — `test/fixtures/run-progress-contract.json` (keys, line
+count keys, stage values, one sample per stage with its label and counter).
+Rust `run_progress_wire_shape_matches_the_shared_contract` serialises a
+`RunProgress` per stage (exhaustive `Stage` match) and diffs it against the
+fixture; `test/run-progress-contract.test.js` feeds the same samples through
+`acceptProgress` / `linesOf` / `lineCountLabel` / `liveCountText`. Change the
+shape on one side and the other side's test fails.
+
 Fed from the run's chokepoints only: `run_state::publish_line_status` and
 `reopen_line_for_reanalysis` (recount), `set_native_run_stage` and the relayed
 MCP `stage` event (`emit_run_stage`; `commit_synthesis_report` announces

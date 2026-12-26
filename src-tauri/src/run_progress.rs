@@ -404,6 +404,67 @@ mod tests {
         assert_eq!(v["run_id"], json!("r1"));
     }
 
+    /// Every stage, in wire order. The match is exhaustive: a new `Stage`
+    /// variant does not compile until it is placed here — and the contract
+    /// fixture (shared with the JS model) then fails until it names it.
+    fn every_stage() -> Vec<Stage> {
+        let all = [Stage::Collect, Stage::Lines, Stage::Synthesis, Stage::Done, Stage::Failed];
+        for stage in all {
+            match stage {
+                Stage::Collect | Stage::Lines | Stage::Synthesis | Stage::Done | Stage::Failed => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    fn sorted_keys(object: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = object.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn sorted_names(list: &Value) -> Vec<String> {
+        let mut names: Vec<String> = list.as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Contract of `alfred://run-progress`: the serialised model of every
+    /// stage is exactly the shared fixture the JS live-run model is tested
+    /// against (`test/run-progress-contract.test.js`), and the label is the
+    /// one `lineCountLabel` mirrors.
+    #[test]
+    fn run_progress_wire_shape_matches_the_shared_contract() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../test/fixtures/run-progress-contract.json")).unwrap();
+        let stages: Vec<Value> = every_stage().iter().map(|s| serde_json::to_value(s).unwrap()).collect();
+        assert_eq!(Value::Array(stages), fixture["stages"], "stage enum values");
+
+        let lines = |total, positions, watchlist, waiting, collecting, analyzing, finished, failed| LineCounts {
+            total, positions, watchlist, waiting, collecting, analyzing, finished, failed,
+        };
+        let models = [
+            (Stage::Collect, None, lines(36, 31, 5, 30, 6, 0, 0, 0)),
+            (Stage::Lines, Some(2), lines(36, 31, 5, 0, 0, 2, 34, 1)),
+            (Stage::Synthesis, None, lines(12, 12, 0, 0, 0, 0, 12, 0)),
+            (Stage::Done, None, lines(12, 12, 0, 0, 0, 0, 12, 0)),
+            (Stage::Failed, None, lines(2, 1, 1, 0, 0, 0, 2, 1)),
+        ];
+        let samples = fixture["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), models.len());
+        let covered: Vec<Stage> = models.iter().map(|(s, _, _)| *s).collect();
+        assert_eq!(covered, every_stage(), "one sample per stage");
+
+        for (i, ((stage, reprise_lines, lines), sample)) in models.into_iter().zip(samples).enumerate() {
+            let model = RunProgress { run_id: "run-contract".into(), seq: i as u64 + 1, stage, reprise_lines, lines };
+            let wire = serde_json::to_value(&model).unwrap();
+            assert_eq!(wire, sample["progress"], "sample {i} ({stage:?})");
+            assert_eq!(sorted_keys(&wire), sorted_names(&fixture["keys"]), "top-level keys");
+            assert_eq!(sorted_keys(&wire["lines"]), sorted_names(&fixture["line_keys"]), "line count keys");
+            assert_eq!(line_count_label(&model.lines), sample["label"].as_str().unwrap(), "label of sample {i}");
+        }
+    }
+
     #[test]
     fn registry_tracks_bumps_seq_only_on_change_and_forgets_on_finish() {
         let run_id = format!("rp-test-{}", std::process::id());

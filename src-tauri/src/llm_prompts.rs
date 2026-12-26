@@ -78,6 +78,112 @@ pub(crate) fn watchlist_verdict_for_signal(signal: &str) -> Option<&'static str>
     }
 }
 
+/// Upper-case, accent-free, `_`-joined key of a raw signal (« Allègement » →
+/// `ALLEGEMENT`, « achat fort » → `ACHAT_FORT`). Same rule as the UI's
+/// `signalKey` (signal-view.js), pinned by the shared contract fixture
+/// `test/fixtures/signal-vocabulary-contract.json`.
+pub(crate) fn signal_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| match c {
+            'à' | 'â' | 'ä' | 'À' | 'Â' | 'Ä' => 'A',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'E',
+            'î' | 'ï' | 'Î' | 'Ï' => 'I',
+            'ô' | 'ö' | 'Ô' | 'Ö' => 'O',
+            'ù' | 'û' | 'ü' | 'Ù' | 'Û' | 'Ü' => 'U',
+            'ç' | 'Ç' => 'C',
+            ' ' | '-' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+/// The one "watch" word of each line kind. Both kinds mean the same stance
+/// (keep under observation, no move); only the vocabulary differs (held
+/// `SURVEILLANCE`, watchlist verdict `SURVEILLER`). A model mixing the two is
+/// a synonym, not a different signal.
+const WATCH_SYNONYMS: [&str; 2] = ["SURVEILLANCE", "SURVEILLER"];
+
+/// Order verbs a model writes in place of the held-signal noun.
+const HELD_VERB_SYNONYMS: [(&str, &str); 4] = [
+    ("ALLEGER", "ALLEGEMENT"),
+    ("VENDRE", "VENTE"),
+    ("RENFORCER", "RENFORCEMENT"),
+    ("ACHETER", "ACHAT"),
+];
+
+/// Canonical signal of a line of this kind, or `None` when the value is not a
+/// signal of that kind (the validator rejects it). Folds case/accents, the
+/// cross-kind watch word and the held order verbs onto the canonical enum.
+pub(crate) fn canonical_line_signal(raw: &str, is_watchlist: bool) -> Option<&'static str> {
+    let key = signal_key(raw);
+    let allowed = line_signals(is_watchlist);
+    if let Some(signal) = allowed.iter().find(|s| **s == key) {
+        return Some(signal);
+    }
+    if WATCH_SYNONYMS.contains(&key.as_str()) {
+        return Some(if is_watchlist { "SURVEILLER" } else { "SURVEILLANCE" });
+    }
+    if is_watchlist {
+        return None;
+    }
+    HELD_VERB_SYNONYMS
+        .iter()
+        .find(|(verb, _)| *verb == key)
+        .map(|(_, signal)| *signal)
+}
+
+/// Rewrite a recommendation's `signal` to its canonical value for its line
+/// kind (from `line_id`). Returns `false` when the signal is not one of that
+/// kind (left untouched so the validator reports `invalid_signal`).
+pub(crate) fn canonicalize_recommendation_signal(rec: &mut Value) -> bool {
+    let is_watchlist = rec
+        .get("line_id")
+        .and_then(|v| v.as_str())
+        .map(is_watchlist_line_id)
+        .unwrap_or(false);
+    let raw = rec.get("signal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match (canonical_line_signal(&raw, is_watchlist), rec.as_object_mut()) {
+        (Some(signal), Some(obj)) => {
+            obj.insert("signal".to_string(), Value::String(signal.to_string()));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Stance of a signal on one ordinal scale shared by both line kinds (1 =
+/// exit … 7 = strong buy). The single ordering used to call a signal change
+/// an upgrade or a downgrade (run diff); `None` for an unknown value.
+/// Every signal of `HELD_SIGNALS` and `WATCHLIST_SIGNALS` has a stance
+/// (pinned by the Rust↔JS contract fixture).
+pub(crate) fn signal_stance(raw: &str) -> Option<u8> {
+    match signal_key(raw).as_str() {
+        "VENTE" | "ECARTER" => Some(1),
+        "ALLEGEMENT" => Some(2),
+        "SURVEILLANCE" | "SURVEILLER" => Some(3),
+        "CONSERVER" => Some(4),
+        "RENFORCEMENT" | "ACHAT_SUR_REPLI" => Some(5),
+        "ACHAT" | "ENTRER" => Some(6),
+        "ACHAT_FORT" => Some(7),
+        _ => None,
+    }
+}
+
+/// How a line's signal moved between two runs: `None` when it did not change
+/// (same stance — e.g. a legacy `SURVEILLANCE` on a watchlist line followed by
+/// today's `SURVEILLER`), else `"upgrade"` / `"downgrade"` by stance, or
+/// `"changed"` when either side is not a known signal.
+pub(crate) fn signal_change_direction(prev: &str, curr: &str) -> Option<&'static str> {
+    match (signal_stance(prev), signal_stance(curr)) {
+        (Some(p), Some(c)) if p == c => None,
+        (Some(p), Some(c)) if c > p => Some("upgrade"),
+        (Some(_), Some(_)) => Some("downgrade"),
+        _ if signal_key(prev) == signal_key(curr) => None,
+        _ => Some("changed"),
+    }
+}
+
 /// The `verdict_validation` enum line injected into a watchlist line prompt
 /// schema. Maps 1:1 to the signal: ENTRER/ACHAT_SUR_REPLI => "valide",
 /// SURVEILLER => "a_surveiller", ECARTER => "ecartee".
@@ -258,59 +364,6 @@ fn build_previous_syntheses_section(account: &str) -> String {
 // ── Report synthesis prompt ──────────────────────────────────────
 
 pub(crate) fn build_report_prompt(run_state: &Value) -> String {
-    let portfolio = run_state.get("portfolio").cloned().unwrap_or_else(|| json!({}));
-    let guidelines = run_state
-        .get("agent_guidelines")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let recommendations = run_state
-        .get("pending_recommandations")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-
-    let recs_arr = recommendations.as_array().cloned().unwrap_or_default();
-    // Watchlist Curation v2 (D1): the buy/hold/sell tallies summarise PORTFOLIO
-    // moves on held lines. Watchlist proposals use a different verdict
-    // vocabulary (ENTRER | ACHAT_SUR_REPLI | SURVEILLER | ECARTER) and are
-    // opportunities, not portfolio moves — so they must NOT inflate these
-    // counts. A watchlist `ACHAT_SUR_REPLI` would otherwise substring-match
-    // "ACHAT" and be miscounted as a portfolio buy.
-    fn is_held_rec(r: &&Value) -> bool {
-        r.get("type").and_then(|v| v.as_str()).unwrap_or("position") != "watchlist"
-    }
-    let nb_achat = recs_arr.iter().filter(is_held_rec).filter(|r| {
-        let s = as_text_upper(r.get("signal"));
-        s.contains("ACHAT") || s.contains("RENFORC")
-    }).count();
-    let nb_vente = recs_arr.iter().filter(is_held_rec).filter(|r| {
-        let s = as_text_upper(r.get("signal"));
-        s.contains("VENTE") || s.contains("ALLEG")
-    }).count();
-    let nb_conserver = recs_arr.iter().filter(is_held_rec).filter(|r| {
-        let s = as_text_upper(r.get("signal"));
-        s.contains("CONSERVER") || s.contains("SURVEILLANCE")
-    }).count();
-
-    let mut rec_lines = Vec::new();
-    for r in &recs_arr {
-        let rtype = as_text(r.get("type")).to_lowercase();
-        let prefix = if rtype == "watchlist" { "[watchlist]" } else { "[position]" };
-        rec_lines.push(format!(
-            "- {prefix} {} ({}): {} | {} | {}",
-            as_text(r.get("nom")),
-            as_text(r.get("ticker")),
-            as_text(r.get("signal")),
-            as_text(r.get("conviction")),
-            truncate_str(&as_text(r.get("synthese")), 120),
-        ));
-    }
-
-    let guidelines_section = if guidelines.is_empty() {
-        String::new()
-    } else {
-        format!("\nDIRECTIVES INVESTISSEUR:\n{guidelines}\n")
-    };
-
     let account = run_state.get("account").and_then(|v| v.as_str()).unwrap_or("");
     let previous_syntheses = build_previous_syntheses_section(account);
 
@@ -339,15 +392,10 @@ REGLE FONDAMENTALE : les signaux par ligne ci-dessous sont des FAITS
 produits par l'analyse detaillee. Ne les re-evalue PAS. Ta synthese
 les resume et les met en perspective — elle ne reinvente pas l'analyse.
 
-RESUME DU PORTEFEUILLE:
-- Valeur totale: {total_value:.0}€
-- Plus/moins-value: {total_gain:+.0}€
-- Liquidites: {cash_display}
-- {nb_achat} signaux achat/renforcement | {nb_conserver} a conserver/surveiller | {nb_vente} a alleger/vendre
+{decision_context}
 
-RECOMMANDATIONS PAR LIGNE (signaux definitifs — ne pas contredire):
-{rec_lines}
-{guidelines_section}{concentration_section}{macro_section}{cross_account_section}{previous_syntheses}
+{decision_rules}
+{concentration_section}{macro_section}{cross_account_section}{previous_syntheses}
 ---
 
 Produis un JSON avec exactement ces champs:
@@ -357,6 +405,7 @@ Produis un JSON avec exactement ces champs:
   "actions_immediates": [action objects],
   "prochaine_analyse": "string",
   "opportunites_watchlist": "string",
+  "allocation_enveloppe": {{ "enveloppe_eur": 0.0, "lignes": [], "justification_cash": "" }},
   "recommandations": []
 }}
 
@@ -375,6 +424,8 @@ actions_immediates — schema par action:
      "order_type": "MARKET|LIMIT", "limit_price": null,
      "quantity": 3, "estimated_amount_eur": 2400.0,
      "priority": 1, "rationale": "phrase courte" }}
+
+{allocation_schema}
 
 Regles strictes:
 - UNIQUEMENT les tickers dont le signal ci-dessus est ACHAT/ACHAT_FORT/VENTE/ALLEGEMENT/RENFORCEMENT
@@ -397,14 +448,9 @@ OBLIGATIONS de remplissage (P2-7) — non negociable:
   quantity et un prix existent.
 
 Reponds uniquement en JSON valide."#,
-        total_value = portfolio.get("valeur_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        total_gain = portfolio.get("plus_value_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        cash_display = render_cash_for_prompt(&portfolio),
-        nb_achat = nb_achat,
-        nb_conserver = nb_conserver,
-        nb_vente = nb_vente,
-        rec_lines = rec_lines.join("\n"),
-        guidelines_section = guidelines_section,
+        decision_context = crate::strategy_context::build_synthesis_decision_context(run_state),
+        decision_rules = crate::strategy_context::SYNTHESIS_DECISION_RULES,
+        allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
         concentration_section = concentration_section,
         macro_section = macro_section,
         cross_account_section = cross_account_section,
@@ -536,6 +582,7 @@ Regles strictes:
 - synthese: minimum 150 caracteres, explique comme a un ami
 - {action_rule_line}
 - {target_weight_rule_line}
+{strategy_rules}
 - badges_keywords: 3-8 mots courts, specifiques, orientes decision (pas de signal/conviction/secteur seul)
   - au moins 1 badge "fait d'actualite" (ex: "restructuration en cours")
   - au moins 1 badge "risque/chiffre" (ex: "PER 35x eleve")
@@ -590,6 +637,7 @@ Reponds uniquement en JSON valide."#,
         mcp_suffix = mcp_suffix,
         calibration_instruction = calibration_instruction,
         target_weight_rule_line = TARGET_WEIGHT_PCT_SCHEMA_LINE,
+        strategy_rules = crate::strategy_context::line_strategy_rules(),
         watchlist_framing = watchlist_framing,
         signal_enum = frame.signal_enum,
         verdict_validation_schema_line = frame.verdict_validation_schema_line,
@@ -1474,12 +1522,14 @@ Regles:
 - Corrige les champs identifies comme defaillants
 - Garde les champs corrects de la recommandation precedente
 - Utilise les donnees fournies (pas de recherche web)
-- {target_weight_rule_line}{watchlist_repair_rules}{calibration_instruction}
+- {target_weight_rule_line}
+{strategy_rules}{watchlist_repair_rules}{calibration_instruction}
 
 JSON valide uniquement, cle "recommendation"."#,
         ticker = ticker,
         issues = issues,
         target_weight_rule_line = TARGET_WEIGHT_PCT_SCHEMA_LINE,
+        strategy_rules = crate::strategy_context::line_strategy_rules(),
         watchlist_repair_rules = watchlist_repair_rules,
         section_position = section_position,
         section_market = section_market,
@@ -1568,10 +1618,6 @@ pub(crate) fn has_missing_market_fundamentals(market: Option<&Value>) -> bool {
 
 fn as_text(v: Option<&Value>) -> String {
     v.and_then(|v| v.as_str()).unwrap_or_default().to_string()
-}
-
-fn as_text_upper(v: Option<&Value>) -> String {
-    as_text(v).to_uppercase()
 }
 
 fn truncate_str(s: &str, max: usize) -> String {
@@ -2672,6 +2718,131 @@ mod tests {
             report.contains("liquidites inconnu"),
             "report actions rule must address 'liquidites inconnu'; got:\n{report}"
         );
+    }
+
+    // ── Strategy coherence parity (A1/A4 line level, A2/Bug 2 synthesis) ──
+
+    #[test]
+    fn line_builders_carry_strategy_rules() {
+        use crate::strategy_context::{
+            ATTRACTIVENESS_SCHEMA_LINE, CONVICTION_RUBRIC, STRATEGY_CONFORMITY_SCHEMA_LINE,
+        };
+        let run_state = run_state_with_cash(5105.0, true);
+        let ctx = line_context_minimal();
+        let validation = json!({ "validation_issues": ["x"], "recommendation_to_fix": {} });
+        let line_data = json!({
+            "position": {"ticker": "MC"},
+            "portfolio_context": crate::strategy_context::line_portfolio_context(&run_state, "MC"),
+        });
+        let builders = [
+            ("line", build_line_analysis_prompt(&ctx, &run_state, None, None)),
+            ("repair", build_repair_prompt(&ctx, &run_state, None, &validation, None)),
+            (
+                "native",
+                crate::native_mcp_analysis::build_native_line_prompt("r1", "MC", "LVMH", "position", &line_data),
+            ),
+            (
+                "codex_batch",
+                crate::native_mcp_analysis::build_batch_prompt(
+                    "r1",
+                    &[("MC".to_string(), "LVMH".to_string(), "position".to_string())],
+                ),
+            ),
+        ];
+        for (name, prompt) in &builders {
+            for rule in [CONVICTION_RUBRIC, ATTRACTIVENESS_SCHEMA_LINE, STRATEGY_CONFORMITY_SCHEMA_LINE] {
+                assert!(prompt.contains(rule), "{name} prompt misses a strategy rule:\n{rule}");
+            }
+        }
+        // Native renders the portfolio frame codex reads from get_line_data.
+        assert!(builders[2].1.contains("CONTEXTE PORTEFEUILLE"), "native frame");
+        assert!(builders[2].1.contains("5105€"), "native frame carries the cash");
+        assert!(builders[3].1.contains("portfolio_context"), "codex told to read the frame");
+    }
+
+    #[test]
+    fn synthesis_prompts_share_the_decision_context_and_rules() {
+        let mut run_state = run_state_with_cash(5105.0, true);
+        run_state["agent_guidelines"] = json!("Investir 250 euros par mois, orientation revenus.");
+        run_state["portfolio"]["positions"] = json!([{ "ticker": "MC", "valeur_actuelle": 900.0 }]);
+        run_state["pending_recommandations"] = json!([{
+            "ticker": "MC", "type": "position", "signal": "RENFORCEMENT", "conviction": "forte",
+            "attractivite_nouvel_euro": 75,
+        }]);
+        let context = crate::strategy_context::build_synthesis_decision_context(&run_state);
+        let native = build_report_prompt(&run_state);
+        let codex = crate::native_mcp_analysis::build_synthesis_prompt_from_state("r1", &run_state, "");
+        for (name, prompt) in [("native", &native), ("codex", &codex)] {
+            assert!(prompt.contains(&context), "{name} carries the decision context");
+            assert!(prompt.contains(crate::strategy_context::SYNTHESIS_DECISION_RULES), "{name} rules");
+            assert!(prompt.contains(crate::strategy_context::ALLOCATION_SCHEMA), "{name} allocation schema");
+        }
+        assert!(context.contains("- MC | 100.0% | RENFORCEMENT | forte | 75"), "{context}");
+        assert!(context.contains("Investir 250 euros par mois"), "{context}");
+    }
+    const SIGNAL_CONTRACT: &str =
+        include_str!("../../test/fixtures/signal-vocabulary-contract.json");
+
+    fn signal_contract() -> Value {
+        serde_json::from_str(SIGNAL_CONTRACT).expect("signal contract fixture parses")
+    }
+
+    #[test]
+    fn signal_stance_covers_exactly_both_vocabularies_per_contract_fixture() {
+        let contract = signal_contract();
+        let stance = contract["stance"].as_object().expect("stance map");
+        let mut fixture_signals: Vec<&str> = stance.keys().map(|k| k.as_str()).collect();
+        fixture_signals.sort();
+        let mut engine_signals: Vec<&str> =
+            HELD_SIGNALS.iter().chain(WATCHLIST_SIGNALS.iter()).copied().collect();
+        engine_signals.sort();
+        assert_eq!(fixture_signals, engine_signals, "fixture lists every engine signal");
+        for (signal, rank) in stance {
+            assert_eq!(
+                signal_stance(signal).map(u64::from),
+                rank.as_u64(),
+                "stance of {signal}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_line_signal_matches_contract_fixture() {
+        for case in signal_contract()["normalization"].as_array().unwrap() {
+            let raw = case["raw"].as_str().unwrap();
+            let watchlist = case["watchlist"].as_bool().unwrap();
+            assert_eq!(
+                canonical_line_signal(raw, watchlist),
+                case["canonical"].as_str(),
+                "{raw} (watchlist={watchlist})"
+            );
+        }
+    }
+
+    #[test]
+    fn signal_change_direction_matches_contract_fixture() {
+        for case in signal_contract()["diff"].as_array().unwrap() {
+            let prev = case["prev"].as_str().unwrap();
+            let curr = case["curr"].as_str().unwrap();
+            assert_eq!(
+                signal_change_direction(prev, curr),
+                case["direction"].as_str(),
+                "{prev} -> {curr}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalize_recommendation_signal_rewrites_synonym_per_line_kind() {
+        let mut held = json!({"line_id": "position:MC", "signal": "Surveiller"});
+        assert!(canonicalize_recommendation_signal(&mut held));
+        assert_eq!(held["signal"], "SURVEILLANCE");
+        let mut watch = json!({"line_id": "watchlist:ASML", "signal": "surveillance"});
+        assert!(canonicalize_recommendation_signal(&mut watch));
+        assert_eq!(watch["signal"], "SURVEILLER");
+        let mut bogus = json!({"line_id": "position:MC", "signal": "HOLD"});
+        assert!(!canonicalize_recommendation_signal(&mut bogus));
+        assert_eq!(bogus["signal"], "HOLD", "unknown value left for the validator to reject");
     }
 
     #[test]

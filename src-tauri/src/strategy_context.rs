@@ -1,0 +1,486 @@
+//! Strategy coherence — the portfolio-level context and rules that make the
+//! per-line analysis and the global synthesis follow the investor's stated
+//! strategy (run 01a2b270f2fd: 0 buy signal on 36 lines, no allocation of a
+//! 14-month cash reserve, a sale contradicting the "keep small lines" rule,
+//! and a synthesis complaining it had neither signals nor weights).
+//!
+//! Single source for BOTH LLM modes (parity contract,
+//! `docs/llm-mode-parity-contract.md`):
+//!
+//! * line level — `line_portfolio_context` is returned by the shared
+//!   `get_line_data` tool (codex reads it as JSON, native renders it with
+//!   `render_line_portfolio_context`); the schema/rubric lines below are
+//!   injected verbatim into every line-prompt builder;
+//! * synthesis level — `build_synthesis_decision_context` +
+//!   `SYNTHESIS_DECISION_RULES` are injected verbatim into the codex and
+//!   native synthesis prompts, and `envelope_allocation_issues` is enforced
+//!   by the shared `validate_synthesis` tool.
+//!
+//! The investor's guidelines are free text: they are passed VERBATIM to the
+//! model and never keyword-parsed here. What code checks is structured output
+//! the model fills from its own reading of them (`strategie_conformite`,
+//! `allocation_enveloppe`).
+
+use serde_json::{json, Value};
+
+use crate::llm_prompts::render_cash_for_prompt;
+
+// ── Line level ──────────────────────────────────────────────────────────────
+
+/// A4 — conviction rubric injected into every line-prompt builder.
+pub(crate) const CONVICTION_RUBRIC: &str = "CONVICTION (choisis selon ces criteres, pas par defaut) :
+  * forte   = these confirmee par au moins 2 sources independantes parmi technique / fondamentaux / actualites / memoire, donnees fraiches, pas de risque majeur ouvert, et le signal precedent a ete confirme par le marche.
+  * moderee = these defendable mais une source manque, est ancienne ou contradictoire, OU un catalyseur incertain est attendu.
+  * faible  = donnees partielles ou contradictoires, these non verifiee, ou signal qui contredit le dernier signal sans fait nouveau.
+  \"moderee\" n'est PAS la valeur par defaut : si deux lignes ont des dossiers de qualite differente, leurs convictions doivent differer.";
+
+/// A1 — relative attractiveness of a new euro, the ranking key the synthesis
+/// uses to allocate the monthly envelope across positions AND watchlist.
+pub(crate) const ATTRACTIVENESS_SCHEMA_LINE: &str = "attractivite_nouvel_euro: entier 0-100 = interet d'y placer un euro NOUVEAU aujourd'hui, compare au reste du portefeuille et a la strategie de l'investisseur (0 = aucun, 50 = neutre, 100 = meilleure destination). Independant du signal de detention : une ligne CONSERVER peut valoir 70 si elle est la meilleure destination du prochain versement. attractivite_raison: une phrase concrete (prix d'entree, rendement, potentiel asymetrique, adequation a la strategie).";
+
+/// A3 — structured self-check of a sale/trim against the investor's strategy.
+pub(crate) const STRATEGY_CONFORMITY_SCHEMA_LINE: &str = "strategie_conformite (OBLIGATOIRE si signal = VENTE ou ALLEGEMENT et que des DIRECTIVES INVESTISSEUR existent): \"conforme\" si la vente/allegement respecte les directives, sinon \"derogation\" + strategie_justification (fait concret qui justifie de deroger : these cassee, risque de perte definitive, besoin de liquidite...). Exemple : les directives demandent de garder les petites lignes au potentiel asymetrique → vendre une telle ligne est une derogation a justifier.";
+
+/// The three strategy rules as rendered in the `llm_prompts` line builders
+/// (line analysis + repair); the codex batch and native builders render the
+/// same constants (parity pinned by `line_builders_carry_strategy_rules`).
+pub(crate) fn line_strategy_rules() -> String {
+    format!("- {ATTRACTIVENESS_SCHEMA_LINE}\n- {STRATEGY_CONFORMITY_SCHEMA_LINE}\n{CONVICTION_RUBRIC}")
+}
+
+/// Signals that sell or trim a held line.
+const DISPOSAL_SIGNALS: [&str; 2] = ["VENTE", "ALLEGEMENT"];
+
+/// Minimum length of a `strategie_justification` (a reason, not a word).
+const MIN_JUSTIFICATION_CHARS: usize = 30;
+
+fn text<'a>(value: Option<&'a Value>) -> &'a str {
+    value.and_then(|v| v.as_str()).unwrap_or("").trim()
+}
+
+fn positions(run_state: &Value) -> Vec<Value> {
+    run_state
+        .get("portfolio")
+        .and_then(|p| p.get("positions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn positions_value(positions: &[Value]) -> f64 {
+    positions
+        .iter()
+        .map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0))
+        .sum()
+}
+
+/// Portfolio frame of one line, returned by `get_line_data` (additive field
+/// `portfolio_context`): the investor's strategy verbatim, the cash, and the
+/// line's weight — so a line is judged against the strategy and the money
+/// available, not in isolation.
+pub(crate) fn line_portfolio_context(run_state: &Value, ticker: &str) -> Value {
+    let portfolio = run_state.get("portfolio").cloned().unwrap_or_else(|| json!({}));
+    let rows = positions(run_state);
+    let total = positions_value(&rows);
+    let weight = rows
+        .iter()
+        .find(|p| text(p.get("ticker")).eq_ignore_ascii_case(ticker))
+        .and_then(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()))
+        .map(|value| crate::native_collection_helpers::compute_weight_pct(value, total));
+    json!({
+        "strategie_investisseur": text(run_state.get("agent_guidelines")),
+        "liquidites": render_cash_for_prompt(&portfolio),
+        "valeur_portefeuille_eur": portfolio.get("valeur_totale").cloned().unwrap_or(Value::Null),
+        "poids_ligne_pct": weight,
+    })
+}
+
+/// Native rendering of `line_portfolio_context` (codex reads the same object
+/// from the `get_line_data` tool output).
+pub(crate) fn render_line_portfolio_context(context: Option<&Value>) -> String {
+    let Some(ctx) = context.filter(|c| c.is_object()) else {
+        return String::new();
+    };
+    let strategy = text(ctx.get("strategie_investisseur"));
+    let weight = ctx
+        .get("poids_ligne_pct")
+        .and_then(|v| v.as_f64())
+        .map(|w| format!("{w:.1}% du portefeuille"))
+        .unwrap_or_else(|| "non detenue".to_string());
+    format!(
+        "CONTEXTE PORTEFEUILLE (juge la ligne par rapport a la strategie et a l'argent disponible):\n\
+         - Strategie de l'investisseur: {}\n\
+         - Liquidites: {}\n\
+         - Poids de cette ligne: {weight}",
+        if strategy.is_empty() { "non renseignee" } else { strategy },
+        text(ctx.get("liquidites")),
+    )
+}
+
+/// A1 — out-of-range attractiveness is a hard issue; a missing one a
+/// warning (the synthesis then ranks the line on signal/conviction only).
+pub(crate) fn attractiveness_issues(rec: &Value) -> (Option<String>, Option<String>) {
+    match rec.get("attractivite_nouvel_euro") {
+        None | Some(Value::Null) => (None, Some("attractivite_missing".to_string())),
+        Some(v) => match v.as_f64() {
+            Some(score) if (0.0..=100.0).contains(&score) => (None, None),
+            _ => (Some("invalid_attractivite_nouvel_euro".to_string()), None),
+        },
+    }
+}
+
+/// A3 — a VENTE/ALLEGEMENT on a run with investor guidelines must carry the
+/// model's own conformity verdict; a `derogation` needs a concrete reason.
+/// Returns the hard issue to send back to the model.
+pub(crate) fn strategy_conformity_issue(rec: &Value, has_guidelines: bool) -> Option<String> {
+    let signal = text(rec.get("signal")).to_ascii_uppercase();
+    if !has_guidelines || !DISPOSAL_SIGNALS.contains(&signal.as_str()) {
+        return None;
+    }
+    match text(rec.get("strategie_conformite")).to_ascii_lowercase().as_str() {
+        "conforme" => None,
+        "derogation" => (text(rec.get("strategie_justification")).chars().count() < MIN_JUSTIFICATION_CHARS)
+            .then(|| "strategie_derogation_unjustified".to_string()),
+        _ => Some("strategie_conformite_missing".to_string()),
+    }
+}
+
+// ── Synthesis level ─────────────────────────────────────────────────────────
+
+/// Buy-allowing signals an envelope allocation may target (held lines and
+/// watchlist proposals).
+const BUY_SIGNALS: [&str; 5] = ["ACHAT_FORT", "ACHAT", "RENFORCEMENT", "ENTRER", "ACHAT_SUR_REPLI"];
+
+/// Max recent account operations rendered (token budget).
+const MAX_OPERATIONS: usize = 10;
+
+/// A2 — rules injected verbatim in both synthesis prompts.
+pub(crate) const SYNTHESIS_DECISION_RULES: &str = "REGLES DE DECISION (obligatoires) :
+1. STRATEGIE D'ABORD : chaque decision de la synthese respecte la STRATEGIE DE L'INVESTISSEUR. Si une recommandation par ligne la contredit (colonne strategie = derogation), dis-le et explique ton arbitrage.
+2. ENVELOPPE DU MOIS : les liquidites et le versement mensuel prevu par la strategie doivent etre investis. Classe les CANDIDATS (lignes detenues ET watchlist dont le signal permet l'achat : ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) par attractivite x conviction x adequation a la strategie, puis repartis l'enveloppe en ordres concrets (montant, prix limite) dans `allocation_enveloppe`. Si aucun candidat ne le justifie, garde le cash et justifie-le precisement dans `allocation_enveloppe.justification_cash` (pourquoi, et quel declencheur fera investir).
+3. PONDERATION : hierarchise par impact = poids de la ligne x conviction. Une petite ligne ne passe pas devant une ligne lourde sans raison explicite.
+4. Les signaux, poids, convictions, attractivites et operations recentes sont dans le CONTEXTE DE DECISION ci-dessus : ne dis jamais qu'ils te manquent.";
+
+/// A2 — schema of the structured envelope allocation (both prompts).
+pub(crate) const ALLOCATION_SCHEMA: &str = "allocation_enveloppe (objet JSON, OBLIGATOIRE si des liquidites sont disponibles) :
+  {\"enveloppe_eur\": 300.0, \"lignes\": [{\"ticker\": \"MC\", \"montant_eur\": 300.0, \"limit_price\": 512.0}], \"justification_cash\": \"\"}
+  - enveloppe_eur : montant a investir ce mois-ci selon la strategie (versement mensuel prevu, plafonne par les liquidites).
+  - lignes : achats/renforcements chiffres sur des CANDIDATS (signal ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) ; la somme des montant_eur couvre l'enveloppe.
+  - justification_cash : obligatoire si la somme des lignes est inferieure a l'enveloppe (pourquoi garder le cash, quel declencheur).";
+
+/// Fraction of the envelope an allocation must cover unless the model
+/// justifies holding the rest in cash.
+const ALLOCATION_COVERAGE: f64 = 0.9;
+
+/// Minimum length of a `justification_cash`.
+const MIN_CASH_JUSTIFICATION_CHARS: usize = 40;
+
+fn known_cash(run_state: &Value) -> Option<f64> {
+    let portfolio = run_state.get("portfolio")?;
+    let known = portfolio.get("liquidites_known").and_then(|v| v.as_bool()).unwrap_or(false);
+    known.then(|| portfolio.get("liquidites").and_then(|v| v.as_f64()).unwrap_or(0.0))
+}
+
+fn recommendation_for<'a>(recs: &'a [Value], ticker: &str) -> Option<&'a Value> {
+    recs.iter().find(|r| text(r.get("ticker")).eq_ignore_ascii_case(ticker))
+}
+
+/// A2 — issues of the `allocation_enveloppe` the model sent to
+/// `validate_synthesis`. Enforced only when the cash is known and positive:
+/// the envelope must be allocated to buy-allowing candidates (with limit
+/// prices) or the shortfall justified.
+pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&Value>) -> Vec<String> {
+    let Some(cash) = known_cash(run_state).filter(|c| *c > 0.0) else {
+        return Vec::new();
+    };
+    let Some(allocation) = allocation.filter(|a| a.is_object()) else {
+        return vec!["allocation_enveloppe_missing".to_string()];
+    };
+    let mut issues = Vec::new();
+    let envelope = allocation.get("enveloppe_eur").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+    if !(0.0..=cash + 1.0).contains(&envelope) {
+        issues.push("allocation_enveloppe_amount_invalid".to_string());
+    }
+    let recs = run_state
+        .get("pending_recommandations")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut allocated = 0.0;
+    for line in allocation.get("lignes").and_then(|v| v.as_array()).into_iter().flatten() {
+        let ticker = text(line.get("ticker")).to_ascii_uppercase();
+        let amount = line.get("montant_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let limit = line.get("limit_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let signal = recommendation_for(&recs, &ticker)
+            .map(|r| crate::llm_prompts::signal_key(text(r.get("signal"))))
+            .unwrap_or_default();
+        if !BUY_SIGNALS.contains(&signal.as_str()) {
+            issues.push(format!("allocation_{ticker}_signal_not_buy"));
+        }
+        if amount <= 0.0 || limit <= 0.0 {
+            issues.push(format!("allocation_{ticker}_amount_or_limit_missing"));
+        }
+        allocated += amount.max(0.0);
+    }
+    if allocated > cash + 1.0 {
+        issues.push("allocation_exceeds_cash".to_string());
+    }
+    let justified =
+        text(allocation.get("justification_cash")).chars().count() >= MIN_CASH_JUSTIFICATION_CHARS;
+    if envelope > 0.0 && allocated < envelope * ALLOCATION_COVERAGE && !justified {
+        issues.push("allocation_enveloppe_not_allocated_nor_justified".to_string());
+    }
+    if envelope == 0.0 && !justified {
+        issues.push("allocation_enveloppe_not_allocated_nor_justified".to_string());
+    }
+    issues
+}
+
+fn fmt_eur(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.0}€")).unwrap_or_else(|| "—".to_string())
+}
+
+fn rec_cell(rec: Option<&Value>, key: &str) -> String {
+    let value = rec.map(|r| text(r.get(key))).unwrap_or("");
+    if value.is_empty() { "—".to_string() } else { value.to_string() }
+}
+
+fn attractiveness_cell(rec: Option<&Value>) -> String {
+    rec.and_then(|r| r.get("attractivite_nouvel_euro"))
+        .and_then(|v| v.as_f64())
+        .map(|s| format!("{s:.0}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Key level of a line: the price named in its `action_recommandee`.
+fn key_level(rec: Option<&Value>) -> String {
+    let level = rec.and_then(|r| {
+        crate::llm_post_processing::extract_price_from_rationale(text(r.get("action_recommandee")))
+    });
+    level.map(|p| format!("{p}€")).unwrap_or_else(|| "—".to_string())
+}
+
+fn strategy_cell(rec: Option<&Value>) -> &'static str {
+    match rec.map(|r| text(r.get("strategie_conformite")).to_ascii_lowercase()) {
+        Some(v) if v == "derogation" => " | strategie: derogation",
+        _ => "",
+    }
+}
+
+/// Recent operations of the analysed account (Finary transactions), newest
+/// first, fees excluded.
+fn recent_account_operations(run_state: &Value) -> Vec<String> {
+    let account = text(run_state.get("account")).to_lowercase();
+    let mut rows: Vec<(String, String)> = run_state
+        .get("transactions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|tx| {
+            let tx_account = tx
+                .get("account")
+                .and_then(|a| a.get("display_name").or_else(|| a.get("name")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            (account.is_empty() || tx_account.contains(&account))
+                && text(tx.get("transaction_type")) != "market_fee"
+        })
+        .map(|tx| {
+            let date = text(tx.get("display_date").or_else(|| tx.get("date"))).chars().take(10).collect::<String>();
+            let value = tx.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let name: String = text(tx.get("name")).chars().take(48).collect();
+            (date.clone(), format!("- {date} | {:+.0}€ | {name}", value))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.into_iter().take(MAX_OPERATIONS).map(|(_, line)| line).collect()
+}
+
+/// A2/Bug 2 — the compact decision context both synthesis prompts carry:
+/// portfolio + cash, the investor's strategy verbatim, one row per held line
+/// (weight-sorted: weight, signal, conviction, attractiveness, P&L, key
+/// level), the watchlist verdicts, and the account's recent operations.
+pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
+    let portfolio = run_state.get("portfolio").cloned().unwrap_or_else(|| json!({}));
+    let recs = run_state
+        .get("pending_recommandations")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut rows = positions(run_state);
+    let total = positions_value(&rows);
+    let value_of = |p: &Value| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    rows.sort_by(|a, b| value_of(b).total_cmp(&value_of(a)));
+
+    let strategy = text(run_state.get("agent_guidelines"));
+    let mut out = vec![
+        "=== CONTEXTE DE DECISION ===".to_string(),
+        format!(
+            "PORTEFEUILLE: valeur {} | plus-value {} | liquidites {}",
+            fmt_eur(portfolio.get("valeur_totale").and_then(|v| v.as_f64())),
+            fmt_eur(portfolio.get("plus_value_totale").and_then(|v| v.as_f64())),
+            render_cash_for_prompt(&portfolio),
+        ),
+        format!(
+            "STRATEGIE DE L'INVESTISSEUR (a respecter): {}",
+            if strategy.is_empty() { "non renseignee" } else { strategy }
+        ),
+        String::new(),
+        "LIGNES DETENUES (poids decroissant) — ticker | poids | signal | conviction | attractivite nouvel euro | PV | niveau cle".to_string(),
+    ];
+    for p in &rows {
+        let ticker = text(p.get("ticker")).to_ascii_uppercase();
+        let rec = recs.iter().find(|r| {
+            text(r.get("ticker")).eq_ignore_ascii_case(&ticker)
+                && text(r.get("type")) != "watchlist"
+        });
+        let weight = crate::native_collection_helpers::compute_weight_pct(value_of(p), total);
+        let pnl = p
+            .get("plus_moins_value_pct")
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:+.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        out.push(format!(
+            "- {ticker} | {weight:.1}% | {} | {} | {} | {pnl} | {}{}",
+            rec_cell(rec, "signal"),
+            rec_cell(rec, "conviction"),
+            attractiveness_cell(rec),
+            key_level(rec),
+            strategy_cell(rec),
+        ));
+    }
+    let watchlist: Vec<&Value> = recs.iter().filter(|r| text(r.get("type")) == "watchlist").collect();
+    if !watchlist.is_empty() {
+        out.push(String::new());
+        out.push("WATCHLIST (non detenue) — ticker | verdict | conviction | attractivite nouvel euro | niveau cle".to_string());
+        for rec in watchlist {
+            out.push(format!(
+                "- {} | {} | {} | {} | {}",
+                text(rec.get("ticker")).to_ascii_uppercase(),
+                rec_cell(Some(rec), "signal"),
+                rec_cell(Some(rec), "conviction"),
+                attractiveness_cell(Some(rec)),
+                key_level(Some(rec)),
+            ));
+        }
+    }
+    let operations = recent_account_operations(run_state);
+    out.push(String::new());
+    if operations.is_empty() {
+        out.push("OPERATIONS RECENTES DU COMPTE: aucune operation disponible".to_string());
+    } else {
+        out.push("OPERATIONS RECENTES DU COMPTE (+ = encaissement, - = decaissement):".to_string());
+        out.extend(operations);
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_state() -> Value {
+        json!({
+            "account": "PEA Demo",
+            "agent_guidelines": "Investir environ 250 euros par mois, orientation revenus.",
+            "portfolio": {
+                "valeur_totale": 10000.0, "plus_value_totale": 500.0,
+                "liquidites": 2000.0, "liquidites_known": true,
+                "positions": [
+                    { "ticker": "SML", "valeur_actuelle": 200.0, "plus_moins_value_pct": -12.5 },
+                    { "ticker": "BIG", "valeur_actuelle": 7800.0, "plus_moins_value_pct": 8.0 },
+                ],
+            },
+            "pending_recommandations": [
+                { "ticker": "BIG", "type": "position", "signal": "RENFORCEMENT", "conviction": "forte",
+                  "attractivite_nouvel_euro": 80, "action_recommandee": "Renforcer de 2 titres a 41,50 EUR." },
+                { "ticker": "SML", "type": "position", "signal": "VENTE", "conviction": "faible",
+                  "strategie_conformite": "derogation", "action_recommandee": "Vendre tout." },
+                { "ticker": "WWW", "type": "watchlist", "signal": "ENTRER", "conviction": "moderee",
+                  "attractivite_nouvel_euro": 65 },
+            ],
+            "transactions": [
+                { "account": {"name": "PEA Demo"}, "display_date": "2026-01-10", "value": -250.0,
+                  "name": "ACHAT COMPTANT - BIG", "transaction_type": "market_order" },
+                { "account": {"name": "PEA Demo"}, "display_date": "2026-01-10", "value": -1.0,
+                  "name": "FRAIS", "transaction_type": "market_fee" },
+                { "account": {"name": "Autre compte"}, "display_date": "2026-01-11", "value": 99.0,
+                  "name": "AUTRE", "transaction_type": "market_order" },
+            ],
+        })
+    }
+
+    #[test]
+    fn decision_context_carries_weights_signals_strategy_cash_and_history() {
+        let ctx = build_synthesis_decision_context(&run_state());
+        assert!(ctx.contains("Investir environ 250 euros par mois"), "{ctx}");
+        assert!(ctx.contains("2000€"), "cash rendered: {ctx}");
+        let big = ctx.find("- BIG | 97.5% | RENFORCEMENT | forte | 80 | +8.0% | 41.5€").expect(&ctx);
+        let sml = ctx.find("- SML | 2.5% | VENTE | faible | — | -12.5% | — | strategie: derogation").expect(&ctx);
+        assert!(big < sml, "rows sorted by weight");
+        assert!(ctx.contains("- WWW | ENTRER | moderee | 65 | —"), "{ctx}");
+        assert!(ctx.contains("ACHAT COMPTANT - BIG"), "account operations: {ctx}");
+        assert!(!ctx.contains("FRAIS") && !ctx.contains("AUTRE"), "fees and other accounts excluded");
+    }
+
+    #[test]
+    fn envelope_allocation_enforced_when_cash_available() {
+        let rs = run_state();
+        assert_eq!(envelope_allocation_issues(&rs, None), vec!["allocation_enveloppe_missing"]);
+        let ok = json!({"enveloppe_eur": 250.0, "lignes": [
+            {"ticker": "BIG", "montant_eur": 150.0, "limit_price": 41.5},
+            {"ticker": "WWW", "montant_eur": 100.0, "limit_price": 12.0}]});
+        assert!(envelope_allocation_issues(&rs, Some(&ok)).is_empty());
+        let wrong_target = json!({"enveloppe_eur": 250.0, "lignes": [
+            {"ticker": "SML", "montant_eur": 250.0, "limit_price": 1.0}]});
+        assert!(envelope_allocation_issues(&rs, Some(&wrong_target))
+            .contains(&"allocation_SML_signal_not_buy".to_string()));
+        let unallocated = json!({"enveloppe_eur": 250.0, "lignes": []});
+        assert_eq!(
+            envelope_allocation_issues(&rs, Some(&unallocated)),
+            vec!["allocation_enveloppe_not_allocated_nor_justified"]
+        );
+        let justified = json!({"enveloppe_eur": 250.0, "lignes": [],
+            "justification_cash": "Aucun candidat sous son prix d'entree ; investir des que BIG repasse sous 40 EUR."});
+        assert!(envelope_allocation_issues(&rs, Some(&justified)).is_empty());
+        let mut unknown_cash = run_state();
+        unknown_cash["portfolio"]["liquidites_known"] = json!(false);
+        assert!(envelope_allocation_issues(&unknown_cash, None).is_empty(), "no check on unknown cash");
+    }
+
+    #[test]
+    fn disposal_needs_strategy_conformity_when_guidelines_exist() {
+        let sell = json!({"signal": "VENTE"});
+        assert_eq!(strategy_conformity_issue(&sell, true).as_deref(), Some("strategie_conformite_missing"));
+        assert_eq!(strategy_conformity_issue(&sell, false), None, "no guidelines → nothing to conform to");
+        let derog = json!({"signal": "ALLEGEMENT", "strategie_conformite": "derogation", "strategie_justification": "court"});
+        assert_eq!(strategy_conformity_issue(&derog, true).as_deref(), Some("strategie_derogation_unjustified"));
+        let justified = json!({"signal": "ALLEGEMENT", "strategie_conformite": "derogation",
+            "strategie_justification": "These cassee : la societe a perdu son unique client."});
+        assert_eq!(strategy_conformity_issue(&justified, true), None);
+        assert_eq!(strategy_conformity_issue(&json!({"signal": "CONSERVER"}), true), None);
+    }
+
+    #[test]
+    fn attractiveness_range_is_validated() {
+        assert_eq!(attractiveness_issues(&json!({"attractivite_nouvel_euro": 70})), (None, None));
+        assert_eq!(attractiveness_issues(&json!({})).1.as_deref(), Some("attractivite_missing"));
+        assert_eq!(
+            attractiveness_issues(&json!({"attractivite_nouvel_euro": 140})).0.as_deref(),
+            Some("invalid_attractivite_nouvel_euro")
+        );
+    }
+
+    #[test]
+    fn line_portfolio_context_gives_strategy_cash_and_weight() {
+        let ctx = line_portfolio_context(&run_state(), "sml");
+        assert_eq!(ctx["poids_ligne_pct"], json!(2.5));
+        assert_eq!(ctx["liquidites"], "2000€");
+        let rendered = render_line_portfolio_context(Some(&ctx));
+        assert!(rendered.contains("Investir environ 250 euros par mois"), "{rendered}");
+        assert!(rendered.contains("2.5% du portefeuille"), "{rendered}");
+        let watch = line_portfolio_context(&run_state(), "WWW");
+        assert!(render_line_portfolio_context(Some(&watch)).contains("non detenue"));
+    }
+}

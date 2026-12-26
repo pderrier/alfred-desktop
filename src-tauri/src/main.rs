@@ -84,6 +84,7 @@ mod siwc;
 mod slot_gate;
 mod storage;
 mod storage_cleanup;
+mod strategy_context;
 mod updater;
 #[cfg(test)]
 mod test_http;

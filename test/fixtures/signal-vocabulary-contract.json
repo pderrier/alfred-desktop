@@ -1,0 +1,38 @@
+{
+  "_doc": "Rust<->JS contract for the signal vocabulary. Read by src-tauri/src/llm_prompts.rs tests (include_str!) and test/signal-vocabulary-contract.test.js. stance: 1 = exit ... 7 = strong buy (llm_prompts::signal_stance).",
+  "stance": {
+    "VENTE": 1,
+    "ECARTER": 1,
+    "ALLEGEMENT": 2,
+    "SURVEILLANCE": 3,
+    "SURVEILLER": 3,
+    "CONSERVER": 4,
+    "RENFORCEMENT": 5,
+    "ACHAT_SUR_REPLI": 5,
+    "ACHAT": 6,
+    "ENTRER": 6,
+    "ACHAT_FORT": 7
+  },
+  "normalization": [
+    { "raw": "CONSERVER", "watchlist": false, "canonical": "CONSERVER" },
+    { "raw": "surveiller", "watchlist": false, "canonical": "SURVEILLANCE" },
+    { "raw": "SURVEILLANCE", "watchlist": true, "canonical": "SURVEILLER" },
+    { "raw": "Allègement", "watchlist": false, "canonical": "ALLEGEMENT" },
+    { "raw": "achat fort", "watchlist": false, "canonical": "ACHAT_FORT" },
+    { "raw": "ALLEGER", "watchlist": false, "canonical": "ALLEGEMENT" },
+    { "raw": "Écarter", "watchlist": true, "canonical": "ECARTER" },
+    { "raw": "achat-sur-repli", "watchlist": true, "canonical": "ACHAT_SUR_REPLI" },
+    { "raw": "ENTRER", "watchlist": false, "canonical": null },
+    { "raw": "VENTE", "watchlist": true, "canonical": null },
+    { "raw": "BOGUS", "watchlist": false, "canonical": null }
+  ],
+  "diff": [
+    { "prev": "SURVEILLANCE", "curr": "SURVEILLER", "direction": null },
+    { "prev": "surveillance", "curr": "SURVEILLANCE", "direction": null },
+    { "prev": "CONSERVER", "curr": "SURVEILLANCE", "direction": "downgrade" },
+    { "prev": "ALLEGEMENT", "curr": "RENFORCEMENT", "direction": "upgrade" },
+    { "prev": "SURVEILLER", "curr": "ENTRER", "direction": "upgrade" },
+    { "prev": "CONSERVER", "curr": "VENTE", "direction": "downgrade" },
+    { "prev": "", "curr": "CONSERVER", "direction": "changed" }
+  ]
+}

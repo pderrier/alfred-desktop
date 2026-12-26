@@ -117,7 +117,8 @@ threads.
 - `synthesis_llm`: tokens, `llm_calls`, `model`, and the outcome event
   (`synthesis_outcome`): `mode`, `path` (`normal` | `fallback` | `failed`),
   `detail` (`finalize_report`, `finalize_report_not_called`, `validated`,
-  `accepted_with_issues`, `llm_error`), `attempts`, `duration_ms`.
+  `synthesis_not_finalized` (native retries exhausted → degraded report),
+  `llm_error`), `attempts`, `duration_ms`.
 
 ### Fixed with this change
 

@@ -194,9 +194,17 @@ pub fn overlay_mcp_results(state: &mut serde_json::Value, content: &str) {
                     obj.insert("composed_payload".to_string(), cp.clone());
                 }
             }
+            crate::mcp_server::SECTOR_RESULT_TYPE => apply_sector_result(state, &entry),
             _ => {}
         }
     }
+}
+
+/// Apply a `sector` sidecar entry (P1-57) to `market[ticker].sector`.
+pub(crate) fn apply_sector_result(state: &mut serde_json::Value, entry: &serde_json::Value) {
+    let ticker = entry.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
+    let sector = entry.get("sector").and_then(|v| v.as_str()).unwrap_or("");
+    crate::mcp_server::apply_sector_to_market(state, ticker, sector);
 }
 
 /// While a run is going, a line announced done (`alfred://line-done`) is not

@@ -305,6 +305,12 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) -> McpMergeOutcome {
                 });
                 merged_count += 1;
             }
+            crate::mcp_server::SECTOR_RESULT_TYPE => {
+                let _ = crate::run_state_cache::patch(data_path, run_id, |state| {
+                    crate::run_state::apply_sector_result(state, &entry);
+                });
+                merged_count += 1;
+            }
             crate::mcp_server::FINALIZE_RESULT_TYPE => {
                 outcome.finalize_draft = entry.get("draft").cloned();
                 merged_count += 1;
@@ -2588,6 +2594,8 @@ juge chaque ligne par rapport a cette strategie et a l'argent disponible, pas is
 
 Regles :
 - Analyse CHAQUE ligne. Ne saute aucune.
+- N'appelle PAS check_coverage ni les outils de synthese : ce lot ne couvre que les lignes ci-dessus,
+  d'autres lots analysent les autres lignes en parallele. Ne re-analyse jamais une ligne hors de cette liste.
 - Toujours appeler validate_recommendation — ne presume pas que ton output est valide.
 - Sois concret sur les chiffres.
 - deep_news_memory_summary doit etre un narratif evolutif (ce qui change / ce qui persiste), pas une copie de deep_news_summary.
@@ -3761,6 +3769,31 @@ pub(crate) fn commit_synthesis_report(run_id: &str, data_dir: &str) -> Result<Op
 
 /// Native backend synthesis: LLM returns JSON, we validate (with retry) + finalize.
 fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
+    let progress = native_progress_callback(
+        std::path::Path::new(data_dir),
+        run_id,
+        crate::run_stats::SYNTHESIS_LINE,
+        "generating",
+    );
+    run_native_synthesis_with(run_id, data_dir, &|prompt: &str| {
+        crate::llm_backend::run_prompt_scoped(
+            prompt,
+            300_000,
+            Some(crate::llm_backend::forward_progress(&progress)),
+            crate::llm_backend::ToolScope::WebSearchOnly,
+        )
+    })
+}
+
+/// `run_native_synthesis` with the LLM call injected (tests drive the retry
+/// loop without a model). Every exit is explicit: a validated synthesis is
+/// committed, anything else — including an empty `synthese_marche` on the
+/// last attempt — ends in the visible degraded report, never a panic.
+pub(crate) fn run_native_synthesis_with(
+    run_id: &str,
+    data_dir: &str,
+    run_llm: &dyn Fn(&str) -> Result<Value>,
+) -> Result<Value> {
     crate::run_state_cache::flush_now(run_id);
     let run_state = crate::load_run_by_id_direct(run_id)?;
     let prompt = crate::llm_prompts::build_report_prompt(&run_state);
@@ -3771,12 +3804,6 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
     const MAX_RETRIES: u32 = 2;
     let mut last_issues: Vec<String> = Vec::new();
     let mut last_draft: Option<Value> = None;
-    let progress = native_progress_callback(
-        dd,
-        run_id,
-        crate::run_stats::SYNTHESIS_LINE,
-        "generating",
-    );
 
     for attempt in 0..=MAX_RETRIES {
         // Stop: no further LLM call (a correction attempt issued after the
@@ -3796,12 +3823,7 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
             )
         };
 
-        let result = crate::llm_backend::run_prompt_scoped(
-            &retry_prompt,
-            300_000,
-            Some(crate::llm_backend::forward_progress(&progress)),
-            crate::llm_backend::ToolScope::WebSearchOnly,
-        )?;
+        let result = run_llm(&retry_prompt)?;
 
         // Extract synthesis JSON
         let draft = if result.get("synthese_marche").is_some() {

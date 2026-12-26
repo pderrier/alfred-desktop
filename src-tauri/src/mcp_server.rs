@@ -209,6 +209,10 @@ fn append_progress(data_dir: &Path, run_id: &str, event: &Value) {
 /// desktop process composes and persists after the synthesis turn.
 pub(crate) const FINALIZE_RESULT_TYPE: &str = "finalize";
 
+/// Sidecar entry type carrying a line's sector slug (P1-57), applied to
+/// `run_state.market[ticker].sector` by the desktop merge.
+pub(crate) const SECTOR_RESULT_TYPE: &str = "sector";
+
 /// Append a result entry to the MCP results sidecar file.
 /// The main process merges these into the run state after each batch.
 fn append_mcp_result(data_dir: &Path, run_id: &str, result: &Value) {
@@ -258,6 +262,26 @@ fn load_run_state(data_dir: &Path, run_id: &str) -> Result<Value> {
     Ok(state)
 }
 
+/// Run state as the desktop (its single writer) has it: the run file on disk
+/// plus BOTH sidecar generations (`.merging` while a merge is in flight, then
+/// the live `.jsonl`) — the same overlay the desktop's own readers apply.
+/// Never this process' run-state cache: in codex mode the tools run in a
+/// long-lived `--mcp-server` child whose cached copy predates every merge the
+/// desktop did since, so coverage read from it called finished lines
+/// "missing" and line batches re-analysed them (run 01a2b270f2fd: 48 analyses
+/// for 36 lines).
+fn load_authoritative_run_state(data_dir: &Path, run_id: &str) -> Result<Value> {
+    let state_dir = data_dir.join("runtime-state");
+    let mut state = read_json(&state_dir.join(format!("{run_id}.json")))
+        .map_err(|e| anyhow!("run_not_found:{run_id}:{e}"))?;
+    let sidecar = crate::run_state::mcp_results_path(&state_dir, run_id);
+    for path in [sidecar.with_extension("merging"), sidecar] {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            crate::run_state::overlay_mcp_results(&mut state, &content);
+        }
+    }
+    Ok(state)
+}
 
 fn line_memory_path(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime-state").join("line-memory.json")
@@ -403,7 +427,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_coverage",
-            "description": "Check recommendation coverage: which lines are missing, duplicated, or unexpected.",
+            "description": "Synthesis only: check recommendation coverage of the whole run (missing, duplicated, unexpected lines). Not for line batches — other batches analyse the other lines in parallel.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -869,10 +893,18 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
     // tripping through the LLM. Additive parallel field per the snapshot UI
     // contract (`feedback_snapshot_ui_contract`): we never modify existing
     // market keys (price, pe_ratio, etc.), only insert a new `sector` key.
+    //
+    // Through the sidecar, like every MCP result: a `run_state_cache::patch`
+    // here dirtied the MCP child's own (stale) copy of the run, whose 2 s
+    // background flush then wrote that whole stale file over the desktop's
+    // merges. The desktop applies it at merge (`merge_mcp_results`).
     if !sector_slug.is_empty() {
-        let _ = crate::run_state_cache::patch(data_dir, &run_id, |rs| {
-            apply_sector_to_market(rs, &ticker, sector_slug);
-        });
+        append_mcp_result(data_dir, &run_id, &json!({
+            "type": SECTOR_RESULT_TYPE,
+            "ticker": ticker,
+            "sector": sector_slug,
+            "at": now_iso(),
+        }));
     }
 
     // Line memory (cross-run) — schema: { "by_ticker": { "AAPL": {...} } }.
@@ -1599,7 +1631,7 @@ fn tool_check_coverage(data_dir: &Path, params: &Value) -> Result<Value> {
         "progress": "checking coverage\u{2026}",
     }));
 
-    let run_state = load_run_state(data_dir, &run_id)?;
+    let run_state = load_authoritative_run_state(data_dir, &run_id)?;
 
     // Expected set + missing gap come from the single source of truth in
     // `report.rs` so the synthesis-turn re-analysis loop and this tool agree

@@ -40,6 +40,32 @@ rationale price only feeds the amount estimate). Auto-derived actions
 (backfill + order type follows the price → LIMIT when a limit price exists) and
 only fill free slots up to `MAX_IMMEDIATE_ACTIONS` (5).
 
+### 1b. Coverage and sector in the MCP child (same root)
+
+The codex `--mcp-server` child is long-lived (pooled app-servers) and its
+`run_state_cache` copy of the run predates every merge the desktop does.
+- `check_coverage` read that copy → lines already merged looked missing and
+  line batches re-analysed them (run 01a2b270f2fd: 48 analyses for 36 lines).
+  It now uses `mcp_server::load_authoritative_run_state` (run file +
+  `.merging` + live sidecar via `run_state::overlay_mcp_results`). The batch
+  prompt forbids `check_coverage`/synthesis tools; the tool description says
+  "synthesis only".
+- `get_line_data` patched the sector (P1-57) into that copy, dirtying it, so
+  the child's background flush wrote the whole stale run over the desktop's
+  file. The sector now rides the sidecar (`{"type":"sector"}`), applied by
+  `merge_mcp_results` and `overlay_mcp_results` (`run_state::apply_sector_result`).
+  The child no longer writes the run file at all.
+- Still reading the child cache (stale-but-read-only): `get_run_context`,
+  `get_line_data`, `validate_recommendation` (line_done counter, guidelines).
+
+### 1c. Native synthesis never panics
+
+v0.5.2 `run_native_synthesis` `continue`d on an empty `synthese_marche` even on
+the last attempt, falling into `unreachable!` (app panic). The loop now always
+exits explicitly: validated → commit; retries exhausted (empty or invalid) →
+`compose_degraded_synthesis`. The LLM call is injected
+(`run_native_synthesis_with`) so tests drive the loop without a model.
+
 ## 2. Decision context (synthesis input) — `strategy_context.rs`
 
 `build_synthesis_decision_context(run_state)` is injected verbatim in BOTH the

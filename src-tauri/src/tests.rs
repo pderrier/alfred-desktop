@@ -54,7 +54,7 @@ use crate::storage::read_json_file;
             return Ok(json!({"ok": true, "mock": true}));
         }
 
-        let is_synthesis = prompt.contains("synthese globale") || prompt.contains("check_coverage");
+        let is_synthesis = prompt.contains("synthese globale");
 
         if is_synthesis {
             // Synthesis mock: call persist_retry_global_synthesis directly
@@ -192,7 +192,7 @@ use crate::storage::read_json_file;
             return Ok(json!({"ok": true, "mock": true}));
         }
 
-        let is_synthesis = prompt.contains("synthese globale") || prompt.contains("check_coverage");
+        let is_synthesis = prompt.contains("synthese globale");
         if is_synthesis {
             let run_state = crate::load_run_by_id_direct(&run_id)?;
             let reco_count = run_state.get("pending_recommandations")
@@ -1610,6 +1610,90 @@ use crate::storage::read_json_file;
         assert_eq!(result["ok"], false, "{result}");
         let issues = result["issues"].to_string();
         assert!(issues.contains("price_limit_forbidden_for_market"), "{issues}");
+    }
+
+    /// Run 01a2b270f2fd: 48 analyses for 36 lines. The `--mcp-server` child
+    /// kept a stale cached copy of the run; `check_coverage` read it and called
+    /// lines the desktop had already merged "missing". Coverage must read the
+    /// run file + both sidecar generations, never the child's cache.
+    #[test]
+    fn check_coverage_reads_merged_state_not_stale_process_cache() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, run_id) = seed_coverage_run_state("stale_child", &["MC", "AI", "CAP"], &[]);
+        let state_dir = base_dir.join("runtime-state");
+
+        // The child loads the run once, before any line is merged (stale copy).
+        crate::run_state_cache::load(&base_dir, &run_id).expect("child cache");
+
+        // Desktop merges MC into the run file; AI sits in a sidecar being
+        // merged (`.merging`); CAP is still in the live sidecar.
+        let path = state_dir.join(format!("{run_id}.json"));
+        let mut state = read_json_file(&path).expect("run");
+        state["pending_recommandations"] = json!([{ "line_id": "position:MC", "ticker": "MC", "type": "position" }]);
+        fs::write(&path, serde_json::to_string(&state).unwrap()).expect("merged run");
+        let sidecar = crate::run_state::mcp_results_path(&state_dir, &run_id);
+        let rec_line = |t: &str| json!({
+            "type": "recommendation", "line_id": format!("position:{t}"),
+            "recommendation": { "line_id": format!("position:{t}"), "ticker": t, "type": "position" },
+        }).to_string() + "\n";
+        fs::write(sidecar.with_extension("merging"), rec_line("AI")).expect("merging sidecar");
+        fs::write(&sidecar, rec_line("CAP")).expect("live sidecar");
+
+        let coverage = crate::mcp_server::dispatch_tool_direct(&base_dir, "check_coverage", &json!({"run_id": run_id}));
+        crate::run_state_cache::reset_cache();
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(coverage["missing"], json!([]), "{coverage}");
+        assert_eq!(coverage["covered_count"], 3, "{coverage}");
+    }
+
+    /// The child's sector write (P1-57) goes through the sidecar: it never
+    /// dirties the child's cache (whose flush overwrote the desktop's run
+    /// file), and the desktop merge / live overlay apply it.
+    #[test]
+    fn sector_result_rides_the_sidecar_and_overlays() {
+        let mut state = json!({ "market": { "MC": { "price": 1.0 } } });
+        let entry = json!({ "type": crate::mcp_server::SECTOR_RESULT_TYPE, "ticker": "MC", "sector": "luxury" });
+        crate::run_state::overlay_mcp_results(&mut state, &(entry.to_string() + "\n"));
+        assert_eq!(state["market"]["MC"]["sector"], "luxury");
+        assert_eq!(state["market"]["MC"]["price"], 1.0, "existing market keys untouched");
+    }
+
+    /// v0.5.2 `run_native_synthesis`: an empty `synthese_marche` on the LAST
+    /// attempt `continue`d into `unreachable!` and panicked the app. It must
+    /// end in the visible degraded report instead.
+    #[test]
+    fn native_synthesis_empty_on_every_attempt_degrades_instead_of_panicking() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, run_id) = seed_synthesis_run("native_empty");
+        let calls = AtomicUsize::new(0);
+        let result = crate::native_mcp_analysis::run_native_synthesis_with(
+            &run_id,
+            base_dir.to_str().unwrap(),
+            &|_prompt: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "synthese_marche": "" }))
+            },
+        )
+        .expect("degraded report, not an error or a panic");
+        crate::run_state_cache::flush_to_disk();
+        let persisted = read_json_file(&base_dir.join("runtime-state").join(format!("{run_id}.json")))
+            .expect("run file");
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "first attempt + 2 retries");
+        assert_eq!(result["orchestration_status"], "completed_degraded", "{result}");
+        assert_eq!(result["degraded_reason"], "synthesis_not_finalized");
+        assert_eq!(persisted["orchestration"]["status"], "completed_degraded");
+        assert!(
+            persisted["composed_payload"]["synthese_marche"]
+                .as_str()
+                .unwrap()
+                .starts_with("Synthese globale non finalisee"),
+            "explicit placeholder, never presented as a real synthesis"
+        );
     }
     // ── Coverage-reprise: synthesis-turn targeted re-analysis (bug
     // 019e9455124c — run finalized `completed` with 5/34 lines uncovered).

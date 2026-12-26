@@ -1150,14 +1150,17 @@ use crate::storage::read_json_file;
     /// End-to-end: drive `validate_recommendation` across a simulated batch-merge
     /// boundary (sidecar renamed away, recos folded into run_state) and assert the
     /// emitted `line_done.completed` keeps climbing instead of resetting to 1.
-    #[test]
-    fn native_line_done_completed_does_not_reset_across_batch_merge() {
-        let _guard = env_lock();
-        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+    /// Seed an `analyzing_lines` run whose portfolio holds `tickers` (as
+    /// positions) under a fresh temp `ALFRED_STATE_DIR`. Returns
+    /// `(base_dir, state_dir, data_dir, run_id)`; the caller removes
+    /// `base_dir` and holds `env_lock` + `EnvCleanup`.
+    fn seed_validation_run(
+        prefix: &str,
+        tickers: &[&str],
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, String) {
         crate::run_state_cache::reset_cache();
-
         let base_dir = std::env::temp_dir().join(format!(
-            "alfred-progress-{}-{}",
+            "alfred-{prefix}-{}-{}",
             std::process::id(),
             now_epoch_ms()
         ));
@@ -1165,11 +1168,8 @@ use crate::storage::read_json_file;
         fs::create_dir_all(&state_dir).expect("state dir");
         std::env::set_var("ALFRED_STATE_DIR", state_dir.as_os_str());
 
-        let run_id = format!("prog_{}", now_epoch_ms());
+        let run_id = format!("{prefix}_{}", now_epoch_ms());
         let data_dir = state_dir.parent().expect("data dir").to_path_buf();
-        let tickers = ["MC", "AI", "CAP"];
-
-        // 3-position portfolio → total must read 3 throughout.
         let positions: Vec<serde_json::Value> = tickers
             .iter()
             .map(|t| json!({ "ticker": t, "nom": format!("{t} SA"), "type": "position" }))
@@ -1185,26 +1185,169 @@ use crate::storage::read_json_file;
             .expect("serialize"),
         )
         .expect("write run state");
+        (base_dir, state_dir, data_dir, run_id)
+    }
 
-        // Build a recommendation that passes validation (no hard issues).
-        let rec = |ticker: &str| {
-            json!({
-                "line_id": format!("position:{ticker}"),
-                "ticker": ticker,
-                "type": "position",
-                "signal": "CONSERVER",
-                "conviction": "moderee",
-                "synthese": format!(
-                    "{ticker}: conserver la ligne avec discipline active, suivi du \
-                     risque et lecture fondamentale suffisamment detaillee pour valider."
-                ),
-                "analyse_technique": "Momentum stable.",
-                "analyse_fondamentale": "Qualite robuste.",
-                "analyse_sentiment": "Neutre.",
-                "raisons_principales": ["Qualite", "Execution"],
-                "action_recommandee": "Conserver",
-            })
+    /// A position recommendation that passes the quality validation (no hard issues).
+    fn valid_position_rec(ticker: &str) -> serde_json::Value {
+        json!({
+            "line_id": format!("position:{ticker}"),
+            "ticker": ticker,
+            "type": "position",
+            "signal": "CONSERVER",
+            "conviction": "moderee",
+            "synthese": format!(
+                "{ticker}: conserver la ligne avec discipline active, suivi du \
+                 risque et lecture fondamentale suffisamment detaillee pour valider."
+            ),
+            "analyse_technique": "Momentum stable.",
+            "analyse_fondamentale": "Qualite robuste.",
+            "analyse_sentiment": "Neutre.",
+            "raisons_principales": ["Qualite", "Execution"],
+            "action_recommandee": "Conserver",
+        })
+    }
+
+    /// Record that the model received `ticker`'s data in `run_id` — the exact
+    /// fact `tool_get_line_data` writes (without its network enrichment).
+    fn record_line_loaded(data_dir: &std::path::Path, run_id: &str, ticker: &str) {
+        crate::line_provenance::record_received(data_dir, run_id, ticker, &json!({}));
+    }
+
+    fn validate_rec(data_dir: &std::path::Path, run_id: &str, rec: &serde_json::Value) -> serde_json::Value {
+        crate::mcp_server::dispatch_tool_direct(
+            data_dir,
+            "validate_recommendation",
+            &json!({ "run_id": run_id, "recommendation": serde_json::to_string(rec).unwrap() }),
+        )
+    }
+
+    fn sidecar_events(state_dir: &std::path::Path, file: &str) -> Vec<serde_json::Value> {
+        fs::read_to_string(state_dir.join(file))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    /// Codex run of 2026-12-26: a codex batch where the model never called
+    /// `get_line_data` for a line and wrote its recommendation from web search
+    /// alone. `validate_recommendation` must refuse that line (per ticker —
+    /// the batch neighbour whose data WAS loaded is accepted) and tell the
+    /// model exactly which call to make.
+    #[test]
+    fn validate_recommendation_rejects_line_whose_data_was_never_loaded() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, state_dir, data_dir, run_id) = seed_validation_run("unloaded", &["MC", "AI"]);
+        record_line_loaded(&data_dir, &run_id, "MC");
+
+        let rejected = validate_rec(&data_dir, &run_id, &valid_position_rec("AI"));
+        let accepted = validate_rec(&data_dir, &run_id, &valid_position_rec("MC"));
+        let results = sidecar_events(&state_dir, &format!("{run_id}_mcp_results.jsonl"));
+
+        std::env::remove_var("ALFRED_STATE_DIR");
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(rejected["ok"], json!(false), "unloaded line must be refused: {rejected}");
+        assert_eq!(rejected["stored"], json!(false));
+        assert_eq!(rejected["issues"], json!(["line_data_not_loaded"]));
+        let action = rejected["required_action"].as_str().unwrap_or_default();
+        assert!(
+            action.contains(&format!("get_line_data(run_id=\"{run_id}\", line_id=\"position:AI\")")),
+            "the rejection names the exact call to make: {action}"
+        );
+        assert_eq!(accepted["ok"], json!(true), "loaded neighbour is accepted: {accepted}");
+        let stored: Vec<&str> = results.iter().filter_map(|e| e["line_id"].as_str()).collect();
+        assert_eq!(stored, vec!["position:MC"], "only the loaded line is persisted");
+        assert_eq!(
+            results[0]["recommendation"]["line_provenance"]["context_loaded"],
+            json!(true),
+            "a validated recommendation always carries loaded provenance"
+        );
+    }
+
+    /// The refusal is never turned into an acceptance by retrying (unlike
+    /// quality issues, which are accepted with warnings after the retry cap):
+    /// once the cap is passed the line is marked failed with a visible error
+    /// and the model is told so. Loading the data afterwards still heals it.
+    #[test]
+    fn validate_recommendation_unloaded_line_fails_visibly_after_retry_cap() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, state_dir, data_dir, run_id) = seed_validation_run("unloadcap", &["AI"]);
+        let rec = valid_position_rec("AI");
+
+        let attempts: Vec<serde_json::Value> = (0..4).map(|_| validate_rec(&data_dir, &run_id, &rec)).collect();
+        let stored_before_load = sidecar_events(&state_dir, &format!("{run_id}_mcp_results.jsonl")).len();
+        let failed_events: Vec<serde_json::Value> = sidecar_events(&state_dir, &format!("{run_id}_mcp_progress.jsonl"))
+            .into_iter()
+            .filter(|e| e["type"] == json!("line_progress") && e["status"] == json!("failed"))
+            .collect();
+        record_line_loaded(&data_dir, &run_id, "AI");
+        let healed = validate_rec(&data_dir, &run_id, &rec);
+
+        std::env::remove_var("ALFRED_STATE_DIR");
+        let _ = fs::remove_dir_all(&base_dir);
+
+        for (i, a) in attempts.iter().enumerate() {
+            assert_eq!(a["stored"], json!(false), "attempt {i} must not store: {a}");
+        }
+        // MAX_VALIDATION_RETRIES = 2: attempts 1-2 are retries, 3+ are past the cap.
+        assert_eq!(attempts[0]["final"], json!(false), "within the retry budget");
+        assert_eq!(attempts[1]["final"], json!(false), "within the retry budget");
+        assert_eq!(attempts[2]["final"], json!(true), "past the cap the line is declared failed");
+        assert_eq!(attempts[3]["final"], json!(true), "and stays failed");
+        assert_eq!(stored_before_load, 0, "nothing persisted for an unloaded line");
+        assert!(!failed_events.is_empty(), "a visible line failure is emitted");
+        assert_eq!(failed_events[0]["ticker"], json!("AI"));
+        assert!(
+            failed_events[0]["error"].as_str().unwrap_or_default().starts_with("line_data_not_loaded"),
+            "the failure carries the error code: {}",
+            failed_events[0]
+        );
+        assert_eq!(healed["ok"], json!(true), "loading the data heals the line: {healed}");
+    }
+
+    /// The tool refuses a call that does not name a line of the run (the batch
+    /// prompt used to document a `ticker` argument the schema does not have:
+    /// the call silently returned an empty payload and recorded nothing).
+    #[test]
+    fn get_line_data_refuses_missing_or_unknown_line_id() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, state_dir, data_dir, run_id) = seed_validation_run("badline", &["MC"]);
+
+        let get = |args: serde_json::Value| {
+            crate::mcp_server::dispatch_tool_direct(&data_dir, "get_line_data", &args)
         };
+        let no_line_id = get(json!({ "run_id": run_id, "ticker": "MC" }));
+        let unknown = get(json!({ "run_id": run_id, "line_id": "position:ZZZ" }));
+        let provenance = sidecar_events(&state_dir, &crate::line_provenance::sidecar_file_name(&run_id));
+
+        std::env::remove_var("ALFRED_STATE_DIR");
+        let _ = fs::remove_dir_all(&base_dir);
+
+        let err = no_line_id["error"].as_str().unwrap_or_default();
+        assert!(err.starts_with("missing_line_id"), "missing line_id is an error: {no_line_id}");
+        assert!(err.contains("position:MC"), "the error lists the run's line ids: {err}");
+        let err = unknown["error"].as_str().unwrap_or_default();
+        assert!(err.starts_with("unknown_line_id"), "unknown line is an error: {unknown}");
+        assert!(provenance.is_empty(), "a refused call records no received data");
+    }
+
+    #[test]
+    fn native_line_done_completed_does_not_reset_across_batch_merge() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let tickers = ["MC", "AI", "CAP"];
+        // 3-position portfolio → total must read 3 throughout.
+        let (base_dir, state_dir, data_dir, run_id) = seed_validation_run("prog", &tickers);
+        let rec = valid_position_rec;
+        // Every line's data was loaded by the model (validate gate).
+        for t in tickers {
+            record_line_loaded(&data_dir, &run_id, t);
+        }
 
         // Read the LAST `line_done.completed` from the progress sidecar.
         let last_completed = |run_id: &str| -> u64 {

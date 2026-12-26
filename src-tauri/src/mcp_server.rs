@@ -761,10 +761,25 @@ fn truncate_activity_name(s: &str, max: usize) -> String {
     if s.len() <= max { s.to_string() } else { format!("{}…", &s[..max]) }
 }
 
+/// The run's line ids, for tool errors that must tell the model which lines exist.
+fn run_line_ids(run_state: &Value) -> String {
+    crate::report::derive_expected_line_ids(run_state).join(", ")
+}
+
 fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
     let run_id = as_text(params.get("run_id"));
     let line_id = as_text(params.get("line_id"));
     let run_state = load_run_state(data_dir, &run_id)?;
+
+    // A call that does not name a line must fail loudly: an empty payload
+    // reads to the model as "no data for this line" and it falls back to web
+    // search (codex run of 2026-12-26 — the call had `ticker=` instead of `line_id=`).
+    if line_id.trim().is_empty() {
+        return Err(anyhow!(
+            "missing_line_id: get_line_data needs line_id=\"type:TICKER\" — one of {}",
+            run_line_ids(&run_state)
+        ));
+    }
 
     // Parse line_id → type + ticker
     let (line_type, ticker) = if let Some(idx) = line_id.find(':') {
@@ -818,6 +833,16 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
                 .cloned()
         })
         .unwrap_or(Value::Null);
+
+    // Nothing at all is known about this line in the run (no row, no market
+    // entry): the model named a line that is not part of it. A watchlist row
+    // lost to a flush race still has its market entry, so it is not refused.
+    if position_row.is_null() && market_data.is_null() {
+        return Err(anyhow!(
+            "unknown_line_id: {line_id} is not a line of this run — one of {}",
+            run_line_ids(&run_state)
+        ));
+    }
 
     // Technical snapshot (250d SMA/RSI/MACD/ATR) — populated by the collection
     // worker. The server endpoint may not be deployed yet → expect Null in
@@ -1218,6 +1243,80 @@ pub(crate) fn classify_recommendation_issues(rec: &Value) -> (Vec<String>, Vec<S
     (hard_issues, warnings)
 }
 
+/// Rejections allowed per line and kind before the line is given up: quality
+/// issues are then accepted with warnings; a line whose data was never loaded
+/// is marked failed (never accepted).
+const MAX_VALIDATION_RETRIES: u32 = 2;
+
+/// Issue code of a recommendation for a line whose data the model never
+/// loaded in this run (see `line_provenance::context_loaded`).
+pub(crate) const LINE_DATA_NOT_LOADED: &str = "line_data_not_loaded";
+
+/// Count one validation attempt of `line_id` for `kind`. The data-loading
+/// refusal and quality issues have separate budgets, so refusals do not use up
+/// the quality retries of the analysis written once the data is loaded.
+fn bump_validation_attempt(kind: &str, run_id: &str, line_id: &str) -> u32 {
+    static ATTEMPT_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    let map = ATTEMPT_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    let count = guard.entry(format!("{kind}:{run_id}:{line_id}")).or_insert(0);
+    *count += 1;
+    *count
+}
+
+/// Refusal of a recommendation whose line data was never loaded: tells the
+/// model the exact `get_line_data` call to make. Past the retry budget the
+/// line is marked failed with a visible error (`final: true`) — the coverage
+/// reprise may re-dispatch it; it is never stored without its data.
+fn reject_unloaded_line(data_dir: &Path, run_id: &str, rec: &Value, attempts: u32) -> Value {
+    let ticker = crate::line_provenance::recommendation_ticker(rec);
+    let line_id = as_text(rec.get("line_id"));
+    let line_ref = if line_id.contains(':') { line_id } else { format!("type:{ticker}") };
+    let call = format!("get_line_data(run_id=\"{run_id}\", line_id=\"{line_ref}\")");
+    let is_final = attempts > MAX_VALIDATION_RETRIES;
+    let required_action = if is_final {
+        format!(
+            "Line marked failed: its data was never loaded. Call {call} and base the recommendation \
+             on that data before validating it again; otherwise move on to the next line."
+        )
+    } else {
+        format!(
+            "Call {call} first, base the recommendation on the data it returns (not on web search \
+             alone), then call validate_recommendation again."
+        )
+    };
+    log(&format!("validation: {line_ref} refused ({LINE_DATA_NOT_LOADED}, attempt {attempts})"));
+    if !ticker.is_empty() {
+        let event = if is_final {
+            json!({
+                "type": "line_progress",
+                "ticker": ticker,
+                "status": "failed",
+                "progress": "line data never loaded",
+                "error": format!("{LINE_DATA_NOT_LOADED}: l'analyse n'a pas chargé les données Alfred de cette ligne"),
+            })
+        } else {
+            json!({
+                "type": "line_progress",
+                "ticker": ticker,
+                "status": "repairing",
+                "progress": format!("fixing: {LINE_DATA_NOT_LOADED}"),
+            })
+        };
+        append_progress(data_dir, run_id, &event);
+    }
+    json!({
+        "ok": false,
+        "stored": false,
+        "issues": [LINE_DATA_NOT_LOADED],
+        "required_action": required_action,
+        "attempt": attempts,
+        "max_retries": MAX_VALIDATION_RETRIES,
+        "final": is_final,
+    })
+}
+
 fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value> {
     let run_id = as_text(params.get("run_id"));
     let rec_str = as_text(params.get("recommendation"));
@@ -1237,18 +1336,21 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
 
     let line_id = as_text(rec.get("line_id"));
 
-    // Track validation attempts per line — accept with warnings after max retries
-    static ATTEMPT_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::OnceLock::new();
-    let attempts = {
-        let map = ATTEMPT_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-        let key = format!("{run_id}:{line_id}");
-        let count = guard.entry(key).or_insert(0);
-        *count += 1;
-        *count
-    };
-    const MAX_VALIDATION_RETRIES: u32 = 2;
+    // Data-loading contract: a recommendation is only accepted for a line whose
+    // data the model received in this run (`get_line_data`). Checked first —
+    // a recommendation written without Alfred's data is not repairable by
+    // editing its fields — and never waived by the retry cap.
+    let provenance = crate::line_provenance::line(
+        data_dir,
+        &run_id,
+        &crate::line_provenance::recommendation_ticker(&rec),
+    );
+    if !crate::line_provenance::context_loaded(&provenance) {
+        let attempts = bump_validation_attempt(LINE_DATA_NOT_LOADED, &run_id, &line_id);
+        return Ok(reject_unloaded_line(data_dir, &run_id, &rec, attempts));
+    }
 
+    let attempts = bump_validation_attempt("quality", &run_id, &line_id);
     let (hard_issues, warnings) = classify_recommendation_issues(&rec);
 
     // Re-derive these locals — they're used by progress events below.
@@ -1297,7 +1399,7 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
         ));
     }
 
-    crate::line_provenance::attach(data_dir, &run_id, &mut rec);
+    crate::line_provenance::attach(&mut rec, provenance);
     // Valid — write to sidecar file (main process merges after each batch)
     append_mcp_result(data_dir, &run_id, &json!({
         "type": "recommendation",

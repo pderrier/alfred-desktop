@@ -55,7 +55,10 @@ The codex `--mcp-server` child is long-lived (pooled app-servers) and its
   the child's background flush wrote the whole stale run over the desktop's
   file. The sector now rides the sidecar (`{"type":"sector"}`), applied by
   `merge_mcp_results` and `overlay_mcp_results` (`run_state::apply_sector_result`).
-  The child no longer writes the run file at all.
+  The child no longer writes the run file at all — pinned by
+  `mcp_server::tests::mcp_child_tools_never_write_the_run_file` (every
+  exposed tool called through the child's JSON-RPC entry point, cache
+  flushed, run file byte-identical, sidecar populated).
 - Still reading the child cache (stale-but-read-only): `get_run_context`,
   `get_line_data`, `validate_recommendation` (line_done counter, guidelines).
 
@@ -109,6 +112,15 @@ Contract fixture shared by Rust and JS: `test/fixtures/signal-vocabulary-contrac
   must have a buy-allowing signal, amounts + limit prices, ≥ 90 % of the
   envelope allocated or a ≥ 40-char cash justification. Persisted in
   `composed_payload.allocation_enveloppe` (additive).
+  **Envelope cap** — one sentence (`ENVELOPE_CAP_RULE`, `concat!`-ed into rule
+  2 and `ALLOCATION_SCHEMA`): the envelope is capped by the cash available
+  now; the monthly deposit is invested once it lands as cash. An envelope
+  above cash gets `allocation_enveloppe_exceeds_cash: enveloppe_eur X >
+  liquidites disponibles Y — plafonne enveloppe_eur a Y (…)`; a sum above
+  cash `allocation_exceeds_cash: …`. **Target matching** — an allocation line
+  (`ticker` and/or `line_id`) matches its recommendation by any identity:
+  ticker (any case), line id, canonical symbol
+  (`canonical_line_memory_key` of the run's `resolved_symbol`), ISIN.
 - **A3** guidelines are never keyword-parsed. A VENTE/ALLEGEMENT on a run with
   guidelines must carry the model's `strategie_conformite` (`conforme` |
   `derogation` + `strategie_justification` ≥ 30 chars), else hard issue

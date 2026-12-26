@@ -156,19 +156,30 @@ const BUY_SIGNALS: [&str; 5] = ["ACHAT_FORT", "ACHAT", "RENFORCEMENT", "ENTRER",
 /// Max recent account operations rendered (token budget).
 const MAX_OPERATIONS: usize = 10;
 
+/// The envelope cap, one sentence shared by the rules, the schema and the
+/// validator's issue (a macro so the prompt constants can `concat!` it).
+macro_rules! envelope_cap_rule {
+    () => {
+        "l'enveloppe est plafonnee par les liquidites disponibles maintenant : le versement mensuel prevu par la strategie s'investit une fois arrive en liquidites, jamais avant"
+    };
+}
+
+/// A2 — the envelope cap (see `envelope_allocation_issues`).
+pub(crate) const ENVELOPE_CAP_RULE: &str = envelope_cap_rule!();
+
 /// A2 — rules injected verbatim in both synthesis prompts.
-pub(crate) const SYNTHESIS_DECISION_RULES: &str = "REGLES DE DECISION (obligatoires) :
+pub(crate) const SYNTHESIS_DECISION_RULES: &str = concat!("REGLES DE DECISION (obligatoires) :
 1. STRATEGIE D'ABORD : chaque decision de la synthese respecte la STRATEGIE DE L'INVESTISSEUR. Si une recommandation par ligne la contredit (colonne strategie = derogation), dis-le et explique ton arbitrage.
-2. ENVELOPPE DU MOIS : les liquidites et le versement mensuel prevu par la strategie doivent etre investis. Classe les CANDIDATS (lignes detenues ET watchlist dont le signal permet l'achat : ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) par attractivite x conviction x adequation a la strategie, puis repartis l'enveloppe en ordres concrets (montant, prix limite) dans `allocation_enveloppe`. Si aucun candidat ne le justifie, garde le cash et justifie-le precisement dans `allocation_enveloppe.justification_cash` (pourquoi, et quel declencheur fera investir).
+2. ENVELOPPE DU MOIS : les liquidites disponibles sont a investir selon la strategie ; ", envelope_cap_rule!(), ". Classe les CANDIDATS (lignes detenues ET watchlist dont le signal permet l'achat : ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) par attractivite x conviction x adequation a la strategie, puis repartis l'enveloppe en ordres concrets (montant, prix limite) dans `allocation_enveloppe`. Si aucun candidat ne le justifie, garde le cash et justifie-le precisement dans `allocation_enveloppe.justification_cash` (pourquoi, et quel declencheur fera investir).
 3. PONDERATION : hierarchise par impact = poids de la ligne x conviction. Une petite ligne ne passe pas devant une ligne lourde sans raison explicite.
-4. Les signaux, poids, convictions, attractivites et operations recentes sont dans le CONTEXTE DE DECISION ci-dessus : ne dis jamais qu'ils te manquent.";
+4. Les signaux, poids, convictions, attractivites et operations recentes sont dans le CONTEXTE DE DECISION ci-dessus : ne dis jamais qu'ils te manquent.");
 
 /// A2 — schema of the structured envelope allocation (both prompts).
-pub(crate) const ALLOCATION_SCHEMA: &str = "allocation_enveloppe (objet JSON, OBLIGATOIRE si des liquidites sont disponibles) :
+pub(crate) const ALLOCATION_SCHEMA: &str = concat!("allocation_enveloppe (objet JSON, OBLIGATOIRE si des liquidites sont disponibles) :
   {\"enveloppe_eur\": 300.0, \"lignes\": [{\"ticker\": \"MC\", \"montant_eur\": 300.0, \"limit_price\": 512.0}], \"justification_cash\": \"\"}
-  - enveloppe_eur : montant a investir ce mois-ci selon la strategie (versement mensuel prevu, plafonne par les liquidites).
-  - lignes : achats/renforcements chiffres sur des CANDIDATS (signal ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) ; la somme des montant_eur couvre l'enveloppe.
-  - justification_cash : obligatoire si la somme des lignes est inferieure a l'enveloppe (pourquoi garder le cash, quel declencheur).";
+  - enveloppe_eur : montant a investir maintenant selon la strategie ; ", envelope_cap_rule!(), ".
+  - lignes : achats/renforcements chiffres sur des CANDIDATS (signal ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI), nommes par leur ticker ; la somme des montant_eur couvre l'enveloppe.
+  - justification_cash : obligatoire si la somme des lignes est inferieure a l'enveloppe (pourquoi garder le cash, quel declencheur).");
 
 /// Fraction of the envelope an allocation must cover unless the model
 /// justifies holding the rest in cash.
@@ -183,14 +194,47 @@ fn known_cash(run_state: &Value) -> Option<f64> {
     known.then(|| portfolio.get("liquidites").and_then(|v| v.as_f64()).unwrap_or(0.0))
 }
 
-fn recommendation_for<'a>(recs: &'a [Value], ticker: &str) -> Option<&'a Value> {
-    recs.iter().find(|r| text(r.get("ticker")).eq_ignore_ascii_case(ticker))
+/// Every name a recommended line can be given by the model: its ticker, its
+/// line id (`position:MC`), its canonical symbol (the run's
+/// `resolved_symbol`, keyed by `canonical_line_memory_key`) and its ISIN.
+/// Upper-cased.
+fn line_identities(run_state: &Value, rec: &Value) -> Vec<String> {
+    let ticker = text(rec.get("ticker")).to_uppercase();
+    let resolved = crate::native_mcp_analysis::lookup_resolved_symbol_from_state_value(run_state, &ticker);
+    let position_isin = positions(run_state)
+        .iter()
+        .find(|p| text(p.get("ticker")).eq_ignore_ascii_case(&ticker))
+        .map(|p| text(p.get("isin")).to_string())
+        .unwrap_or_default();
+    [
+        ticker.clone(),
+        text(rec.get("line_id")).to_string(),
+        crate::native_mcp_analysis::canonical_line_memory_key(&ticker, resolved.as_deref()),
+        text(rec.get("isin")).to_string(),
+        position_isin,
+    ]
+    .into_iter()
+    .map(|id| id.to_uppercase())
+    .filter(|id| !id.is_empty())
+    .collect()
+}
+
+/// The recommendation an allocation line targets, by any of its identities
+/// (the line's `ticker` and/or `line_id`).
+fn allocation_target<'a>(run_state: &Value, recs: &'a [Value], line: &Value) -> Option<&'a Value> {
+    let names: Vec<String> = ["ticker", "line_id"]
+        .iter()
+        .map(|k| text(line.get(*k)).to_uppercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    recs.iter().find(|r| line_identities(run_state, r).iter().any(|id| names.contains(id)))
 }
 
 /// A2 — issues of the `allocation_enveloppe` the model sent to
 /// `validate_synthesis`. Enforced only when the cash is known and positive:
 /// the envelope must be allocated to buy-allowing candidates (with limit
-/// prices) or the shortfall justified.
+/// prices) or the shortfall justified, and it is capped by the cash
+/// ([`ENVELOPE_CAP_RULE`], stated in the rules and the schema too).
 pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&Value>) -> Vec<String> {
     let Some(cash) = known_cash(run_state).filter(|c| *c > 0.0) else {
         return Vec::new();
@@ -200,8 +244,13 @@ pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&
     };
     let mut issues = Vec::new();
     let envelope = allocation.get("enveloppe_eur").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-    if !(0.0..=cash + 1.0).contains(&envelope) {
+    if envelope < 0.0 {
         issues.push("allocation_enveloppe_amount_invalid".to_string());
+    } else if envelope > cash + 1.0 {
+        issues.push(format!(
+            "allocation_enveloppe_exceeds_cash: enveloppe_eur {envelope:.0} > liquidites disponibles {cash:.0} — \
+             plafonne enveloppe_eur a {cash:.0} ({ENVELOPE_CAP_RULE})"
+        ));
     }
     let recs = run_state
         .get("pending_recommandations")
@@ -210,10 +259,14 @@ pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&
         .unwrap_or_default();
     let mut allocated = 0.0;
     for line in allocation.get("lignes").and_then(|v| v.as_array()).into_iter().flatten() {
-        let ticker = text(line.get("ticker")).to_ascii_uppercase();
+        let ticker = [text(line.get("ticker")), text(line.get("line_id"))]
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .unwrap_or_default()
+            .to_ascii_uppercase();
         let amount = line.get("montant_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let limit = line.get("limit_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let signal = recommendation_for(&recs, &ticker)
+        let signal = allocation_target(run_state, &recs, line)
             .map(|r| crate::llm_prompts::signal_key(text(r.get("signal"))))
             .unwrap_or_default();
         if !BUY_SIGNALS.contains(&signal.as_str()) {
@@ -225,7 +278,9 @@ pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&
         allocated += amount.max(0.0);
     }
     if allocated > cash + 1.0 {
-        issues.push("allocation_exceeds_cash".to_string());
+        issues.push(format!(
+            "allocation_exceeds_cash: somme des montant_eur {allocated:.0} > liquidites disponibles {cash:.0}"
+        ));
     }
     let justified =
         text(allocation.get("justification_cash")).chars().count() >= MIN_CASH_JUSTIFICATION_CHARS;
@@ -464,6 +519,61 @@ mod tests {
         let mut unknown_cash = run_state();
         unknown_cash["portfolio"]["liquidites_known"] = json!(false);
         assert!(envelope_allocation_issues(&unknown_cash, None).is_empty(), "no check on unknown cash");
+    }
+
+    /// The rules, the schema and the validator say the same thing: the
+    /// envelope is capped by the cash available now; the monthly deposit is
+    /// invested once it has landed as cash.
+    #[test]
+    fn envelope_cap_is_the_same_in_rules_schema_and_validator() {
+        assert!(SYNTHESIS_DECISION_RULES.contains(ENVELOPE_CAP_RULE), "{SYNTHESIS_DECISION_RULES}");
+        assert!(ALLOCATION_SCHEMA.contains(ENVELOPE_CAP_RULE), "{ALLOCATION_SCHEMA}");
+        assert!(!SYNTHESIS_DECISION_RULES.contains("le versement mensuel prevu par la strategie doivent etre investis"));
+
+        // The model adds the 250 € monthly deposit on top of the 2000 € cash.
+        let rs = run_state();
+        let above_cash = json!({"enveloppe_eur": 2250.0, "lignes": [
+            {"ticker": "BIG", "montant_eur": 2250.0, "limit_price": 41.5}]});
+        let issues = envelope_allocation_issues(&rs, Some(&above_cash));
+        let cap = issues.iter().find(|i| i.starts_with("allocation_enveloppe_exceeds_cash")).expect(&format!("{issues:?}"));
+        assert!(cap.contains("2250") && cap.contains("2000"), "{cap}");
+        assert!(cap.contains("plafonne enveloppe_eur a 2000"), "tells the model the cap: {cap}");
+        assert!(cap.contains(ENVELOPE_CAP_RULE), "{cap}");
+        let sum = issues.iter().find(|i| i.starts_with("allocation_exceeds_cash")).expect(&format!("{issues:?}"));
+        assert!(sum.contains("2250") && sum.contains("2000"), "{sum}");
+        // Within the cash: accepted.
+        let at_cash = json!({"enveloppe_eur": 2000.0, "lignes": [
+            {"ticker": "BIG", "montant_eur": 2000.0, "limit_price": 41.5}]});
+        assert!(envelope_allocation_issues(&rs, Some(&at_cash)).is_empty());
+        // A negative or missing amount is still invalid (not a cap issue).
+        let negative = json!({"enveloppe_eur": -5.0, "lignes": [], "justification_cash": "x".repeat(50)});
+        assert_eq!(envelope_allocation_issues(&rs, Some(&negative)), vec!["allocation_enveloppe_amount_invalid"]);
+    }
+
+    /// The model may name an allocation target by its canonical symbol,
+    /// line id, ISIN or in another case — it is the same line, with the same
+    /// buy-allowing signal.
+    #[test]
+    fn allocation_target_matches_the_line_by_any_of_its_identities() {
+        let mut rs = run_state();
+        rs["portfolio"]["positions"][1]["resolved_symbol"] = json!("BIG.PA");
+        rs["portfolio"]["positions"][1]["isin"] = json!("FR0000000001");
+        rs["pending_recommandations"][0]["line_id"] = json!("position:BIG");
+        for alias in ["BIG", "big", "BIG.PA", "position:BIG", "FR0000000001"] {
+            let allocation = json!({"enveloppe_eur": 250.0, "lignes": [
+                {"ticker": alias, "montant_eur": 250.0, "limit_price": 41.5}]});
+            let issues = envelope_allocation_issues(&rs, Some(&allocation));
+            assert!(issues.is_empty(), "{alias}: {issues:?}");
+        }
+        // A target given by line_id only is matched too.
+        let by_line_id = json!({"enveloppe_eur": 250.0, "lignes": [
+            {"line_id": "position:BIG", "montant_eur": 250.0, "limit_price": 41.5}]});
+        assert!(envelope_allocation_issues(&rs, Some(&by_line_id)).is_empty());
+        // Another line stays another line.
+        let other = json!({"enveloppe_eur": 250.0, "lignes": [
+            {"ticker": "SML.PA", "montant_eur": 250.0, "limit_price": 1.0}]});
+        assert!(envelope_allocation_issues(&rs, Some(&other))
+            .contains(&"allocation_SML.PA_signal_not_buy".to_string()));
     }
 
     #[test]

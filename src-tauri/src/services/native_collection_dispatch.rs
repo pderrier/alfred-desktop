@@ -170,7 +170,16 @@ fn process_collection_task(config: &CollectionWorkerConfig, task: CollectionTask
         None
     } else {
         let isin_opt = if isin.is_empty() { None } else { Some(isin.as_str()) };
-        crate::enrichment::fetch_technical_snapshot(&ticker, isin_opt, canonical_opt)
+        crate::enrichment::fetch_technical_snapshot(&ticker, isin_opt, canonical_opt).map(
+            |mut snapshot| {
+                // Levels (SMA, 52w, ATR) are in the listing's quote currency.
+                crate::native_collection_helpers::stamp_technical_quote_currency(
+                    &mut snapshot,
+                    &market_row,
+                );
+                snapshot
+            },
+        )
     };
     CollectionResult {
         index: task.index,
@@ -211,6 +220,12 @@ pub(crate) fn apply_pru_fallback_to_market_row(market_row: &mut Value, source_ro
     };
     object.insert("prix_actuel".to_string(), json!(price));
     object.insert("source".to_string(), json!("none"));
+    // The PRU / value-derived price is the position's own (EUR) figure —
+    // never let a provider currency stated on the price-less row label it.
+    object.insert(
+        "currency".to_string(),
+        json!(crate::native_collection_helpers::POSITION_CURRENCY),
+    );
 }
 
 impl Clone for CollectionWorkerConfig {

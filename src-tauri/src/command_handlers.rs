@@ -688,6 +688,9 @@ pub fn run_get_signal_scorecard(ticker: String) -> Result<serde_json::Value> {
         .and_then(|pt| pt.get("stale"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let current_currency = entry.get("price_tracking")
+        .and_then(|pt| pt.get("currency"))
+        .and_then(|v| v.as_str());
     if current_price_opt.is_none() {
         crate::debug_log(&format!(
             "scorecard: {ticker} has no usable current_price — all signals will read as pending. \
@@ -715,10 +718,17 @@ pub fn run_get_signal_scorecard(ticker: String) -> Result<serde_json::Value> {
         let conviction = sig.get("conviction").and_then(|v| v.as_str()).unwrap_or("");
         let date = sig.get("date").and_then(|v| v.as_str()).unwrap_or("");
         let price_at = as_f64_loose(sig.get("price_at_signal")).unwrap_or(0.0);
+        // Prices stated in different currencies (a DKK anchor vs an EUR
+        // current price) are never compared — see `same_quote_currency`.
+        let currency_mismatch = !crate::native_mcp_analysis::same_quote_currency(
+            sig.get("currency").and_then(|v| v.as_str()),
+            current_currency,
+        );
         // Measurable return requires both a non-zero anchor price AND a usable
-        // current_price. price_at_signal == 0 is the "indisponible" repair
-        // flag, not a real datapoint.
-        let has_measurable_return = price_at > 0.0 && current_price_opt.is_some();
+        // current_price in the same currency. price_at_signal == 0 is the
+        // "indisponible" repair flag, not a real datapoint.
+        let has_measurable_return =
+            price_at > 0.0 && current_price_opt.is_some() && !currency_mismatch;
         let return_pct = if has_measurable_return {
             (current_price_opt.unwrap() - price_at) / price_at * 100.0
         } else {
@@ -734,7 +744,12 @@ pub fn run_get_signal_scorecard(ticker: String) -> Result<serde_json::Value> {
             && return_pct.abs() < RECENT_NEAR_ZERO_RETURN_TOL;
 
         let mut flag: Option<&'static str> = None;
-        let accuracy: &'static str = if !has_measurable_return || in_pending_window {
+        let accuracy: &'static str = if currency_mismatch {
+            // Not comparable — never scored, never "pending" (it will not
+            // become measurable with time).
+            flag = Some("currency_mismatch");
+            "neutral"
+        } else if !has_measurable_return || in_pending_window {
             "pending"
         } else {
             match kind {
@@ -791,7 +806,11 @@ pub fn run_get_signal_scorecard(ticker: String) -> Result<serde_json::Value> {
             "price_at_signal": price_at,
             "current_price": current_price_opt,
             "stale": price_is_stale,
-            "return_pct": (return_pct * 10.0).round() / 10.0,
+            "return_pct": if currency_mismatch {
+                serde_json::Value::Null
+            } else {
+                json!((return_pct * 10.0).round() / 10.0)
+            },
             "accuracy": accuracy,
             "age_days": age_days,
         });
@@ -912,7 +931,16 @@ pub fn run_get_run_diff() -> Result<serde_json::Value> {
         let prev_conv = prev.get("conviction").and_then(|v| v.as_str()).unwrap_or("");
         let curr_price = curr.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let prev_price = prev.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let price_change = if prev_price > 0.0 { (curr_price - prev_price) / prev_price * 100.0 } else { 0.0 };
+        // Same-currency anchors only (a DKK → EUR switch is not a move).
+        let comparable = crate::native_mcp_analysis::same_quote_currency(
+            curr.get("currency").and_then(|v| v.as_str()),
+            prev.get("currency").and_then(|v| v.as_str()),
+        );
+        let price_change = if prev_price > 0.0 && comparable {
+            (curr_price - prev_price) / prev_price * 100.0
+        } else {
+            0.0
+        };
         let sig_changed = curr_signal != prev_signal;
         let conv_changed = curr_conv != prev_conv;
         let big_move = price_change.abs() > 5.0;

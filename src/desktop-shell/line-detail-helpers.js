@@ -183,6 +183,10 @@ export function renderSignalScorecardHtml(data) {
       verdict = "baisse manquée";
       tip = "Surveillance non suivie d'action sur une baisse marquée";
     }
+    if (s.flag === "currency_mismatch") {
+      verdict = "non comparable";
+      tip = "Cours au signal et cours actuel dans des devises différentes";
+    }
     const price = Number.isFinite(s.price_at_signal) ? s.price_at_signal.toLocaleString("fr-FR", { maximumFractionDigits: 2 }) : "?";
     const drift = Number.isFinite(s.return_pct) ? `${s.return_pct >= 0 ? "+" : "−"}${Math.abs(s.return_pct).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} %` : "—";
     const stale = s.stale === true ? ' <span title="Cours antérieur réutilisé : la mise à jour du cours a échoué">(ancien)</span>' : "";

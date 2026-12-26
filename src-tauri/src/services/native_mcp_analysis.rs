@@ -130,11 +130,26 @@ pub fn sync_line_memory_for_test(
     rec: &Value,
     current_price: Option<(f64, bool)>,
 ) {
+    let price = current_price.map(|(price, stale)| LinePrice { price, stale, currency: None });
+    sync_line_memory(run_id, ticker, resolved_symbol, rec, price);
+}
+
+/// Test-only: `sync_line_memory` with a currency-carrying price.
+#[cfg(test)]
+pub fn sync_line_memory_priced_for_test(
+    run_id: &str,
+    ticker: &str,
+    resolved_symbol: Option<&str>,
+    rec: &Value,
+    current_price: Option<LinePrice>,
+) {
     sync_line_memory(run_id, ticker, resolved_symbol, rec, current_price);
 }
 
 /// Test-only wrapper around `resolve_current_price` so unit tests can exercise
 /// the v0.3.3 P0-8 fallback chain without faking the full run-state.
+/// Returns the legacy `(price, stale)` view; see `resolve_line_price_for_test`
+/// for the currency.
 #[cfg(test)]
 pub fn resolve_current_price_for_test(
     position: Option<&Value>,
@@ -142,7 +157,36 @@ pub fn resolve_current_price_for_test(
     technical_snapshot: Option<&Value>,
     previous_price: Option<f64>,
 ) -> Option<(f64, bool)> {
-    resolve_current_price(position, market_entry, technical_snapshot, previous_price)
+    resolve_current_price(
+        position,
+        market_entry,
+        technical_snapshot,
+        previous_price.map(|p| (p, None)),
+    )
+    .map(|lp| (lp.price, lp.stale))
+}
+
+/// Test-only: full `resolve_current_price` result, currency included.
+#[cfg(test)]
+pub fn resolve_line_price_for_test(
+    position: Option<&Value>,
+    market_entry: Option<&Value>,
+    technical_snapshot: Option<&Value>,
+    previous: Option<(f64, Option<String>)>,
+) -> Option<LinePrice> {
+    resolve_current_price(position, market_entry, technical_snapshot, previous)
+}
+
+/// Test-only: currency-aware return/accuracy scoring.
+#[cfg(test)]
+pub fn score_return_and_accuracy_for_test(
+    anchor: Option<f64>,
+    anchor_currency: Option<&str>,
+    current: Option<f64>,
+    current_currency: Option<&str>,
+    signal: &str,
+) -> (Value, &'static str) {
+    score_return_and_accuracy(anchor, anchor_currency, current, current_currency, signal)
 }
 
 /// Test-only alias for `line_memory_read` to keep test naming consistent
@@ -318,6 +362,10 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) {
 pub(crate) fn build_native_line_prompt(_run_id: &str, ticker: &str, nom: &str, line_type: &str, line_data: &Value) -> String {
     let position = serde_json::to_string_pretty(&line_data["position"]).unwrap_or_default();
     let market = serde_json::to_string_pretty(&line_data["market_data"]).unwrap_or_default();
+    // Shared with the codex/repair market sections (parity): warns when the
+    // spot is quoted in another currency than the EUR position values.
+    let price_currency_note =
+        crate::llm_prompts::build_price_currency_note(line_data.get("market_data"));
     let news = serde_json::to_string_pretty(&line_data["news"]).unwrap_or_default();
     let insights = serde_json::to_string_pretty(&line_data["shared_insights"]).unwrap_or_default();
     // Reuse the shared MEMOIRE LIGNE renderer (codex/MCP path uses the same
@@ -447,6 +495,7 @@ Position:
 
 Donnees de marche:
 {market}
+{price_currency_note}
 
 Actualites:
 {news}
@@ -496,6 +545,7 @@ Les articles "RESUME APPROFONDI (cache)" sont deja resumes — utilise-les direc
         line_type = line_type,
         position = position,
         market = market,
+        price_currency_note = price_currency_note,
         news = news,
         insights = insights,
         memory_block = memory_block,
@@ -804,39 +854,62 @@ pub(crate) fn resolve_line_memory_key<'a>(store: &'a Value, raw_ticker: &str) ->
     })
 }
 
-/// Sync a validated recommendation into the persistent line-memory.json store.
-/// V2 schema — clean break from V1. Writes `schema_version: 2`,
-/// `signal_history`, `memory_narrative`, `news_themes`, `trend`, `price_tracking`.
-/// V1 fields (`llm_memory_summary`, `llm_strong_signals`, `llm_key_history`) are NOT written.
-/// NOTE: `memory_narrative` replaces the former `key_reasoning` field name.
+/// A line-memory price: the value, whether it is a stale last-known-good, and
+/// the currency it is quoted in (`None` = not stated — legacy entries and
+/// market rows without `currency`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LinePrice {
+    pub price: f64,
+    pub stale: bool,
+    pub currency: Option<String>,
+}
+
+/// Comparability rule for two line-memory prices (return since signal,
+/// signal accuracy, scorecard drift): they are compared unless BOTH state a
+/// currency and the currencies differ. An unstated currency is a legacy
+/// entry written before currencies were recorded; those were always taken
+/// on the same path as today's spot (the position price was overwritten by
+/// the spot until 2026-12-26), so comparing them is what the store has
+/// always done. No ratio heuristics.
+pub(crate) fn same_quote_currency(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// v0.3.3 P0-8 — resolve a usable `current_price` for a ticker via a
+/// fallback chain. NEVER returns a zero price — a zero price has no
+/// measurable drift and the scorecard treats it as "no data", so persisting
+/// 0 would mask the failure. Returns `None` when every source is empty/zero:
+/// callers MUST leave the field absent rather than writing 0.
 ///
-/// v0.3 (#22): writes under `canonical_line_memory_key(ticker, resolved_symbol)`
-/// so cross-account duplicates of the same security share a single entry.
-/// `resolved_symbol` may be empty for tickers without ISIN resolution; in that
-/// case the key falls back to the uppercased ticker (legacy shape).
-/// v0.3.3 P0-8 — resolve a usable `current_price` for a ticker via a four-step
-/// fallback chain. NEVER returns `Some(0.0)` — a zero price has no measurable
-/// drift and the scorecard treats it as "no data", so persisting 0 would mask
-/// the failure. Returns `None` when every source is empty/zero: callers MUST
-/// leave the field absent rather than writing 0.
-///
-/// Fallback order (P1 covers ~99% of cases in practice):
-///   P1 — `portfolio.positions[i].prix_actuel` when > 0
-///        Finary always populates it; priced CSVs and backfilled CSVs too.
+/// Line memory tracks the instrument's QUOTE: since the beginning its prices
+/// came from the market spot (the position price was overwritten by it), so
+/// a foreign listing's history is in its quote currency (DKK for a `.CO`
+/// line). Order:
+///   P0 — the spot, when it states a currency other than the position
+///        currency (EUR) and the line is canonically resolved (or is not a
+///        held position): keeps a DKK/GBp/USD history in its own currency
+///        instead of switching it to the EUR position price (2026-12-26).
+///   P1 — `portfolio.positions[i].prix_actuel` when > 0 (EUR).
 ///   P2 — `market[ticker].spot` (or `price`/`last_price`/`cours`/`prix_actuel`)
-///        when > 0 AND the source is real (not the `"none"` PRU fallback).
+///        when > 0 AND the source is real (not the `"none"` PRU fallback),
+///        with the spot's stated currency.
 ///   P3 — derived from technicals: `high_52w * (1 + current_vs_high_52w_pct / 100)`
-///        when both indicators are present and positive.
-///   P4 — last-known-good (previous run's `current_price`) with `stale=true`.
-///
-/// The boolean component of the tuple flags P4 (stale = `true`); P1-P3 are
-/// considered fresh.
+///        with the snapshot's currency.
+///   P4 — last-known-good (previous run's `current_price` + its currency),
+///        `stale = true`.
 pub(crate) fn resolve_current_price(
     position: Option<&Value>,
     market_entry: Option<&Value>,
     technical_snapshot: Option<&Value>,
-    previous_price: Option<f64>,
-) -> Option<(f64, bool)> {
+    previous: Option<(f64, Option<String>)>,
+) -> Option<LinePrice> {
+    use crate::native_collection_helpers::{
+        has_canonical_resolution, is_real_market_source, market_quote_currency,
+        POSITION_CURRENCY,
+    };
     fn as_f64_loose(v: Option<&Value>) -> Option<f64> {
         match v {
             Some(Value::Number(n)) => n.as_f64(),
@@ -847,51 +920,79 @@ pub(crate) fn resolve_current_price(
     fn positive(v: Option<f64>) -> Option<f64> {
         v.filter(|x| x.is_finite() && *x > 0.0)
     }
+    let fresh = |price: f64, currency: Option<&str>| LinePrice {
+        price,
+        stale: false,
+        currency: currency.map(str::to_string),
+    };
 
-    // P1 — portfolio prix_actuel
-    if let Some(p) = position.and_then(|p| as_f64_loose(p.get("prix_actuel"))) {
-        if let Some(p) = positive(Some(p)) {
-            return Some((p, false));
+    // Real-provider spot of the market row (never the PRU fallback).
+    let spot = market_entry.and_then(|market| {
+        let source = market.get("source").and_then(|v| v.as_str()).unwrap_or_default();
+        if !is_real_market_source(source) {
+            return None;
+        }
+        let raw = market
+            .get("spot")
+            .or_else(|| market.get("price"))
+            .or_else(|| market.get("last_price"))
+            .or_else(|| market.get("cours"))
+            .or_else(|| market.get("prix_actuel"));
+        positive(as_f64_loose(raw)).map(|p| (p, market_quote_currency(market)))
+    });
+
+    // P0 — foreign-quoted spot keeps the history in its quote currency.
+    // P0-55: never for an unresolved held position (the spot may be a
+    // false match on a generic ticker).
+    let trusted_listing = position.map(has_canonical_resolution).unwrap_or(true);
+    if let Some((p, Some(currency))) = spot {
+        if currency != POSITION_CURRENCY && trusted_listing {
+            return Some(fresh(p, Some(currency)));
         }
     }
 
-    // P2 — market spot, guarded by source != "none"
-    if let Some(market) = market_entry {
-        let source = market
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if crate::native_collection_helpers::is_real_market_source(source) {
-            let spot = market
-                .get("spot")
-                .or_else(|| market.get("price"))
-                .or_else(|| market.get("last_price"))
-                .or_else(|| market.get("cours"))
-                .or_else(|| market.get("prix_actuel"));
-            if let Some(p) = positive(as_f64_loose(spot)) {
-                return Some((p, false));
-            }
-        }
+    // P1 — portfolio prix_actuel (position currency)
+    if let Some(p) = positive(position.and_then(|p| as_f64_loose(p.get("prix_actuel")))) {
+        return Some(fresh(p, Some(POSITION_CURRENCY)));
+    }
+
+    // P2 — market spot
+    if let Some((p, currency)) = spot {
+        return Some(fresh(p, currency));
     }
 
     // P3 — derive from technicals
-    if let Some(indicators) = technical_snapshot.and_then(|t| t.get("indicators")) {
-        let high = positive(as_f64_loose(indicators.get("high_52w")));
-        let from_high = as_f64_loose(indicators.get("current_vs_high_52w_pct"));
-        if let (Some(h), Some(pct)) = (high, from_high) {
-            let derived = h * (1.0 + pct / 100.0);
-            if let Some(p) = positive(Some(derived)) {
-                return Some((p, false));
+    if let Some(snapshot) = technical_snapshot {
+        if let Some(indicators) = snapshot.get("indicators") {
+            let high = positive(as_f64_loose(indicators.get("high_52w")));
+            let from_high = as_f64_loose(indicators.get("current_vs_high_52w_pct"));
+            if let (Some(h), Some(pct)) = (high, from_high) {
+                if let Some(p) = positive(Some(h * (1.0 + pct / 100.0))) {
+                    return Some(fresh(p, market_quote_currency(snapshot)));
+                }
             }
         }
     }
 
     // P4 — last-known-good
-    if let Some(p) = positive(previous_price) {
-        return Some((p, true));
-    }
+    previous
+        .and_then(|(p, currency)| positive(Some(p)).map(|p| (p, currency)))
+        .map(|(price, currency)| LinePrice { price, stale: true, currency })
+}
 
-    None
+/// Previous run's `price_tracking.current_price` (> 0) and its currency.
+fn previous_line_price(entry: &Value) -> Option<(f64, Option<String>)> {
+    let pt = entry.get("price_tracking")?;
+    let price = pt
+        .get("current_price")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite() && *p > 0.0)?;
+    let currency = pt
+        .get("currency")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((price, currency))
 }
 
 /// Wrap `resolve_current_price` so it can be driven from the run-state cache
@@ -904,7 +1005,7 @@ pub(crate) fn resolve_current_price_from_state(
     run_id: &str,
     ticker: &str,
     resolved_symbol: Option<&str>,
-) -> Option<(f64, bool)> {
+) -> Option<LinePrice> {
     let ticker_upper = ticker.trim().to_uppercase();
     if ticker_upper.is_empty() {
         return None;
@@ -936,23 +1037,19 @@ pub(crate) fn resolve_current_price_from_state(
         .and_then(|t| t.get(ticker_upper.as_str()).or_else(|| t.get(ticker_lower.as_str())))
         .cloned();
 
-    let previous_price = {
+    let previous = {
         let store = line_memory_read();
-        let entry = read_line_memory_entry(&store, &ticker_upper, resolved_symbol);
-        entry
-            .get("price_tracking")
-            .and_then(|pt| pt.get("current_price"))
-            .and_then(|v| v.as_f64())
-            .filter(|p| p.is_finite() && *p > 0.0)
+        previous_line_price(&read_line_memory_entry(&store, &ticker_upper, resolved_symbol))
     };
 
     resolve_current_price(
         position.as_ref(),
         market_entry.as_ref(),
         technical_snapshot.as_ref(),
-        previous_price,
+        previous,
     )
 }
+
 
 /// Sync a validated recommendation into the persistent line-memory store.
 ///
@@ -960,12 +1057,19 @@ pub(crate) fn resolve_current_price_from_state(
 /// source produced a usable price" — `current_price` is left absent in the
 /// persisted `price_tracking` (NEVER 0). `Some((p, true))` means we kept the
 /// last-known-good and the UI surfaces a staleness marker.
+///
+/// v0.3 (#22): writes under `canonical_line_memory_key(ticker, resolved_symbol)`
+/// so cross-account duplicates of the same security share a single entry.
+///
+/// 2026-12-26: the price's currency is recorded next to it
+/// (`signal_history[].currency`, `price_tracking.currency`) and returns are
+/// only computed between prices in the same currency (`same_quote_currency`).
 fn sync_line_memory(
     run_id: &str,
     ticker: &str,
     resolved_symbol: Option<&str>,
     rec: &Value,
-    current_price: Option<(f64, bool)>,
+    current_price: Option<LinePrice>,
 ) {
     let ticker = ticker.trim().to_uppercase();
     if ticker.is_empty() { return; }
@@ -1005,9 +1109,11 @@ fn sync_line_memory(
     // but we re-assert here to defend against test fixtures or any future
     // caller that bypasses the resolver. A non-positive price is treated as
     // "no usable price" — same as `None`.
-    let (price_value, price_is_stale) = match current_price {
-        Some((p, s)) if p.is_finite() && p > 0.0 => (Some(p), s),
-        _ => (None, false),
+    let (price_value, price_is_stale, price_currency) = match current_price {
+        Some(LinePrice { price, stale, currency }) if price.is_finite() && price > 0.0 => {
+            (Some(price), stale, currency)
+        }
+        _ => (None, false, None),
     };
     let signal_anchor_price: Value = price_value
         .map(|p| json!(p))
@@ -1022,13 +1128,16 @@ fn sync_line_memory(
     // healthy price will be the first to advance the history forward.
     let prior = current.get("signal_history").and_then(|v| v.as_array());
     let signal_history: Vec<Value> = if price_value.is_some() {
-        let new_signal_entry = json!({
+        let mut new_signal_entry = json!({
             "date": today,
             "signal": signal,
             "conviction": conviction,
             "price_at_signal": signal_anchor_price,
             "run_id": run_id,
         });
+        if let Some(currency) = &price_currency {
+            new_signal_entry["currency"] = json!(currency);
+        }
         build_signal_history(&new_signal_entry, prior)
     } else {
         crate::debug_log(&format!(
@@ -1050,7 +1159,7 @@ fn sync_line_memory(
     // first migration write, the entries carry the proxy price and are no
     // longer matched.
     let (signal_history, migrated_count) = if let Some(proxy) = price_value {
-        migrate_zero_price_at_signal_entries(signal_history, proxy)
+        migrate_zero_price_at_signal_entries(signal_history, proxy, price_currency.as_deref())
     } else {
         (signal_history, 0)
     };
@@ -1110,7 +1219,13 @@ fn sync_line_memory(
     // ── V2: trend (computed from last 3 signal_history entries) ─────
 
     // ── V2: price_tracking (accuracy vs previous signal) ───────────
-    let price_tracking = compute_price_tracking(&current, price_value, price_is_stale, &signal);
+    let price_tracking = compute_price_tracking(
+        &current,
+        price_value,
+        price_currency.as_deref(),
+        price_is_stale,
+        &signal,
+    );
 
     // ── Deep news fields (preserved across V1→V2) ──────────────────
     let deep_news_summary = {
@@ -1145,7 +1260,7 @@ fn sync_line_memory(
     // fresh price comes in. If the new run has no fresh price (None or stale),
     // carry the flag forward so the next prompt build still suppresses the
     // bogus "prix: 0.00€" line.
-    let has_fresh_price = matches!(current_price, Some((_, false)));
+    let has_fresh_price = price_value.is_some() && !price_is_stale;
     let price_data_unavailable = if has_fresh_price {
         false
     } else {
@@ -1516,9 +1631,13 @@ fn build_memory_narrative(
 /// `proxy_price` must be `> 0`; callers that have no positive price should
 /// skip the call rather than passing 0, otherwise the migration would write
 /// another zero and the audit trail would lie.
+///
+/// `proxy_currency` (the proxy price's quote currency, when stated) is written
+/// as the repaired entry's `currency` so later comparisons stay same-currency.
 pub(crate) fn migrate_zero_price_at_signal_entries(
     history: Vec<Value>,
     proxy_price: f64,
+    proxy_currency: Option<&str>,
 ) -> (Vec<Value>, usize) {
     if !proxy_price.is_finite() || proxy_price <= 0.0 {
         return (history, 0);
@@ -1545,6 +1664,10 @@ pub(crate) fn migrate_zero_price_at_signal_entries(
                 other => return other,
             };
             obj.insert("price_at_signal".to_string(), json!(proxy_price));
+            match proxy_currency {
+                Some(currency) => obj.insert("currency".to_string(), json!(currency)),
+                None => obj.remove("currency"),
+            };
             obj.insert(
                 "price_at_signal_source".to_string(),
                 Value::String("migration_proxy".to_string()),
@@ -1606,6 +1729,11 @@ pub(crate) fn build_signal_history(new_entry: &Value, prior: Option<&Vec<Value>>
                     "price_at_signal".to_string(),
                     json!(prior_price),
                 );
+                // The kept price keeps its own currency (or none, if legacy).
+                match prior_head.and_then(|h| h.get("currency")) {
+                    Some(currency) => obj.insert("currency".to_string(), currency.clone()),
+                    None => obj.remove("currency"),
+                };
             }
             merged
         } else {
@@ -1707,14 +1835,22 @@ pub(crate) fn is_bullish_signal(signal: &str) -> bool {
 /// to `current` and the accuracy verdict (`correct` when the price moved in
 /// the signal's expected direction). Returns `(0.0, "unknown")` when either
 /// price is missing or non-positive — the scorecard gates on a real anchor.
+/// Returns `(null, "currency_mismatch")` when both prices state different
+/// currencies (`same_quote_currency`): a DKK anchor is never compared to an
+/// EUR price — no return, not scored, no drift-triggered reanalysis.
 /// Single source of truth for the return/accuracy formula shared by
 /// `compute_price_tracking` (prev-vs-current model) and
 /// `recompute_price_tracking_from_head` (head-as-anchor model).
 fn score_return_and_accuracy(
     anchor: Option<f64>,
+    anchor_currency: Option<&str>,
     current: Option<f64>,
+    current_currency: Option<&str>,
     signal: &str,
-) -> (f64, &'static str) {
+) -> (Value, &'static str) {
+    if !same_quote_currency(anchor_currency, current_currency) {
+        return (Value::Null, "currency_mismatch");
+    }
     match (anchor, current) {
         (Some(a), Some(c)) if a > 0.0 && c > 0.0 => {
             let r = ((c - a) / a * 100.0 * 10.0).round() / 10.0;
@@ -1723,10 +1859,25 @@ fn score_return_and_accuracy(
             } else {
                 "incorrect"
             };
-            (r, acc)
+            (json!(r), acc)
         }
-        _ => (0.0, "unknown"),
+        _ => (json!(0.0), "unknown"),
     }
+}
+
+/// `currency` field of a line-memory object (signal entry, price_tracking).
+fn stated_currency(v: Option<&Value>) -> Option<&str> {
+    v.and_then(|v| v.get("currency"))
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Add `currency` to a price_tracking block when stated (additive field).
+fn with_currency(mut block: Value, currency: Option<&str>) -> Value {
+    if let (Some(obj), Some(c)) = (block.as_object_mut(), currency) {
+        obj.insert("currency".to_string(), json!(c));
+    }
+    block
 }
 
 /// Compute price_tracking from previous signal data and current price.
@@ -1736,9 +1887,15 @@ fn score_return_and_accuracy(
 /// surfaced as a sibling field. When no fresh OR stale price is available, the
 /// block's `current_price` field is `null` rather than `0.0` — the scorecard
 /// gates on `> 0`, and writing 0 would silently mark every signal "pending".
+///
+/// `currency` is the quote currency of `current_price` (written as
+/// `price_tracking.currency`); the anchor's own currency, when stated, is
+/// echoed as `price_at_signal_currency`. Different stated currencies are
+/// never compared (see `score_return_and_accuracy`).
 fn compute_price_tracking(
     current: &Value,
     current_price: Option<f64>,
+    currency: Option<&str>,
     stale: bool,
     current_signal: &str,
 ) -> Value {
@@ -1757,29 +1914,45 @@ fn compute_price_tracking(
         let prev_date = prev.get("date").and_then(|v| v.as_str()).unwrap_or("");
         let prev_anchor = prev.get("price_at_signal").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-        let (return_pct, accuracy) =
-            score_return_and_accuracy(Some(prev_anchor), current_price, prev_signal);
+        let anchor_currency = stated_currency(Some(prev));
+        let (return_pct, accuracy) = score_return_and_accuracy(
+            Some(prev_anchor),
+            anchor_currency,
+            current_price,
+            currency,
+            prev_signal,
+        );
 
-        json!({
-            "last_signal": prev_signal,
-            "last_signal_date": prev_date,
-            "price_at_signal": prev_anchor,
-            "current_price": price_value,
-            "stale": stale,
-            "return_since_signal_pct": return_pct,
-            "signal_accuracy": accuracy,
-        })
+        let mut block = with_currency(
+            json!({
+                "last_signal": prev_signal,
+                "last_signal_date": prev_date,
+                "price_at_signal": prev_anchor,
+                "current_price": price_value,
+                "stale": stale,
+                "return_since_signal_pct": return_pct,
+                "signal_accuracy": accuracy,
+            }),
+            currency,
+        );
+        if let Some(c) = anchor_currency {
+            block["price_at_signal_currency"] = json!(c);
+        }
+        block
     } else {
         // First analysis — no previous signal to compare against
-        json!({
-            "last_signal": current_signal,
-            "last_signal_date": &chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            "price_at_signal": price_value.clone(),
-            "current_price": price_value,
-            "stale": stale,
-            "return_since_signal_pct": 0.0,
-            "signal_accuracy": "first_analysis",
-        })
+        with_currency(
+            json!({
+                "last_signal": current_signal,
+                "last_signal_date": &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                "price_at_signal": price_value.clone(),
+                "current_price": price_value,
+                "stale": stale,
+                "return_since_signal_pct": 0.0,
+                "signal_accuracy": "first_analysis",
+            }),
+            currency,
+        )
     }
 }
 
@@ -1857,18 +2030,32 @@ fn recompute_price_tracking_from_head(entry: &Value, head: &Value) -> Value {
 
     let current_price_value: Value = current_price.map(|p| json!(p)).unwrap_or(Value::Null);
 
-    let (return_pct, accuracy) =
-        score_return_and_accuracy(head_anchor, current_price, head_signal);
+    let anchor_currency = stated_currency(Some(head));
+    let currency = stated_currency(prior_pt);
+    let (return_pct, accuracy) = score_return_and_accuracy(
+        head_anchor,
+        anchor_currency,
+        current_price,
+        currency,
+        head_signal,
+    );
 
-    json!({
-        "last_signal": head_signal,
-        "last_signal_date": head_date,
-        "price_at_signal": head_anchor.map(|p| json!(p)).unwrap_or(Value::Null),
-        "current_price": current_price_value,
-        "stale": stale,
-        "return_since_signal_pct": return_pct,
-        "signal_accuracy": accuracy,
-    })
+    let mut block = with_currency(
+        json!({
+            "last_signal": head_signal,
+            "last_signal_date": head_date,
+            "price_at_signal": head_anchor.map(|p| json!(p)).unwrap_or(Value::Null),
+            "current_price": current_price_value,
+            "stale": stale,
+            "return_since_signal_pct": return_pct,
+            "signal_accuracy": accuracy,
+        }),
+        currency,
+    );
+    if let Some(c) = anchor_currency {
+        block["price_at_signal_currency"] = json!(c);
+    }
+    block
 }
 
 /// Recompute a `by_ticker` entry's derived fields from a freshly purged
@@ -2080,12 +2267,7 @@ fn persist_line_extras(data_dir: &std::path::Path, run_id: &str, ticker: &str, l
 
     let previous_price = {
         let store = line_memory_read();
-        let entry = read_line_memory_entry(&store, ticker, resolved_symbol);
-        entry
-            .get("price_tracking")
-            .and_then(|pt| pt.get("current_price"))
-            .and_then(|v| v.as_f64())
-            .filter(|p| p.is_finite() && *p > 0.0)
+        previous_line_price(&read_line_memory_entry(&store, ticker, resolved_symbol))
     };
 
     let position = line_data.get("position");

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   eur,
+  money,
   signedEur,
   pct,
   toneOf,
@@ -93,6 +94,22 @@ test("line KPIs prefer the collected price, derive value when missing", () => {
   const kpis = buildLineKpis({ details: { position: { quantite: 12, prix_actuel: 20, plus_moins_value_pct: 5 }, market: { prix_actuel: 21 } } });
   assert.deepEqual(kpis.map((k) => k.value), ["12", "21,00 €", "252 €", "+5 %"]);
   assert.equal(kpis[1].data, true);
+});
+
+test("line KPIs: a foreign-currency quote keeps its currency and never values the EUR line", () => {
+  // EUR line (Finary) on a Copenhagen listing quoted in DKK.
+  const kpis = buildLineKpis({
+    details: {
+      position: { quantite: 20, prix_actuel: 36.7, plus_moins_value_pct: -8.25 },
+      market: { prix_actuel: 273.95, currency: "DKK" },
+    },
+  });
+  assert.deepEqual(kpis.map((k) => k.value), ["20", "273,95 DKK", "734 €", "−8,3 %"]);
+  // EUR quote unchanged (regression).
+  const eurKpis = buildLineKpis({ details: { position: { quantite: 2, prix_actuel: 20 }, market: { prix_actuel: 21, currency: "EUR" } } });
+  assert.deepEqual(eurKpis.map((k) => k.value).slice(1, 3), ["21,00 €", "42 €"]);
+  assert.equal(money(1234.5, "GBp"), "1 234,50 GBp");
+  assert.equal(money(12, null), "12,00 €");
 });
 
 test("Données tab: facts with ◧ source + date, missing ones flagged", () => {

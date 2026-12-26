@@ -1140,30 +1140,30 @@ fn reconcile_transactions(transactions: &[CsvTransaction], account: &str) -> Val
     for pos in &mut positions {
         let prix = pos.get("prix_actuel").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if prix > 0.0 { continue; }
-        let ticker = pos.get("ticker").and_then(|v| v.as_str()).unwrap_or_default();
-        let nom = pos.get("nom").and_then(|v| v.as_str()).unwrap_or_default();
-        let isin = pos.get("isin").and_then(|v| v.as_str()).unwrap_or_default();
+        let ticker = as_text(pos.get("ticker"));
+        let nom = as_text(pos.get("nom"));
+        let isin = as_text(pos.get("isin"));
         if ticker.is_empty() { continue; }
-        match crate::enrichment::fetch_market_spot(ticker, nom, isin) {
+        match crate::enrichment::fetch_market_spot(&ticker, &nom, &isin) {
             Ok(resp) => {
                 let market = resp.get("market");
-                let market_price = market
-                    .and_then(|m| m.get("prix_actuel").or_else(|| m.get("price")))
-                    .and_then(|v| v.as_f64());
-                if let Some(market_price) = market_price.filter(|v| *v > 0.0) {
-                    let qty = pos.get("quantite").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let pru = pos.get("prix_revient").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let valeur = qty * market_price;
-                    let pnl = valeur - (qty * pru);
-                    let pnl_pct = if pru > 0.0 { (market_price / pru - 1.0) * 100.0 } else { 0.0 };
-                    if let Some(obj) = pos.as_object_mut() {
-                        obj.insert("prix_actuel".to_string(), json!(market_price));
-                        obj.insert("valeur_actuelle".to_string(), json!(valeur));
-                        obj.insert("plus_moins_value".to_string(), json!(pnl));
-                        obj.insert("plus_moins_value_pct".to_string(), json!(pnl_pct));
-                    }
+                // Same valuation rule as the async collection pass: a spot
+                // only re-values the (EUR) position when quoted in EUR. A
+                // currency skip is recorded as a collection issue by
+                // `apply_collection_result` once the line is enriched.
+                let outcome = crate::native_collection_helpers::sync_position_from_market(
+                    pos,
+                    market.unwrap_or(&Value::Null),
+                );
+                if outcome.applied() {
                     enriched_count += 1;
-                } else {
+                }
+                if let Some(reason) = outcome.data_quality_reason() {
+                    crate::debug_log(&format!(
+                        "[csv-enrich] {ticker} (isin={isin}): {reason} ({outcome:?})"
+                    ));
+                }
+                if outcome == crate::native_collection_helpers::SpotSync::NoUsablePrice {
                     // Bug A secondary fix — diagnostic visibility. The API
                     // returned 200 but with no usable price (likely `source =
                     // "none"`, which means every provider chain step failed
@@ -1176,8 +1176,7 @@ fn reconcile_transactions(transactions: &[CsvTransaction], account: &str) -> Val
                         .and_then(|v| v.as_str())
                         .unwrap_or("(missing)");
                     crate::debug_log(&format!(
-                        "[csv-enrich] no usable price for {ticker} (isin={isin}): source={source}, market_price={:?}",
-                        market_price
+                        "[csv-enrich] no usable price for {ticker} (isin={isin}): source={source}"
                     ));
                 }
             }
@@ -3222,6 +3221,43 @@ fn resolve_native_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Record a per-line data-quality skip: a `data_quality_weak` entry in
+/// `collection_issues` (with `extra` fields merged in) plus the
+/// `collection-issue-detected` event the UI listens to.
+#[allow(clippy::too_many_arguments)]
+fn record_position_data_quality_issue(
+    collection_issues: &mut Vec<Value>,
+    run_id: &str,
+    ticker: &str,
+    name: &str,
+    isin: &str,
+    reason: &str,
+    detail: &str,
+    extra: Value,
+) {
+    let mut issue = json!({
+        "type": "data_quality_weak",
+        "ticker": ticker,
+        "nom": name,
+        "isin": isin,
+        "reasons": [reason],
+        "at": now_iso_string(),
+    });
+    if let (Some(target), Some(fields)) = (issue.as_object_mut(), extra.as_object()) {
+        for (key, value) in fields {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    collection_issues.push(issue);
+    crate::emit_event("alfred://collection-issue-detected", json!({
+        "run_id": run_id,
+        "ticker": ticker,
+        "nom": name,
+        "reason": reason,
+        "detail": detail,
+    }));
+}
+
 fn apply_collection_result(
     result: crate::native_collection_dispatch::CollectionResult,
     snapshot: &Value,
@@ -3308,33 +3344,55 @@ fn apply_collection_result(
         // suspect, so we preserve the CSV-parsed prix_actuel verbatim and
         // emit a `collection-issue-detected` event so the UI can surface
         // the skip (P1-56 will render this as a pre-run warning).
+        //
+        // Currency gate (2026-12-26) — the spot only re-values the EUR
+        // position when quoted in EUR; a DKK / GBp / unstated-currency spot
+        // leaves the position's own price in place and is surfaced here.
         if let Some(slot) = positions_by_index[result.index].as_mut() {
-            if crate::native_collection_helpers::has_canonical_resolution(slot) {
-                crate::native_collection_helpers::sync_position_from_market(
+            let issue_isin = as_text(slot.get("isin"));
+            let skipped = if crate::native_collection_helpers::has_canonical_resolution(slot) {
+                let outcome = crate::native_collection_helpers::sync_position_from_market(
                     slot,
                     &result.market_row,
                 );
+                outcome.data_quality_reason().map(|reason| {
+                    let quote = crate::native_collection_helpers::market_quote_currency(
+                        &result.market_row,
+                    );
+                    let detail = match outcome {
+                        crate::native_collection_helpers::SpotSync::AppliedUnverified => {
+                            "Market spot currency not stated — applied as the line's only price, unverified"
+                        }
+                        _ => "Market spot not quoted in the position currency — position price preserved",
+                    };
+                    (
+                        reason,
+                        detail,
+                        json!({
+                            "quote_currency": quote,
+                            "position_currency": crate::native_collection_helpers::POSITION_CURRENCY,
+                            "spot_price": result.market_row.get("prix_actuel").cloned().unwrap_or(Value::Null),
+                        }),
+                    )
+                })
             } else {
-                let issue_isin = slot
-                    .get("isin")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                collection_issues.push(json!({
-                    "type": "data_quality_weak",
-                    "ticker": ticker.clone(),
-                    "nom": name.clone(),
-                    "isin": issue_isin,
-                    "reasons": ["enrichment_skipped_unresolved"],
-                    "at": now_iso_string(),
-                }));
-                crate::emit_event("alfred://collection-issue-detected", json!({
-                    "run_id": run_id,
-                    "ticker": ticker,
-                    "nom": name,
-                    "reason": "enrichment_skipped_unresolved",
-                    "detail": "ISIN resolver failed — CSV price preserved to prevent market false-match",
-                }));
+                Some((
+                    "enrichment_skipped_unresolved",
+                    "ISIN resolver failed — CSV price preserved to prevent market false-match",
+                    json!({}),
+                ))
+            };
+            if let Some((reason, detail, extra)) = skipped {
+                record_position_data_quality_issue(
+                    collection_issues,
+                    run_id,
+                    &ticker,
+                    &name,
+                    &issue_isin,
+                    reason,
+                    detail,
+                    extra,
+                );
             }
         }
     }

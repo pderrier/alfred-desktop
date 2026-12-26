@@ -221,7 +221,7 @@ fn catalog_from_models_body(body: &Value) -> Vec<CatalogEntry> {
 
 /// GET `{base}/models`, refreshing the ChatGPT token once on a 401.
 fn list_catalog(auth: &NativeAuth) -> Result<Vec<CatalogEntry>> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout(Duration::from_secs(MODEL_DISCOVERY_TIMEOUT_SECS))
         .build();
     let url = format!("{}/models", auth.base);
@@ -855,7 +855,7 @@ pub fn validate_api_key() -> Result<Value> {
     let auth = api_key_auth()?;
     let key = auth.source.bearer()?;
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout(Duration::from_secs(10))
         .build();
 
@@ -996,7 +996,7 @@ fn call_responses_streamed(
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::net::agent_builder()
             .timeout(remaining.min(Duration::from_secs(300)))
             .build();
 

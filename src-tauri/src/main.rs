@@ -60,6 +60,7 @@ mod llm_prompts;
 mod llm_usage;
 mod mcp_progress_relay;
 mod mcp_server;
+mod net;
 #[path = "services/macro_briefing.rs"]
 mod macro_briefing;
 #[path = "services/native_mcp_analysis.rs"]

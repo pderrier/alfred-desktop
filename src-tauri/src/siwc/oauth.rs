@@ -395,7 +395,7 @@ pub fn classify_token_error(status: Option<u16>, body: &str) -> TokenEndpointErr
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::net::agent_builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .redirects(0)
         .build()

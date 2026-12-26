@@ -59,7 +59,7 @@ pub(crate) fn refresh_clerk_token() -> Result<String> {
 
     // POST /v1/client/sessions/{sid}/tokens to get a fresh JWT
     let url = format!("https://clerk.finary.com/v1/client/sessions/{session_id}/tokens?_clerk_js_version=5");
-    let response: Value = ureq::post(&url)
+    let response: Value = crate::net::agent().post(&url)
         .set("Cookie", &format!("__client={client_cookie}"))
         .set("Origin", "https://app.finary.com")
         .set("Referer", "https://app.finary.com/")
@@ -137,7 +137,7 @@ fn resolve_clerk_session_id(client_cookie: &str) -> Result<String> {
         }
     }
     // 2. Query Clerk REST API
-    let client_info: Value = ureq::get("https://clerk.finary.com/v1/client?_clerk_js_version=5")
+    let client_info: Value = crate::net::agent().get("https://clerk.finary.com/v1/client?_clerk_js_version=5")
         .set("Cookie", &format!("__client={client_cookie}"))
         .set("Origin", "https://app.finary.com")
         .set("Referer", "https://app.finary.com/")
@@ -308,16 +308,42 @@ const FINARY_API_BASE: &str = "https://api.finary.com";
 
 fn finary_api_get(path: &str, token: &str) -> Result<Value> {
     let url = format!("{FINARY_API_BASE}{path}");
-    let response: Value = ureq::get(&url)
+    let response: Value = crate::net::agent().get(&url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/json")
         .set("User-Agent", BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(15))
         .call()
-        .map_err(|e| anyhow!("finary_api_request_failed:{e}"))?
+        .map_err(finary_request_error)?
         .into_json()
         .map_err(|e| anyhow!("finary_api_parse_failed:{e}"))?;
     Ok(response)
+}
+
+/// Error code prefix for a Finary API call that never got an HTTP answer
+/// (DNS, connect, TLS, timeout) — distinct from an HTTP status refusal so
+/// callers and the UI can tell "network" from "session rejected".
+const FINARY_NETWORK_UNREACHABLE: &str = "finary_network_unreachable";
+
+fn finary_request_error(e: ureq::Error) -> anyhow::Error {
+    match e {
+        ureq::Error::Status(..) => anyhow!("finary_api_request_failed:{e}"),
+        ureq::Error::Transport(_) => anyhow!("{FINARY_NETWORK_UNREACHABLE}:{e}"),
+    }
+}
+
+/// Error for the browser login when the user closed Chrome before Alfred
+/// validated a session. If the last validation attempt failed at the network
+/// layer, the login itself most likely succeeded in the browser and Alfred
+/// could not reach Finary — say so instead of blaming the closed browser.
+fn browser_closed_error(last_validation_error: Option<&str>) -> anyhow::Error {
+    match last_validation_error {
+        Some(err) if err.starts_with(FINARY_NETWORK_UNREACHABLE) => anyhow!(
+            "{FINARY_NETWORK_UNREACHABLE}:Finary login was completed in the browser but Alfred could not reach the Finary servers to validate it ({})",
+            err.trim_start_matches(FINARY_NETWORK_UNREACHABLE).trim_start_matches(':')
+        ),
+        _ => anyhow!("finary_browser_closed:browser was closed before a valid session was detected"),
+    }
 }
 
 fn fetch_finary_snapshot_with_token(token: &str) -> Result<Value> {
@@ -390,6 +416,9 @@ fn run_browser_login() -> Result<Value> {
     let timeout = Duration::from_secs(300);
     let poll_interval = Duration::from_secs(3);
     let start = std::time::Instant::now();
+    // Why the most recent session validation failed, so a closed browser
+    // after a network failure is reported as the network failure.
+    let mut last_validation_error: Option<String> = None;
 
     // Give Chrome a moment to start the debug server
     thread::sleep(Duration::from_secs(2));
@@ -403,7 +432,12 @@ fn run_browser_login() -> Result<Value> {
         // Try extracting session + Clerk credentials via CDP
         if let Ok(extraction) = extract_session_via_cdp(debug_port) {
             if !extraction.session_token.is_empty() {
-                if finary_api_get("/users/me", &extraction.session_token).is_ok() {
+                let validation = finary_api_get("/users/me", &extraction.session_token);
+                if let Err(e) = &validation {
+                    crate::debug_log(&format!("finary: browser session validation failed: {e}"));
+                    last_validation_error = Some(e.to_string());
+                }
+                if validation.is_ok() {
                     let ts = now_iso_string();
                     let session = json!({
                         "session_state": "valid",
@@ -432,7 +466,7 @@ fn run_browser_login() -> Result<Value> {
 
         // Check if Chrome was closed by user
         if let Ok(Some(_exit)) = child.try_wait() {
-            break Err(anyhow!("finary_browser_closed:browser was closed before a valid session was detected"));
+            break Err(browser_closed_error(last_validation_error.as_deref()));
         }
 
         thread::sleep(poll_interval);
@@ -487,7 +521,7 @@ struct CdpExtraction {
 fn extract_session_via_cdp(port: u16) -> Result<CdpExtraction> {
     use tungstenite::connect;
 
-    let pages: Vec<Value> = ureq::get(&format!("http://127.0.0.1:{port}/json/list"))
+    let pages: Vec<Value> = crate::net::agent().get(&format!("http://127.0.0.1:{port}/json/list"))
         .timeout(Duration::from_secs(2))
         .call()
         .map_err(|e| anyhow!("cdp_list_failed:{e}"))?
@@ -644,7 +678,7 @@ pub fn session_connect(payload: Option<Value>) -> Result<Value> {
         if !email.is_empty() && !password.is_empty() {
             // Attempt direct API login
             let body = json!({ "email": email, "password": password });
-            match ureq::post(&format!("{FINARY_API_BASE}/auth/signin"))
+            match crate::net::agent().post(&format!("{FINARY_API_BASE}/auth/signin"))
                 .set("Content-Type", "application/json")
                 .timeout(Duration::from_secs(10))
                 .send_json(&body)
@@ -732,4 +766,39 @@ pub fn list_accounts() -> Result<Value> {
         .collect();
     let count = summary.len();
     Ok(json!({ "accounts": summary, "count": count }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_failure_is_a_network_error_not_a_session_refusal() {
+        // Nothing listens on a just-closed local port: connect is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let err = crate::net::agent()
+            .get(&format!("http://127.0.0.1:{port}/users/me"))
+            .timeout(Duration::from_secs(2))
+            .call()
+            .unwrap_err();
+        assert!(finary_request_error(err).to_string().starts_with("finary_network_unreachable:"));
+
+        let refused = ureq::Error::Status(401, ureq::Response::new(401, "Unauthorized", "").unwrap());
+        assert!(finary_request_error(refused).to_string().starts_with("finary_api_request_failed:"));
+    }
+
+    #[test]
+    fn closed_browser_after_network_failure_reports_the_network() {
+        let msg = browser_closed_error(Some("finary_network_unreachable:api.example.test: timed out")).to_string();
+        assert!(msg.starts_with("finary_network_unreachable:"), "{msg}");
+        assert!(msg.contains("could not reach the Finary servers"));
+        assert!(msg.contains("timed out"));
+    }
+
+    #[test]
+    fn closed_browser_without_network_failure_keeps_the_closed_code() {
+        for last in [None, Some("finary_api_request_failed:status 401")] {
+            assert!(browser_closed_error(last).to_string().starts_with("finary_browser_closed:"));
+        }
+    }
 }

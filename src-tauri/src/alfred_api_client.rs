@@ -939,7 +939,7 @@ fn api_get_once(path: &str, timeout: u64) -> ApiGetOutcome {
         None => return ApiGetOutcome::Err(anyhow!("alfred_api_not_configured")),
     };
     let url = format!("{base}{path}");
-    let req = apply_auth(ureq::get(&url), path).timeout(Duration::from_secs(timeout));
+    let req = apply_auth(crate::net::agent().get(&url), path).timeout(Duration::from_secs(timeout));
     match req.call() {
         Ok(resp) => match resp.into_json() {
             Ok(value) => ApiGetOutcome::Ok(value),
@@ -1104,7 +1104,7 @@ fn api_get(path: &str, timeout: u64) -> Result<Value> {
 fn api_post(path: &str, body: &Value) -> bool {
     let Some(base) = api_url() else { return false };
     let url = format!("{base}{path}");
-    let req = apply_auth(ureq::post(&url), path)
+    let req = apply_auth(crate::net::agent().post(&url), path)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(5));
     let outcome = req.send_string(&serde_json::to_string(body).unwrap_or_default());
@@ -1408,7 +1408,7 @@ pub struct AdminProcessStats {
 pub fn admin_check() -> Result<bool> {
     let base = api_url().ok_or_else(|| anyhow!("alfred_api_not_configured"))?;
     let url = format!("{base}/admin/check");
-    let req = apply_auth(ureq::get(&url), "/admin/check")
+    let req = apply_auth(crate::net::agent().get(&url), "/admin/check")
         .timeout(Duration::from_secs(TIMEOUT_SECS));
     match req.call() {
         // 204 NoContent is the exact contract from the server handler.
@@ -1716,7 +1716,7 @@ pub fn redeem_code(code: &str) -> Result<Value> {
     let base = api_url().ok_or_else(|| anyhow!("alfred_api_not_configured"))?;
     let url = format!("{base}/redeem");
     let body = serde_json::json!({ "code": trimmed, "machine_hash": machine_fingerprint() });
-    let req = apply_auth(ureq::post(&url), "/redeem")
+    let req = apply_auth(crate::net::agent().post(&url), "/redeem")
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(TIMEOUT_SECS));
     match req.send_string(&serde_json::to_string(&body).unwrap_or_default()) {
@@ -1768,7 +1768,7 @@ pub(crate) fn classify_redeem_error(status: u16, body: &Value) -> String {
 fn api_post_json(path: &str, body: &Value) -> Result<Value> {
     let base = api_url().ok_or_else(|| anyhow!("alfred_api_not_configured"))?;
     let url = format!("{base}{path}");
-    let req = apply_auth(ureq::post(&url), path)
+    let req = apply_auth(crate::net::agent().post(&url), path)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(TIMEOUT_SECS));
     let result = req.send_string(&serde_json::to_string(body).unwrap_or_default());
@@ -1932,7 +1932,7 @@ pub fn start_run_session() -> Result<RunStartOutcome> {
     };
     let path = "/run/start";
     let url = format!("{base}{path}");
-    let req = apply_auth(ureq::post(&url), path)
+    let req = apply_auth(crate::net::agent().post(&url), path)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(RUN_START_TIMEOUT_SECS));
 
@@ -2040,7 +2040,7 @@ pub(crate) fn renew_run_session(run_session_id: &str) -> Result<RenewOutcome> {
     let base = api_url().ok_or_else(|| anyhow!("alfred_api_not_configured"))?;
     let path = "/run/renew";
     let url = format!("{base}{path}");
-    let req = apply_auth(ureq::post(&url), path)
+    let req = apply_auth(crate::net::agent().post(&url), path)
         .set("X-Run-Session", run_session_id)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(RUN_START_TIMEOUT_SECS));
@@ -2605,7 +2605,7 @@ mod tests {
         // Connecting to port 0 on loopback is guaranteed to fail at the
         // transport layer (no listener), exercising the Transport arm
         // without any network dependency.
-        let outcome = ureq::post("http://127.0.0.1:0/x")
+        let outcome = crate::net::agent().post("http://127.0.0.1:0/x")
             .timeout(Duration::from_millis(200))
             .send_string("{}");
         assert!(
@@ -2629,7 +2629,7 @@ mod tests {
         clear_active_run_session();
         set_active_run_session("test-session-id", u64::MAX);
 
-        let raw = ureq::get("https://example.test/api/news");
+        let raw = crate::net::agent().get("https://example.test/api/news");
         let signed = apply_auth(raw, "/api/news");
         // ureq::Request doesn't expose headers via a public iterator,
         // but the request can be converted back to a fmt::Debug shape
@@ -2651,7 +2651,7 @@ mod tests {
         redirect_session_bridge_to_temp_dir();
         clear_active_run_session();
 
-        let raw = ureq::get("https://example.test/run/start");
+        let raw = crate::net::agent().get("https://example.test/run/start");
         let signed = apply_auth(raw, "/run/start");
         let dbg = format!("{signed:?}");
         assert!(
@@ -2806,7 +2806,7 @@ mod tests {
             "/redeem",
             "/api/macro", // BUG-1 (2026-06-08): home macro briefing, pre-run, auth-only
         ] {
-            let raw = ureq::get(&format!("https://example.test{path}"));
+            let raw = crate::net::agent().get(&format!("https://example.test{path}"));
             let signed = apply_auth(raw, path);
             let dbg = format!("{signed:?}");
             assert!(
@@ -2817,7 +2817,7 @@ mod tests {
 
         // Sanity: a non-exempt path during the same run still gets the
         // header. Pins the exemption to the path, not a global toggle.
-        let raw = ureq::get("https://example.test/api/news");
+        let raw = crate::net::agent().get("https://example.test/api/news");
         let signed = apply_auth(raw, "/api/news");
         let dbg = format!("{signed:?}");
         assert!(
@@ -2848,7 +2848,7 @@ mod tests {
         std::env::set_var("ALFRED_API_SECRET", "test-secret-for-hmac");
 
         for path in ["/admin/usage", "/license/activate"] {
-            let raw = ureq::get(&format!("https://example.test{path}"));
+            let raw = crate::net::agent().get(&format!("https://example.test{path}"));
             let signed = apply_auth(raw, path);
             let dbg = format!("{signed:?}").to_lowercase();
             assert!(

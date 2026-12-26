@@ -573,7 +573,7 @@ mod tests {
                 q["redirect_uri"], q["state"]
             );
             std::thread::spawn(move || {
-                let _ = ureq::get(&callback).call();
+                let _ = crate::net::agent().get(&callback).call();
             });
             Ok(())
         });

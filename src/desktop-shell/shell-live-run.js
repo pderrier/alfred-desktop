@@ -6,14 +6,22 @@
  * State transitions are pure (live-run-model.js); this module keeps the state
  * of the active run and paints #ws-live. Inputs: polled `line_status`
  * snapshots (authoritative), Tauri push events (line-progress / line-done /
- * run-stage / run-narration), and run lifecycle calls from app.js.
+ * run-stage / run-narration / run-activity), and run lifecycle calls from
+ * app.js.
+ *
+ * Between two narrations the « En direct » strip and the per-line activity
+ * show what the engine is doing right now (step, tool call, web search,
+ * streamed text) with the age of the last backend event. Activity repaints
+ * are throttled and touch only those nodes; a finished line opens its detail
+ * while the run goes on.
  */
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import {
   LINE_STATES, LINE_FILTERS, reduceLine, matchesFilter, countLines, toStage, advanceStage, stageFromLines,
   estimateRemainingMs, formatEta, buildStageStrip, journal, pushJournal, clockLabel,
+  describeActivity, activityAgeLabel, isActivityQuiet, canOpenLineDetail,
 } from "/desktop-shell/live-run-model.js";
-import { signalChipHtml } from "/desktop-shell/signal-view.js";
+import { signalChipHtml, signalTone } from "/desktop-shell/signal-view.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,12 +37,18 @@ function emptyLive() {
     runId: null, account: "", startedAt: null, lines: new Map(), names: new Map(), stage: "collect",
     collection: null, collectEndAt: null, firstStartAt: null, journal: [], narration: null,
     filter: "all", ended: null, synthesisActive: false, parallelism: null, model: "",
+    activity: null, lineActivity: new Map(), lastEventAt: null,
   };
 }
 
 let live = emptyLive();
-let handlers = { onStop: null, onSeeResult: null, onChange: null };
+let handlers = { onStop: null, onOpenLine: null, onChange: null };
 let paintQueued = false;
+let activityPaintTimer = null;
+let ageTimer = null;
+
+/** Activity repaints at most this often (streaming deltas never thrash the DOM). */
+const ACTIVITY_PAINT_MS = 250;
 
 export function setActiveRunInProgress(active) { activeRunInProgress = active; }
 export function isActiveRunInProgress() { return activeRunInProgress; }
@@ -44,11 +58,21 @@ export function setLiveRunActiveId(runId) {
 }
 export function getLiveRunActiveId() { return liveRunActiveId; }
 
-/** Wire the live view's buttons and the change listener (sidebar, header). */
-export function initLiveRunView({ onStop, onSeeResult, onChange }) {
-  handlers = { onStop, onSeeResult, onChange };
+/** Wire the live view's buttons, finished lines and the change listener (sidebar, header). */
+export function initLiveRunView({ onStop, onOpenLine, onChange }) {
+  handlers = { onStop, onOpenLine, onChange };
   $("live-stop")?.addEventListener("click", () => handlers.onStop?.());
-  $("live-see-result")?.addEventListener("click", () => handlers.onSeeResult?.());
+  // Delegated on the list container: survives every repaint of the rows.
+  const openLine = (e) => {
+    const row = e.target.closest("[data-open]");
+    if (!row || !canOpenLineDetail(live.lines.get(row.dataset.open))) return;
+    e.preventDefault();
+    handlers.onOpenLine?.(row.dataset.open);
+  };
+  $("live-lines")?.addEventListener("click", openLine);
+  $("live-lines")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") openLine(e);
+  });
   $("live-filters")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-f]");
     if (!b) return;
@@ -62,6 +86,7 @@ export function startLiveRun({ runId = null, account = "", positions = [], paral
   live = { ...emptyLive(), runId, account, startedAt: Date.now(), parallelism, model };
   setLiveRunContext(positions);
   for (const ticker of live.names.keys()) live.lines.set(ticker, reduceLine(null, "waiting").entry);
+  startAgeTimer();
   schedulePaint();
 }
 
@@ -101,6 +126,7 @@ function applyLine(ticker, raw, authoritative) {
   const now = Date.now();
   const { entry, transition } = reduceLine(live.lines.get(t), raw, { at: now, authoritative });
   live.lines.set(t, entry);
+  if (!authoritative) live.lastEventAt = now;
   if (entry.state !== "wait" && live.firstStartAt == null) live.firstStartAt = now;
   if (transition === "done") live.journal = pushJournal(live.journal, journal.lineDone(nameOf(t), entry.signal, entry.conviction, now));
   if (transition === "retry") live.journal = pushJournal(live.journal, journal.lineRetry(nameOf(t), now));
@@ -156,6 +182,21 @@ export function noteSynthesisProgress() {
   schedulePaint();
 }
 
+/**
+ * One live activity of the engine (`alfred://run-activity`): `line` is a
+ * ticker, `__synthesis__`, or "" for batch-level text.
+ */
+export function noteLiveActivity(line, label) {
+  const described = describeActivity(label);
+  if (!described) return;
+  const now = Date.now();
+  const t = String(line || "").toUpperCase();
+  live.activity = { line: t, ...described, at: now };
+  live.lastEventAt = now;
+  if (t && t !== "__SYNTHESIS__") live.lineActivity.set(t, { ...described, at: now });
+  scheduleActivityPaint();
+}
+
 /** A narration from the run narrator. */
 export function addNarration(message) {
   const entry = journal.narration(message, Date.now());
@@ -169,6 +210,7 @@ export function addNarration(message) {
 export function endLiveRun(kind) {
   if (!live.runId && !live.lines.size) return;
   live.ended = kind;
+  stopAgeTimer();
   const now = Date.now();
   if (kind === "completed") {
     live.stage = "end";
@@ -181,9 +223,9 @@ export function endLiveRun(kind) {
   schedulePaint();
 }
 
-/** True when a live view exists for this account (running or just ended). */
-export function hasLiveViewFor(account) {
-  return Boolean(account) && live.account === account && (activeRunInProgress || live.ended !== null);
+/** True while the run of `account` is going. */
+export function isLiveRunFor(account) {
+  return Boolean(account) && activeRunInProgress && live.account === account;
 }
 
 /** Amber chip when the narrator degraded (P0-2). */
@@ -220,6 +262,72 @@ export function renderTopBarProgress(runSummary) {
 
 // ── Painting ─────────────────────────────────────────────────────────────
 
+function scheduleActivityPaint() {
+  if (activityPaintTimer) return;
+  activityPaintTimer = setTimeout(() => {
+    activityPaintTimer = null;
+    paintActivity();
+  }, ACTIVITY_PAINT_MS);
+}
+
+/** The age of the last event is real time: refresh it every second while the run goes. */
+function startAgeTimer() {
+  stopAgeTimer();
+  ageTimer = setInterval(paintActivity, 1000);
+}
+
+function stopAgeTimer() {
+  if (ageTimer) clearInterval(ageTimer);
+  ageTimer = null;
+}
+
+function activityWho(line) {
+  if (line === "__SYNTHESIS__") return "Synthèse du plan";
+  if (!line) return "Analyse des lignes";
+  return live.names.get(line) || line;
+}
+
+const IN_FLIGHT = new Set(["collect", "analyze", "retry"]);
+
+/** Activity text of a line in flight (latest of the activity stream and its status label). */
+function lineActivityText(ticker, entry) {
+  if (!IN_FLIGHT.has(entry.state)) return "";
+  const act = live.lineActivity.get(ticker);
+  return (act || describeActivity(entry.progress))?.text || "";
+}
+
+/** « En direct » strip + per-line activity — only these nodes, no list rebuild. */
+function paintActivity() {
+  const strip = $("live-activity");
+  if (strip) {
+    const running = activeRunInProgress && live.ended === null;
+    strip.classList.toggle("hidden", !running);
+    if (running) {
+      const now = Date.now();
+      const act = live.activity;
+      const quiet = isActivityQuiet(live.lastEventAt, now);
+      strip.classList.toggle("quiet", quiet);
+      strip.dataset.kind = act?.kind || "";
+      strip.querySelector("[data-who]").textContent = act ? activityWho(act.line) : "";
+      strip.querySelector("[data-what]").textContent = act ? act.text : "en attente du premier signal du moteur…";
+      const age = live.lastEventAt == null ? "" : activityAgeLabel(now - live.lastEventAt);
+      strip.querySelector("time").textContent = quiet ? `aucun signal ${age.replace("il y a", "depuis")}` : age;
+      if (act && strip.dataset.at !== String(act.at)) {
+        strip.dataset.at = String(act.at);
+        strip.classList.remove("beat");
+        void strip.offsetWidth; // restart the pulse: one beat per real event
+        strip.classList.add("beat");
+      }
+    }
+  }
+  document.querySelectorAll("#live-lines [data-act-line]").forEach((node) => {
+    const t = node.dataset.actLine;
+    const entry = live.lines.get(t);
+    const text = entry ? lineActivityText(t, entry) : "";
+    if (node.textContent !== text) node.textContent = text;
+  });
+}
+
 function schedulePaint() {
   if (paintQueued) return;
   paintQueued = true;
@@ -239,6 +347,7 @@ function stageHtml(s) {
 
 function lineHtml(ticker, entry) {
   const st = LINE_STATES[entry.state];
+  const open = canOpenLineDetail(entry);
   let right;
   if (entry.state === "done") {
     right = `${signalChipHtml(entry.signal) || '<span class="chip quiet">Terminée</span>'}<span class="num">${clockLabel(entry.doneAt)}</span>`;
@@ -248,8 +357,15 @@ function lineHtml(ticker, entry) {
     right = `<span>${escapeHtml(st.label)}</span>`;
   }
   const name = live.names.get(ticker);
-  return `<div class="ln st-${entry.state}"><span class="ic" aria-hidden="true">${st.icon}</span>
-    <div class="nm"><b>${escapeHtml(ticker)}</b>${name ? `<div>${escapeHtml(name)}</div>` : ""}</div>
+  const attrs = open
+    ? ` data-open="${escapeHtml(ticker)}" role="button" tabindex="0" title="Voir le détail de ${escapeHtml(name || ticker)}"`
+    : "";
+  const act = IN_FLIGHT.has(entry.state)
+    ? `<div class="act" data-act-line="${escapeHtml(ticker)}">${escapeHtml(lineActivityText(ticker, entry))}</div>`
+    : "";
+  const tone = entry.state === "done" ? ` tone-${signalTone(entry.signal)}` : "";
+  return `<div class="ln st-${entry.state}${tone}${open ? " open" : ""}"${attrs}><span class="ic" aria-hidden="true">${st.icon}</span>
+    <div class="nm"><b>${escapeHtml(ticker)}</b>${name ? `<div>${escapeHtml(name)}</div>` : ""}${act}</div>
     <div class="right">${right}</div></div>`;
 }
 
@@ -266,7 +382,6 @@ function paint() {
   const countNode = $("live-count");
   if (countNode) countNode.textContent = counts.all ? `${counts.done}/${counts.all} lignes${counts.fail ? ` · ${counts.fail} en échec` : ""}` : "";
   $("live-stop")?.classList.toggle("hidden", !activeRunInProgress || live.ended !== null);
-  $("live-see-result")?.classList.toggle("hidden", live.ended === null);
 
   const now = $("live-narr-now");
   if (now && live.narration) {
@@ -290,5 +405,6 @@ function paint() {
       ? shown.map(([t, e]) => lineHtml(t, e)).join("")
       : `<p class="panel-empty">${counts.all ? "Aucune ligne dans ce filtre." : "Alfred récupère la liste de tes lignes…"}</p>`;
   }
+  paintActivity();
   handlers.onChange?.(getLiveSummary());
 }

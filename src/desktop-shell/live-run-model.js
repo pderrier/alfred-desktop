@@ -285,3 +285,89 @@ export function clockLabel(at) {
   if (!Number.isFinite(d.getTime())) return "";
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
+
+// ── Live activity (alfred://run-activity, line progress labels) ─────────
+
+/** No backend event for this long ⇒ the activity strip says so (ms). */
+export const ACTIVITY_QUIET_MS = 45_000;
+
+const quote = (s) => `« ${s} »`;
+
+/**
+ * Backend progress labels (codex and native LLM clients, MCP tools) → the
+ * live view's French wording, with a kind for the icon/tone:
+ * `step` (a pipeline step), `think` (reasoning), `search` (web search),
+ * `tool` (tool call), `write` (the model writes its answer), `stream`
+ * (streamed text tail), `retry`. Unknown labels are shown as they are.
+ * @returns {{kind: string, text: string}|null} null for an empty label
+ */
+export function describeActivity(label) {
+  let s = String(label || "").trim().replace(/\.\.\./g, "…");
+  if (!s) return null;
+  const tail = s.match(/^…\s*(.+)$/s);
+  if (tail) return { kind: "stream", text: quote(`…${tail[1].trim()}`) };
+  s = s.replace(/…$/, "").trim();
+  let m;
+  if ((m = s.match(/^thinking:\s*(.*)$/s))) return { kind: "think", text: m[1] ? `réfléchit : ${quote(`…${m[1].trim()}`)}` : "réfléchit" };
+  if ((m = s.match(/^writing \(([\d.]+)kB\)$/))) return { kind: "write", text: `rédige sa réponse (${m[1].replace(".", ",")} ko)` };
+  if ((m = s.match(/^searching:\s*(.+)$/))) return { kind: "search", text: `recherche web : ${quote(m[1])}` };
+  if ((m = s.match(/^web search \((\d+)\)$/))) return { kind: "search", text: `recherche web n° ${m[1]}` };
+  if ((m = s.match(/^calling (.+)$/))) return { kind: "tool", text: `appelle l'outil ${m[1]}` };
+  if ((m = s.match(/^refining analysis \(step (\d+)\)$/))) return { kind: "think", text: `affine l'analyse (étape ${m[1]})` };
+  if ((m = s.match(/^round (\d+)$/))) return { kind: "step", text: `échange n° ${m[1]} avec le modèle` };
+  if ((m = s.match(/^retry (\d+)\/(\d+)$/))) return { kind: "retry", text: `nouvelle tentative ${m[1]}/${m[2]}` };
+  if ((m = s.match(/^fixing:\s*(.+)$/))) return { kind: "retry", text: `corrige : ${m[1]}` };
+  if ((m = s.match(/^banning noise:\s*(.+)$/))) return { kind: "step", text: `écarte une actualité hors sujet (${m[1]})` };
+  const STEPS = {
+    "writing recommendation": ["write", "rédige la recommandation"],
+    "analyzing data": ["think", "analyse les données"],
+    "evaluating fundamentals": ["think", "évalue les fondamentaux"],
+    "assessing risks": ["think", "évalue les risques"],
+    "searching the web": ["search", "recherche sur le web"],
+    "loading context": ["step", "charge les données de la ligne"],
+    "validating recommendation": ["step", "vérifie la recommandation"],
+    "checking coverage": ["step", "vérifie que chaque ligne est couverte"],
+    "synthesis validated — composing report": ["write", "synthèse validée, rédaction du rapport"],
+    "persisting fundamentals": ["step", "enregistre les fondamentaux"],
+    "sharing insights": ["step", "partage les enseignements"],
+    "caching deep news": ["step", "met en mémoire l'actualité"],
+    composing: ["write", "rédige"],
+  };
+  const known = STEPS[s];
+  return known ? { kind: known[0], text: known[1] } : { kind: "step", text: s };
+}
+
+/** « à l'instant », « il y a 12 s », « il y a 1 min 05 » — age of the last event. */
+export function activityAgeLabel(ms) {
+  if (!Number.isFinite(ms) || ms < 3000) return "à l'instant";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `il y a ${s} s`;
+  return `il y a ${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")}`;
+}
+
+/** True when no backend event arrived for `ACTIVITY_QUIET_MS`. */
+export function isActivityQuiet(lastAt, now) {
+  return Number.isFinite(lastAt) && now - lastAt >= ACTIVITY_QUIET_MS;
+}
+
+/** A line of the live list opens its detail once its analysis is done. */
+export function canOpenLineDetail(entry) {
+  return entry?.state === "done";
+}
+
+// ── Workspace mode ───────────────────────────────────────────────────────
+
+/**
+ * Which view the workspace shows — decided by the run, never by the user:
+ * the live view while the run of the account on screen is going and the run
+ * on screen is that run; the result otherwise (the finished run, or an
+ * earlier run picked from the history while a new one is going).
+ * @param {{runActive: boolean, liveAccount: string, liveRunId: string|null,
+ *   selectedAccount: string|null, selectedRunId: string|null}} input
+ * @returns {"live"|"result"}
+ */
+export function workspaceModeFor({ runActive, liveAccount, liveRunId, selectedAccount, selectedRunId }) {
+  if (!runActive || !liveAccount || selectedAccount !== liveAccount) return "result";
+  if (selectedRunId && liveRunId && selectedRunId !== liveRunId) return "result";
+  return "live";
+}

@@ -131,6 +131,7 @@ fn dispatch_event(run_id: &str, event: &Value) {
         }
         "synthesis_progress" => {
             let progress = event.get("progress").and_then(|v| v.as_str()).unwrap_or("");
+            crate::run_activity::publish(run_id, crate::run_stats::SYNTHESIS_LINE, progress);
             crate::run_state_cache::cache_line_status(
                 run_id,
                 "__synthesis__",

@@ -6,12 +6,6 @@
   --sea-muted: var(--text-secondary);
   --panel-soft: var(--surface-card);
   --line-soft: var(--border-soft);
-  --buy: var(--state-success);
-  --sell: var(--state-error);
-  --neutral: var(--state-loading);
-  --zone-workflow: rgba(142, 202, 230, 0.14);
-  --zone-inspection: rgba(244, 196, 106, 0.12);
-  --zone-ops: rgba(103, 207, 142, 0.1);
 }
 
 html, body {
@@ -155,7 +149,7 @@ body {
   width: 40%;
   height: 100%;
   border-radius: 3px;
-  background: linear-gradient(90deg, #2ecc71, #4ecdc4);
+  background: linear-gradient(90deg, var(--ai), var(--data));
   animation: splash-loading 1.4s ease-in-out infinite;
 }
 
@@ -265,7 +259,7 @@ body {
   cursor: pointer;
 }
 .splash-backend-option input[type="radio"] {
-  accent-color: #2f8f5d;
+  accent-color: var(--ai);
 }
 .splash-llm-section {
   margin: 0.2rem 0 0.25rem;
@@ -301,7 +295,7 @@ body {
   padding: 0.35rem 0;
   cursor: pointer;
 }
-.llm-choice-option input[type="radio"] { margin-top: 0.2rem; accent-color: #2f8f5d; }
+.llm-choice-option input[type="radio"] { margin-top: 0.2rem; accent-color: var(--ai); }
 .llm-choice-title { font-size: 0.82rem; font-weight: 600; color: var(--text-strong); }
 .llm-choice-note { grid-column: 2; margin: 0; font-size: 0.72rem; font-weight: 400; color: var(--sea-muted); }
 .llm-choice-fields { margin: 0.2rem 0 0.5rem 1.6rem; display: grid; gap: 0.4rem; min-width: 0; }
@@ -435,7 +429,7 @@ body:has(.splash-screen:not(.fade-out)) .app-layout {
   background: #9fb3c8;
 }
 
-.status-pill.tone-healthy .status-pill-dot { background: #2f8f5d; }
+.status-pill.tone-healthy .status-pill-dot { background: var(--good); }
 .status-pill.tone-degraded .status-pill-dot { background: #d4a12a; }
 .status-pill.tone-error .status-pill-dot { background: #ba4b3a; }
 .status-pill.tone-unknown .status-pill-dot { background: #9fb3c8; }
@@ -464,7 +458,7 @@ body:has(.splash-screen:not(.fade-out)) .app-layout {
   border-radius: 999px;
   background: #9fb3c8;
 }
-.auth-pill.tone-ok .auth-pill-dot { background: #2f8f5d; }
+.auth-pill.tone-ok .auth-pill-dot { background: var(--good); }
 .auth-pill.tone-ok { border-color: rgba(47, 143, 93, 0.3); }
 .auth-pill.tone-error .auth-pill-dot { background: #ba4b3a; }
 .auth-pill.tone-error { border-color: rgba(186, 75, 58, 0.3); color: #d4867a; }
@@ -819,11 +813,6 @@ main {
 
 /* Live progress detail in row — MCP tool step visible alongside ticker name */
 
-/* Live analysis visual distinction */
-.main-run-view.live-run {
-  border-left: 3px solid rgba(46, 204, 113, 0.4);
-  background: linear-gradient(90deg, rgba(46, 204, 113, 0.03) 0%, transparent 30%);
-}
 
 /* Global pipeline progress bar */
 
@@ -1141,7 +1130,7 @@ main {
   border-radius: 999px;
   display: inline-block;
 }
-.dot-ok { background: #2f8f5d; }
+.dot-ok { background: var(--good); }
 .dot-degraded { background: #d4a12a; }
 .dot-error { background: #ba4b3a; }
 .dot-unknown { background: #9fb3c8; }
@@ -1234,9 +1223,9 @@ main {
 .run-diff-summary { font-size: 0.82rem; color: var(--sea-muted); margin: 0 0 0.4rem; }
 .run-diff-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.25rem; }
 .run-diff-list li { font-size: 0.8rem; padding: 0.3rem 0.5rem; border-radius: 6px; background: color-mix(in srgb, var(--fg) 4%, transparent); }
-.diff-upgrade { color: #2a9d8f; font-weight: 600; }
-.diff-downgrade { color: #e76f51; font-weight: 600; }
-.diff-price-move { color: #e9c46a; font-weight: 600; }
+.diff-upgrade { color: var(--good); font-weight: 600; }
+.diff-downgrade { color: var(--trim); font-weight: 600; }
+.diff-price-move { color: var(--warn); font-weight: 600; }
 
 /* ── Signal badges ─────────────────────────────────────────────── */
 
@@ -1288,7 +1277,7 @@ main {
   color: var(--sea-muted);
   min-width: 6rem;
 }
-.settings-account-status.status-ok { color: #2f8f5d; }
+.settings-account-status.status-ok { color: var(--good); }
 .settings-account-status.status-error { color: #ba4b3a; }
 .danger-btn { color: #ba4b3a; border-color: #ba4b3a; }
 .danger-btn:hover { background: rgba(186, 75, 58, 0.1); }

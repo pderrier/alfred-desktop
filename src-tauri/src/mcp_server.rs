@@ -208,9 +208,7 @@ fn append_progress(data_dir: &Path, run_id: &str, event: &Value) {
 /// Append a result entry to the MCP results sidecar file.
 /// The main process merges these into the run state after each batch.
 fn append_mcp_result(data_dir: &Path, run_id: &str, result: &Value) {
-    let path = data_dir
-        .join("runtime-state")
-        .join(format!("{run_id}_mcp_results.jsonl"));
+    let path = crate::run_state::mcp_results_path(&data_dir.join("runtime-state"), run_id);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -248,45 +246,10 @@ pub fn merge_recommendation(existing: &Value, new: &Value) -> Value {
 
 fn load_run_state(data_dir: &Path, run_id: &str) -> Result<Value> {
     let mut state = crate::run_state_cache::load(data_dir, run_id)?;
-
     // Overlay sidecar results so tools like finalize_report see recommendations
-    let results_path = data_dir.join("runtime-state").join(format!("{run_id}_mcp_results.jsonl"));
+    let results_path = crate::run_state::mcp_results_path(&data_dir.join("runtime-state"), run_id);
     if let Ok(content) = std::fs::read_to_string(&results_path) {
-        for line in content.lines() {
-            let entry: Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match entry_type {
-                "recommendation" => {
-                    let line_id = entry.get("line_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let rec = entry.get("recommendation").cloned().unwrap_or(json!({}));
-                    if !line_id.is_empty() {
-                        let obj = match state.as_object_mut() {
-                            Some(o) => o,
-                            None => continue,
-                        };
-                        let pending = obj
-                            .entry("pending_recommandations")
-                            .or_insert_with(|| json!([]));
-                        if let Some(arr) = pending.as_array_mut() {
-                            let lid = line_id.to_string();
-                            arr.retain(|r| r.get("line_id").and_then(|v| v.as_str()).unwrap_or("") != lid);
-                            arr.push(rec);
-                        }
-                    }
-                }
-                "synthesis" => {
-                    if let Some(obj) = state.as_object_mut() {
-                        if let Some(cp) = entry.get("composed_payload") {
-                            obj.insert("composed_payload".to_string(), cp.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        crate::run_state::overlay_mcp_results(&mut state, &content);
     }
     Ok(state)
 }

@@ -12,6 +12,7 @@ import {
   updateLiveStage,
   noteSynthesisProgress,
   addNarration,
+  noteLiveActivity,
 } from "/desktop-shell/shell-layout.js";
 import {
   updateTickerCollectionStatus,
@@ -42,6 +43,15 @@ export function initEvents(deps) {
       const { progress } = event.payload || {};
       if (!progress || !getActiveRunId()) return;
       noteSynthesisProgress();
+    });
+
+    // Live activity of the engine (step, tool call, web search, streamed
+    // text) — the continuous signal between two narrations. Throttled in
+    // Rust (streaming labels) and repainted at most every 250 ms.
+    window.__TAURI__.event.listen("alfred://run-activity", (event) => {
+      const { line, label } = event.payload || {};
+      if (!label || !getActiveRunId()) return;
+      noteLiveActivity(line || "", label);
     });
 
     // Line done — instant recommendation display (no polling delay)

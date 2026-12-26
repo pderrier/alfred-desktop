@@ -12,6 +12,7 @@ import { buildDeleteRunToast } from "/desktop-shell/app-delete-run-modal.js";
 import { initWizard } from "/desktop-shell/app-wizard.js";
 import { showSaveToMemoryPanel, synthesizeChatForMemoryWithUI } from "/desktop-shell/line-chat.js";
 import { renderResultView, resetResultView, selectLine, showSynthesisStatus, setOrdersEmail } from "/desktop-shell/result-view.js";
+import { renderLineDetail } from "/desktop-shell/line-detail-panel.js";
 import {
   initBootstrap,
   getPendingOauthProposal,
@@ -119,6 +120,7 @@ import {
   updateLiveStage,
   endLiveRun,
   restoreLiveRunView,
+  getLiveRunActiveId,
   getSelectedAccount,
   accountAccentColor,
   renderCashLinkHint
@@ -291,15 +293,20 @@ const runOperations = createRunOperationsController({
       setStopAnalysisVisible(false);
       setActiveRunState(false);
       renderTopBarProgress({ status: "completed" });
-      // The live view stays as is (finished lines kept) with « Voir le résultat ».
+      // The live view stays (finished lines kept) until the run's result is
+      // loaded; then « Résultat » replaces it — the run decides, not the user.
       endLiveRun(event.type === "run.completed" ? "completed" : event.type === "run.aborted" ? "aborted" : "failed");
+      const endedRunId = event?.run_id || getLiveRunActiveId();
       setLiveRunActiveId(null);
+      liveLineModal?.classList.add("hidden");
       if (event?.type === "run.completed") {
         showToast("Analyse terminée : le résultat est prêt.", "success");
         // Notify Alfred overlay — Phase B: reactive triggers auto-fire
         alfredOverlay.notify("run-completed", event);
-        // Refresh to show new results
-        refreshDashboard().catch(() => {});
+        // Refresh to show the new result (renderMainPanel switches the view).
+        refreshDashboard().catch((err) => {
+          showToast(`Le résultat n'a pas pu être chargé : ${formatBridgeError(err)}`, "error");
+        });
       } else {
         // Show clear failure state — don't silently fall back to old report.
         //
@@ -321,7 +328,10 @@ const runOperations = createRunOperationsController({
         // above), NOT the raw `alfred_free_tier_exhausted:\u2026` string \u2014 same
         // single source of truth via `friendlyErrorSummary`. Generic
         // failures fall back to the raw `errorMsg` (already user-readable).
-        showSynthesisStatus(friendlyErrorSummary(errorMsg, { parseStructuredErrorCode }) ?? errorMsg, "failed");
+        // The finished lines of the stopped / failed run, then its status.
+        const showFailure = () => showSynthesisStatus(friendlyErrorSummary(errorMsg, { parseStructuredErrorCode }) ?? errorMsg, "failed");
+        if (endedRunId) showRunResult(endedRunId).then(showFailure);
+        else showFailure();
         // Refresh sidebar to show failed status (reads from in-memory index, fast)
         // Use a lightweight dashboard refresh — doesn't overwrite the failure view
         bridge.getDashboardSnapshot().then((snap) => {
@@ -337,6 +347,90 @@ const runOperations = createRunOperationsController({
   },
   onError: () => {}
 });
+
+// ── Run result loading (history, end of a run) ──────────────────
+
+/**
+ * Load run `runId` from disk and show it in « Résultat ». Returns true once
+ * shown; a load failure is a visible error toast.
+ */
+async function showRunResult(runId) {
+  try {
+    const runData = await bridge.getRunById(runId);
+    if (runData) {
+      // Unified view: run state is authoritative. Keep existing report artifact
+      // only if it belongs to the same run (for artifact fallback in the view model).
+      const snapshot = latestDashboardPayload?.snapshot || {};
+      const existingReport = snapshot.latest_report;
+      const keepReport = existingReport?.run_id === runData.run_id ? existingReport : null;
+      latestDashboardPayload = {
+        ...latestDashboardPayload,
+        snapshot: {
+          ...snapshot,
+          latest_run: runData,
+          latest_run_summary: {
+            run_id: runData.run_id, status: runData.orchestration?.status || "unknown",
+            stage: runData.orchestration?.stage || null, account: runData.account || null,
+            collected_positions_count: runData.portfolio?.positions?.length || 0,
+            pending_recommendations_count: runData.pending_recommandations?.length || 0
+          },
+          latest_report: keepReport,
+          latest_report_summary: keepReport,
+          report_history: []
+        }
+      };
+      renderReport(latestDashboardPayload);
+      renderMainPanel(latestReportModel, latestDashboardPayload);
+      renderStatusPill(null, latestFinarySessionPayload, latestDashboardPayload.snapshot.latest_run_summary);
+      // Show retry synthesis when synthesis is missing, degraded, or too short
+      const runStatus = runData.orchestration?.status || "";
+      const recoCount = (runData.pending_recommandations || []).length;
+      const syntheseLen = (runData.composed_payload?.synthese_marche || "").length;
+      const canRetry = runStatus === "completed_degraded" ||
+        (runStatus === "failed" && recoCount > 0) ||
+        (runStatus === "completed" && recoCount > 0 && syntheseLen < 200);
+      setRetrySynthesisVisible(canRetry);
+      return true;
+    }
+  } catch (err) {
+    showToast(`Impossible d'ouvrir l'analyse : ${formatBridgeError(err)}`, "error");
+  }
+  return false;
+}
+
+// ── Line detail during a run ─────────────────────────────────────
+
+const liveLineModal = document.getElementById("live-line-modal");
+document.getElementById("live-line-close")?.addEventListener("click", () => liveLineModal?.classList.add("hidden"));
+
+/**
+ * Open the detail of a line whose analysis is done while the run goes on.
+ * The run is read from disk with the finished lines not merged yet
+ * (`load_run_for_view` overlays them), and shaped by the same view model as
+ * « Résultat ».
+ */
+async function openLiveLineDetail(ticker) {
+  const runId = getLiveRunActiveId();
+  const upper = String(ticker || "").toUpperCase();
+  if (!runId || !upper) return;
+  try {
+    const run = await bridge.getRunById(runId);
+    const model = buildReportViewModel({ snapshot: { latest_run: run } });
+    const rec = (model.recommendations || []).find((r) => r.ticker === upper);
+    if (!rec) {
+      showToast(`Le détail de ${upper} n'est pas encore lisible : réessaie dans quelques secondes.`, "warning");
+      return;
+    }
+    renderLineDetail(document.getElementById("live-line-detail"), rec, {
+      account: model.account || "",
+      order: null,
+      onBack: () => liveLineModal?.classList.add("hidden"),
+    });
+    liveLineModal?.classList.remove("hidden");
+  } catch (err) {
+    showToast(`Impossible d'ouvrir le détail de ${upper} : ${formatBridgeError(err)}`, "error");
+  }
+}
 
 // ── Alfred Overlay (proactive assistant panel) ──────────────────
 
@@ -1727,46 +1821,9 @@ initShellLayout({
       restoreLiveRunView();
       return;
     }
-    try {
-      const runData = await bridge.getRunById(runId);
-      if (runData) {
-        // Unified view: run state is authoritative. Keep existing report artifact
-        // only if it belongs to the same run (for artifact fallback in the view model).
-        const snapshot = latestDashboardPayload?.snapshot || {};
-        const existingReport = snapshot.latest_report;
-        const keepReport = existingReport?.run_id === runData.run_id ? existingReport : null;
-        latestDashboardPayload = {
-          ...latestDashboardPayload,
-          snapshot: {
-            ...snapshot,
-            latest_run: runData,
-            latest_run_summary: {
-              run_id: runData.run_id, status: runData.orchestration?.status || "unknown",
-              stage: runData.orchestration?.stage || null, account: runData.account || null,
-              collected_positions_count: runData.portfolio?.positions?.length || 0,
-              pending_recommendations_count: runData.pending_recommandations?.length || 0
-            },
-            latest_report: keepReport,
-            latest_report_summary: keepReport,
-            report_history: []
-          }
-        };
-        renderReport(latestDashboardPayload);
-        renderMainPanel(latestReportModel, latestDashboardPayload);
-        renderStatusPill(null, latestFinarySessionPayload, latestDashboardPayload.snapshot.latest_run_summary);
-        // Show retry synthesis when synthesis is missing, degraded, or too short
-        const runStatus = runData.orchestration?.status || "";
-        const recoCount = (runData.pending_recommandations || []).length;
-        const syntheseLen = (runData.composed_payload?.synthese_marche || "").length;
-        const canRetry = runStatus === "completed_degraded" ||
-          (runStatus === "failed" && recoCount > 0) ||
-          (runStatus === "completed" && recoCount > 0 && syntheseLen < 200);
-        setRetrySynthesisVisible(canRetry);
-      }
-    } catch (err) {
-      showToast(`Failed to load run: ${err?.message || err}`, "error");
-    }
+    await showRunResult(runId);
   },
+  openLiveLine: (ticker) => openLiveLineDetail(ticker),
   selectAccount: async (accountName) => {
     // Load positions for this account directly from the stored snapshot
     let positions = [];

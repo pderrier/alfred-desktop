@@ -158,12 +158,77 @@ pub fn load_run_by_id(run_id: &str) -> Result<serde_json::Value> {
     read_json_file(&path)
 }
 
+/// The MCP results sidecar of a run: recommendations and the synthesis
+/// written by the MCP tools, merged into the run state after each batch.
+pub fn mcp_results_path(runtime_dir: &std::path::Path, run_id: &str) -> std::path::PathBuf {
+    runtime_dir.join(format!("{run_id}_mcp_results.jsonl"))
+}
+
+/// Insert or replace the recommendation of `line_id` in
+/// `pending_recommandations` (one entry per line).
+pub fn upsert_pending_recommendation(state: &mut serde_json::Value, line_id: &str, rec: serde_json::Value) {
+    let Some(obj) = state.as_object_mut() else { return };
+    let pending = obj.entry("pending_recommandations").or_insert_with(|| json!([]));
+    if let Some(rows) = pending.as_array_mut() {
+        rows.retain(|r| r.get("line_id").and_then(|v| v.as_str()).unwrap_or("") != line_id);
+        rows.push(rec);
+    }
+}
+
+/// Overlay the entries of an MCP results sidecar (`content`, JSONL) onto a
+/// run state: `recommendation` entries upsert their line, a `synthesis` entry
+/// sets the composed payload.
+pub fn overlay_mcp_results(state: &mut serde_json::Value, content: &str) {
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match entry.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "recommendation" => {
+                let line_id = entry.get("line_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !line_id.is_empty() {
+                    let rec = entry.get("recommendation").cloned().unwrap_or(json!({}));
+                    upsert_pending_recommendation(state, line_id, rec);
+                }
+            }
+            "synthesis" => {
+                if let (Some(obj), Some(cp)) = (state.as_object_mut(), entry.get("composed_payload")) {
+                    obj.insert("composed_payload".to_string(), cp.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// While a run is going, a line announced done (`alfred://line-done`) is not
+/// in the run file yet: its recommendation sits in the MCP results sidecar
+/// until the batch merge (`.jsonl`, then `.merging` during the merge), then
+/// in the in-memory run cache until the next 2 s flush. Overlay both so the
+/// line detail opens as soon as the line is done. No-op for a finished run
+/// (no sidecar, not cached).
+fn overlay_live_results(run: &mut serde_json::Value, run_id: &str) {
+    if let Some(cached) = crate::run_state_cache::read(run_id) {
+        let rows = cached.get("pending_recommandations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for rec in rows {
+            if let Some(line_id) = rec.get("line_id").and_then(|v| v.as_str()).map(str::to_string) {
+                upsert_pending_recommendation(run, &line_id, rec);
+            }
+        }
+    }
+    let sidecar = mcp_results_path(&resolve_runtime_state_dir(), run_id);
+    for path in [sidecar.with_extension("merging"), sidecar] {
+        if let Ok(content) = fs::read_to_string(&path) {
+            overlay_mcp_results(run, &content);
+        }
+    }
+}
+
 /// A run as shown to the user. Applies the idempotent `actions_immediates`
 /// backfill (limit price, quantity, amount from the rationale) to the composed
 /// payload so runs persisted before a backfill rule existed render — and
 /// export — the same order fields as new runs. Never written back to disk.
 pub fn load_run_for_view(run_id: &str) -> Result<serde_json::Value> {
     let mut run = load_run_by_id(run_id)?;
+    overlay_live_results(&mut run, run_id);
     if let Some(actions) = run.get_mut("composed_payload").and_then(|p| p.get_mut("actions_immediates")) {
         crate::llm_post_processing::backfill_actions_immediates(actions);
     }
@@ -809,6 +874,9 @@ pub fn update_line_status_with_progress(run_id: &str, ticker: &str, status: &str
     if crate::llm_backend::is_telemetry_label(progress) {
         return Ok(());
     }
+    // Real work, even when the monotonic cache keeps a finished line done
+    // (persist tools run after the line's submit).
+    crate::run_activity::publish(run_id, ticker, progress);
     publish_line_status(run_id, ticker, json!({ "status": status, "progress": progress }));
     Ok(())
 }
@@ -1236,5 +1304,53 @@ mod summary_tests {
         });
         // Empty/whitespace synthesis on a "completed" run is suspicious — flag it.
         assert!(flag(&payload));
+    }
+}
+
+#[cfg(test)]
+mod live_results_tests {
+    use super::*;
+
+    fn tickers(state: &serde_json::Value) -> Vec<String> {
+        state["pending_recommandations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["ticker"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn sidecar_lines_are_upserted_by_line_id_and_synthesis_sets_the_payload() {
+        let mut state = json!({ "pending_recommandations": [{ "line_id": "pea:MC", "ticker": "MC", "signal": "CONSERVER" }] });
+        let sidecar = [
+            json!({ "type": "recommendation", "line_id": "pea:MC", "recommendation": { "line_id": "pea:MC", "ticker": "MC", "signal": "ALLEGEMENT" } }),
+            json!({ "type": "recommendation", "line_id": "pea:VU", "recommendation": { "line_id": "pea:VU", "ticker": "VU" } }),
+            json!({ "type": "recommendation", "line_id": "", "recommendation": { "ticker": "NOID" } }),
+            json!({ "type": "synthesis", "composed_payload": { "synthese_marche": "ok" } }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .chain(["not json".to_string()])
+        .collect::<Vec<_>>()
+        .join("\n");
+        overlay_mcp_results(&mut state, &sidecar);
+        assert_eq!(tickers(&state), vec!["MC", "VU"], "one entry per line, a line id is required");
+        assert_eq!(state["pending_recommandations"][0]["signal"], json!("ALLEGEMENT"), "the sidecar is newer");
+        assert_eq!(state["composed_payload"]["synthese_marche"], json!("ok"));
+    }
+
+    #[test]
+    fn upsert_creates_the_list_on_a_fresh_run() {
+        let mut state = json!({ "run_id": "r" });
+        upsert_pending_recommendation(&mut state, "pea:MC", json!({ "line_id": "pea:MC", "ticker": "MC" }));
+        assert_eq!(tickers(&state), vec!["MC"]);
+    }
+
+    #[test]
+    fn sidecar_path_is_the_one_the_mcp_server_appends_to() {
+        let p = mcp_results_path(std::path::Path::new("/x/runtime-state"), "run-1");
+        assert_eq!(p, std::path::PathBuf::from("/x/runtime-state/run-1_mcp_results.jsonl"));
+        assert_eq!(p.with_extension("merging"), std::path::PathBuf::from("/x/runtime-state/run-1_mcp_results.merging"));
     }
 }

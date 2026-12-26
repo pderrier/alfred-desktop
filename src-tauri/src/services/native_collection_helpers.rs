@@ -182,16 +182,58 @@ impl SpotSync {
         matches!(self, SpotSync::Applied | SpotSync::AppliedUnverified)
     }
 
-    /// `collection_issues` data-quality reason for the outcomes where the
-    /// market spot could not be trusted as a position price.
+    /// User-visible `collection_issues` data-quality reason: the outcomes
+    /// where the line's own value is in doubt (a spot applied without a
+    /// stated currency, a foreign-currency spot).
+    ///
+    /// `CurrencyUnknown` is not one: the line keeps its own (Finary) price,
+    /// its data is sound, and the spot's missing currency is a server-side
+    /// gap (legacy market cache entries, ≈17 lines per run until backfilled)
+    /// — see [`SpotSync::diagnostic_note`].
     pub(crate) fn data_quality_reason(&self) -> Option<&'static str> {
         match self {
-            SpotSync::Applied | SpotSync::NoUsablePrice => None,
+            SpotSync::Applied | SpotSync::NoUsablePrice | SpotSync::CurrencyUnknown => None,
             SpotSync::AppliedUnverified => Some("spot_currency_unverified"),
             SpotSync::CurrencyMismatch { .. } => Some("spot_currency_mismatch"),
-            SpotSync::CurrencyUnknown => Some("spot_currency_unknown"),
         }
     }
+
+    /// Debug-log note of an outcome that is not a data-quality issue.
+    pub(crate) fn diagnostic_note(&self) -> Option<&'static str> {
+        matches!(self, SpotSync::CurrencyUnknown).then_some("spot_currency_unknown")
+    }
+}
+
+/// User-visible data-quality issue of a position (spot sync outcome,
+/// unresolved ISIN), recorded in `collection_issues` (`data_quality_weak`)
+/// by the collection pass.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PositionDataIssue {
+    pub reason: &'static str,
+    pub detail: &'static str,
+    /// Fields merged into the issue entry.
+    pub extra: Value,
+}
+
+/// The issue to record for `outcome` (`None` when the line's data is sound:
+/// applied in EUR, no usable spot, or a diagnostic-only outcome).
+pub(crate) fn spot_sync_issue(outcome: &SpotSync, market: &Value) -> Option<PositionDataIssue> {
+    let reason = outcome.data_quality_reason()?;
+    let detail = match outcome {
+        SpotSync::AppliedUnverified => {
+            "Market spot currency not stated — applied as the line's only price, unverified"
+        }
+        _ => "Market spot not quoted in the position currency — position price preserved",
+    };
+    Some(PositionDataIssue {
+        reason,
+        detail,
+        extra: json!({
+            "quote_currency": market_quote_currency(market),
+            "position_currency": POSITION_CURRENCY,
+            "spot_price": market_spot_price(market),
+        }),
+    })
 }
 
 /// Bug A fix — re-sync `prix_actuel` / `valeur_actuelle` / `plus_moins_value(_pct)`
@@ -1641,15 +1683,41 @@ mod tests {
     }
 
     #[test]
-    fn unknown_spot_currency_keeps_an_own_price_and_flags_it() {
+    fn unknown_spot_currency_over_an_own_price_is_a_diagnostic_not_a_data_issue() {
         // Legacy cache entry without `currency` over a Finary-priced line:
-        // the authoritative EUR price stays, the line is flagged.
+        // the authoritative EUR price stays and nothing is wrong with the
+        // line's data (≈17 lines per run until the server backfills the
+        // currency) — a log line, never a user-facing data-quality issue.
         let mut pos = eur_position_of_dkk_listing();
         let market = json!({ "prix_actuel": 273.95, "source": "unknown+refresh" });
         let outcome = sync_position_from_market(&mut pos, &market);
         assert_eq!(outcome, SpotSync::CurrencyUnknown);
-        assert_eq!(outcome.data_quality_reason(), Some("spot_currency_unknown"));
+        assert_eq!(outcome.data_quality_reason(), None);
+        assert_eq!(spot_sync_issue(&outcome, &market), None);
+        assert_eq!(outcome.diagnostic_note(), Some("spot_currency_unknown"));
         assert_eq!(pos["prix_actuel"].as_f64(), Some(36.70));
+    }
+
+    #[test]
+    fn mismatch_and_unverified_spots_stay_user_visible_issues() {
+        let dkk = json!({ "prix_actuel": 273.95, "currency": "DKK", "source": "yahoo:spot:resolved:DKSHARE.CO" });
+        let mut pos = eur_position_of_dkk_listing();
+        let issue = spot_sync_issue(&sync_position_from_market(&mut pos, &dkk), &dkk).expect("mismatch issue");
+        assert_eq!(issue.reason, "spot_currency_mismatch");
+        assert_eq!(issue.extra["quote_currency"], json!("DKK"));
+        assert_eq!(issue.extra["position_currency"], json!(POSITION_CURRENCY));
+        assert_eq!(issue.extra["spot_price"], json!(273.95));
+
+        let unstated = json!({ "price": 12.0, "source": "google_finance:spot" });
+        let mut csv = json!({ "ticker": "X", "quantite": 2.0, "prix_revient": 10.0, "prix_actuel": 0.0 });
+        let issue = spot_sync_issue(&sync_position_from_market(&mut csv, &unstated), &unstated).expect("unverified issue");
+        assert_eq!(issue.reason, "spot_currency_unverified");
+        assert_eq!(issue.extra["quote_currency"], Value::Null);
+
+        for silent in [SpotSync::Applied, SpotSync::NoUsablePrice] {
+            assert_eq!(spot_sync_issue(&silent, &dkk), None, "{silent:?}");
+            assert_eq!(silent.diagnostic_note(), None);
+        }
     }
 
     #[test]

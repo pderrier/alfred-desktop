@@ -3220,21 +3220,18 @@ fn resolve_native_snapshot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Record a per-line data-quality skip: a `data_quality_weak` entry in
-/// `collection_issues` (with `extra` fields merged in) plus the
-/// `collection-issue-detected` event the UI listens to.
-#[allow(clippy::too_many_arguments)]
+/// `collection_issues` (with the issue's `extra` fields merged in) plus the
+/// `alfred://collection-issue-detected` event.
 fn record_position_data_quality_issue(
     collection_issues: &mut Vec<Value>,
     run_id: &str,
     ticker: &str,
     name: &str,
     isin: &str,
-    reason: &str,
-    detail: &str,
-    extra: Value,
+    issue: crate::native_collection_helpers::PositionDataIssue,
 ) {
+    let crate::native_collection_helpers::PositionDataIssue { reason, detail, extra } = issue;
     let mut issue = json!({
         "type": "data_quality_weak",
         "ticker": ticker,
@@ -3345,7 +3342,9 @@ fn apply_collection_result(
         //
         // Currency gate (2026-12-26) — the spot only re-values the EUR
         // position when quoted in EUR; a DKK / GBp / unstated-currency spot
-        // leaves the position's own price in place and is surfaced here.
+        // leaves the position's own price in place. A doubtful line value is
+        // surfaced here; an unstated currency over the line's own price is a
+        // diagnostic (debug log), not a data-quality issue.
         if let Some(slot) = positions_by_index[result.index].as_mut() {
             let issue_isin = as_text(slot.get("isin"));
             let skipped = if crate::native_collection_helpers::has_canonical_resolution(slot) {
@@ -3353,43 +3352,27 @@ fn apply_collection_result(
                     slot,
                     &result.market_row,
                 );
-                outcome.data_quality_reason().map(|reason| {
-                    let quote = crate::native_collection_helpers::market_quote_currency(
-                        &result.market_row,
-                    );
-                    let detail = match outcome {
-                        crate::native_collection_helpers::SpotSync::AppliedUnverified => {
-                            "Market spot currency not stated — applied as the line's only price, unverified"
-                        }
-                        _ => "Market spot not quoted in the position currency — position price preserved",
-                    };
-                    (
-                        reason,
-                        detail,
-                        json!({
-                            "quote_currency": quote,
-                            "position_currency": crate::native_collection_helpers::POSITION_CURRENCY,
-                            "spot_price": result.market_row.get("prix_actuel").cloned().unwrap_or(Value::Null),
-                        }),
-                    )
-                })
+                if let Some(note) = outcome.diagnostic_note() {
+                    crate::debug_log(&format!(
+                        "[collection] {ticker} (isin={issue_isin}): {note} — own price kept"
+                    ));
+                }
+                crate::native_collection_helpers::spot_sync_issue(&outcome, &result.market_row)
             } else {
-                Some((
-                    "enrichment_skipped_unresolved",
-                    "ISIN resolver failed — CSV price preserved to prevent market false-match",
-                    json!({}),
-                ))
+                Some(crate::native_collection_helpers::PositionDataIssue {
+                    reason: "enrichment_skipped_unresolved",
+                    detail: "ISIN resolver failed — CSV price preserved to prevent market false-match",
+                    extra: json!({}),
+                })
             };
-            if let Some((reason, detail, extra)) = skipped {
+            if let Some(issue) = skipped {
                 record_position_data_quality_issue(
                     collection_issues,
                     run_id,
                     &ticker,
                     &name,
                     &issue_isin,
-                    reason,
-                    detail,
-                    extra,
+                    issue,
                 );
             }
         }

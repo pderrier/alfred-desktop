@@ -6,13 +6,11 @@
  */
 
 import {
-  renderTopBarProgress,
   updateSingleLineProgress,
   setNarrationDegradedBadge,
-  updateLiveStage,
-  noteSynthesisProgress,
   addNarration,
   noteLiveActivity,
+  getLiveSummary,
 } from "/desktop-shell/shell-layout.js";
 import {
   updateTickerCollectionStatus,
@@ -24,6 +22,7 @@ export function initEvents(deps) {
   const {
     bridge,
     getActiveRunId,
+    onRunProgress,
   } = deps;
 
   // Watchlist Curation v2 (D2): mid-run confirmation modal listener.
@@ -38,11 +37,11 @@ export function initEvents(deps) {
       updateSingleLineProgress(ticker, line_status);
     });
 
-    // Synthesis streaming — the « Synthèse du plan » stage is in progress.
-    window.__TAURI__.event.listen("alfred://synthesis-progress", (event) => {
-      const { progress } = event.payload || {};
-      if (!progress || !getActiveRunId()) return;
-      noteSynthesisProgress();
+    // The run progress model (stage + counts, computed in Rust): the one
+    // source of every live indicator. Pushed on every change.
+    window.__TAURI__.event.listen("alfred://run-progress", (event) => {
+      if (!event.payload || !getActiveRunId()) return;
+      onRunProgress(event.payload);
     });
 
     // Live activity of the engine (step, tool call, web search, streamed
@@ -54,40 +53,27 @@ export function initEvents(deps) {
       noteLiveActivity(line || "", label);
     });
 
-    // Line done — instant recommendation display (no polling delay)
+    // Line done — the row shows its recommendation at once.
     window.__TAURI__.event.listen("alfred://line-done", (event) => {
-      const { ticker, recommendation, line_progress } = event.payload || {};
+      const { ticker, recommendation } = event.payload || {};
       if (!ticker || !getActiveRunId()) return;
-      // Update the row immediately with recommendation data
       updateSingleLineProgress(ticker, { status: "done", recommendation });
-      // Update progress counter
-      if (line_progress) {
-        renderTopBarProgress({ status: "running", line_progress });
-      }
     });
 
-    // Run stage changes — pipeline bar update + early-run UX + per-run
-    // ticker-status reset.
+    // Orchestrator stage — early-run popups only (the live stage and counts
+    // are the run progress model's).
     // P1-2: granular `finary_fetching` / `snapshot_received` /
     // `enriching_market` stages drive the `alfred-run-stage-toast` overlay
-    // trigger and progressive Market Synthesis card status text.
+    // trigger, with the line counts of the progress model.
     // P0-7: a new run_id observed on a run-stage event clears the per-ticker
     // retry/failure badge — covers the case where this run has zero retries
     // (no ticker-collection-event fires) but a previous run left the badge
     // visible.
     let lastTickerStatusRunId = null;
     window.__TAURI__.event.listen("alfred://run-stage", (event) => {
-      const payload = event.payload || {};
-      const { stage, line_progress, collection_progress, run_id } = payload;
+      const { stage, run_id } = event.payload || {};
       if (!stage || !getActiveRunId()) return;
-      updateLiveStage(stage, payload);
-      renderTopBarProgress({ status: "running", line_progress });
-      window.__alfredOverlay?.notify?.("run-stage", {
-        stage,
-        collection_progress,
-        line_progress,
-        snapshot_summary: payload.snapshot_summary,
-      });
+      window.__alfredOverlay?.notify?.("run-stage", { stage, lines: getLiveSummary().lines });
       if (run_id && run_id !== lastTickerStatusRunId) {
         lastTickerStatusRunId = run_id;
         resetTickerCollectionStatus();

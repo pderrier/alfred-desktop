@@ -298,8 +298,6 @@ pub struct AnalysisOperationRecord {
     pub result: Option<serde_json::Value>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
-    pub collection_progress: Option<serde_json::Value>,
-    pub line_progress: Option<serde_json::Value>,
     pub line_status: Option<serde_json::Value>,
 }
 
@@ -343,6 +341,8 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
     // Start the run-narration LLM toast loop. Honors run_narration_enabled
     // setting internally and is a no-op when disabled.
     crate::run_narrator::start(&run_id);
+    // The one progress model every live indicator reads (stage + counts).
+    crate::run_progress::start(&run_id);
     let mut worker_options = options.unwrap_or_else(|| json!({}));
     if let Some(object) = worker_options.as_object_mut() {
         object.insert("run_id".to_string(), serde_json::Value::String(run_id.clone()));
@@ -374,8 +374,6 @@ pub fn start_analysis(options: Option<serde_json::Value>) -> Result<serde_json::
                 result: None,
                 error_code: None,
                 error_message: None,
-                collection_progress: None,
-                line_progress: None,
                 line_status: None,
             },
         );
@@ -498,7 +496,11 @@ fn run_analysis_worker(operation_id: &str, worker_options: serde_json::Value, ca
         outcome
     };
 
+    let progress_run = record_run.clone();
     let final_state = finalize_worker_outcome(outcome, record_run);
+    if let Some(rid) = progress_run.as_deref() {
+        crate::run_progress::finish(rid, final_state.status != "failed");
+    }
     unregister_cancel_flag(operation_id);
     if let Ok(mut store) = ops_store().lock() {
         if let Some(record) = store.get_mut(operation_id) {
@@ -655,38 +657,20 @@ pub fn poll_analysis_status(operation_id: String) -> Result<serde_json::Value> {
     drop(store);
 
     if record.status == "running" {
-        if let Some((
-            discovered_run_id,
-            discovered_status,
-            discovered_stage,
-            discovered_collection_progress,
-            discovered_line_progress,
-            discovered_error_code,
-            discovered_error_message,
-            discovered_line_status,
-        )) = run_state::discover_running_stage(record.run_id.as_ref())
-        {
-            record.run_id = Some(discovered_run_id);
-            record.stage = discovered_stage;
-            record.collection_progress = discovered_collection_progress;
-            record.line_progress = discovered_line_progress;
-            record.line_status = discovered_line_status;
-            if discovered_status == "failed" {
+        if let Some(running) = run_state::discover_running_stage(record.run_id.as_ref()) {
+            record.run_id = Some(running.run_id);
+            record.stage = running.stage;
+            record.line_status = Some(running.line_status);
+            if running.status == "failed" {
                 record.status = "failed".to_string();
-                record.error_code =
-                    Some(discovered_error_code.unwrap_or_else(|| "analysis_run_failed".to_string()));
-                record.error_message = Some(
-                    discovered_error_message
-                        .unwrap_or_else(|| "analysis_run_failed".to_string()),
-                );
+                record.error_code = Some(running.error_code.unwrap_or_else(|| "analysis_run_failed".to_string()));
+                record.error_message = Some(running.error_message.unwrap_or_else(|| "analysis_run_failed".to_string()));
                 record.finished_at_ms = Some(now_epoch_ms());
             }
             if let Ok(mut store_mut) = ops_store().lock() {
                 if let Some(current) = store_mut.get_mut(&safe_operation_id) {
                     current.run_id = record.run_id.clone();
                     current.stage = record.stage.clone();
-                    current.collection_progress = record.collection_progress.clone();
-                    current.line_progress = record.line_progress.clone();
                     current.line_status = record.line_status.clone();
                     if record.status == "failed" {
                         current.status = record.status.clone();
@@ -698,6 +682,9 @@ pub fn poll_analysis_status(operation_id: String) -> Result<serde_json::Value> {
             }
         }
     }
+    // The run progress model (stage + counts) — the same object the
+    // `alfred://run-progress` push carries; `null` once the run is over.
+    let progress = record.run_id.as_deref().map(crate::run_progress::snapshot).unwrap_or(serde_json::Value::Null);
     Ok(json!({
         "ok": true,
         "action": "analysis:run-status-local",
@@ -707,8 +694,7 @@ pub fn poll_analysis_status(operation_id: String) -> Result<serde_json::Value> {
             "status": record.status,
             "stage": record.stage,
             "run_id": record.run_id,
-            "collection_progress": record.collection_progress,
-            "line_progress": record.line_progress,
+            "progress": progress,
             "line_status": record.line_status,
             "started_at_ms": record.started_at_ms,
             "finished_at_ms": record.finished_at_ms,

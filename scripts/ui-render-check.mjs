@@ -170,7 +170,10 @@ for (const theme of ["light", "dark"]) {
     console.log("shot", "04-actions-composer");
   }
   // Live view: drive the live module with a simulated run (no analysis).
-  await page.evaluate(async (fixture) => {
+  // 10 positions + 1 watchlist line (LMD): every indicator shows the counts of
+  // the one run progress model (pushed by Rust as alfred://run-progress).
+  const liveLines = { total: 11, positions: 10, watchlist: 1, waiting: 3, collecting: 0, analyzing: 2, finished: 6, failed: 0 };
+  await page.evaluate(async ({ fixture, liveLines }) => {
     const shell = await import("/desktop-shell/shell-layout.js");
     const tickers = fixture.run.portfolio.positions.map((p) => p.ticker).concat(["LMD"]);
     shell.setActiveRunState(true);
@@ -178,7 +181,6 @@ for (const theme of ["light", "dark"]) {
     shell.setLiveRunActiveId("live-run");
     shell.setLiveRunIdentity({ runId: "live-run" });
     shell.showRunView({ starting: true, account: fixture.account });
-    shell.updateLiveStage("enriching_market", { collection_progress: { completed: 11, total: 11 } });
     const status = Object.fromEntries(tickers.map((t, i) => [t, i < 6 ? "waiting" : i < 8 ? { status: "collecting" } : { status: "waiting" }]));
     shell.renderLivePositions(status);
     const recs = fixture.run.composed_payload.recommandations;
@@ -190,25 +192,80 @@ for (const theme of ["light", "dark"]) {
     });
     shell.updateSingleLineProgress(tickers[6], { status: "analyzing", progress: "writing recommendation…" });
     shell.updateSingleLineProgress(tickers[7], { status: "analyzing", progress: "web search (1)…" });
+    shell.applyRunProgress({ run_id: "live-run", seq: 4, stage: "lines", reprise_lines: null, lines: liveLines });
+    // An older poll answer arrives late: it never rolls the view back.
+    shell.applyRunProgress({ run_id: "live-run", seq: 2, stage: "collect", reprise_lines: null, lines: { ...liveLines, finished: 1 } });
     // Live activity between narrations (alfred://run-activity).
     shell.noteLiveActivity(tickers[7], "searching: résultats trimestriels marge…");
     shell.noteLiveActivity(tickers[6], "…la marge opérationnelle recule de deux points sur le semestre");
     shell.addNarration("Les lignes de croissance avancent : deux prises de bénéfices partielles se dessinent, sans toucher au cœur des positions.");
-    shell.renderSidebar({ snapshot: { runs: fixture.runs.map((r, i) => (i === 0 ? r : r)).concat([{ run_id: "live-run", account: fixture.account, status: "running", updated_at: "2026-12-21T09:40:00.000Z" }]), latest_finary_snapshot: { accounts: fixture.accounts } } });
-  }, FIXTURE);
+    shell.renderSidebar({ snapshot: { runs: fixture.runs.concat([{ run_id: "live-run", account: fixture.account, status: "running", updated_at: "2026-12-21T09:40:00.000Z" }]), latest_finary_snapshot: { accounts: fixture.accounts } } });
+  }, { fixture: FIXTURE, liveLines });
   await page.waitForTimeout(300);
   await check(page, errors, `live-${theme}`, "#live-lines .ln.st-done");
   await check(page, errors, `live-activity-${theme}`, "#live-activity:not(.hidden) [data-what]");
   if (!/marge opérationnelle/.test(await page.textContent("#live-activity"))) failures.push(`live-activity-${theme}: streamed text missing`);
   if (!/recherche web/.test(await page.textContent("#live-lines"))) failures.push(`live-activity-${theme}: line activity missing`);
   if (await page.locator("#ws-seg, #ws-tab-live, #live-see-result").count()) failures.push(`live-${theme}: view toggle still present`);
+  // One stage, one count everywhere.
+  {
+    const expect = {
+      "#live-count": "6/11 lignes (10 positions + 1 watchlist)",
+      "#live-stages .stg.cur .t": "✦ Analyse des lignes 6/11",
+      "#live-filters [data-f='all']": "Toutes · 11",
+      "#sidebar-accounts [data-live-text]": "Analyse en cours · 6/11",
+    };
+    for (const [selector, text] of Object.entries(expect)) {
+      const got = (await page.locator(selector).first().textContent().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (got !== text) failures.push(`live-${theme}: ${selector} « ${got} » ≠ « ${text} »`);
+    }
+    if ((await page.locator("#live-stages .stg.cur").count()) !== 1) failures.push(`live-${theme}: not exactly one current stage`);
+    // Each filter chip counts the rows it shows.
+    for (const [f, rows] of [["active", ".ln.st-collect, .ln.st-analyze, .ln.st-retry"], ["done", ".ln.st-done, .ln.st-fail"], ["wait", ".ln.st-wait"]]) {
+      const chip = Number((await page.textContent(`#live-filters [data-f='${f}']`)).split("·").pop());
+      const shown = await page.locator(`#live-lines :is(${rows})`).count();
+      if (chip !== shown) failures.push(`live-${theme}: chip ${f} ${chip} ≠ ${shown} rows`);
+    }
+    const bar = await page.getAttribute("#top-bar-progress-fill", "style");
+    if (!/width:\s*55%/.test(bar || "")) failures.push(`live-${theme}: top bar ${bar}`);
+  }
   await shot(page, `05-live-${theme}`);
+  // The run-progress popups repeat the live view: none while it is on
+  // screen, shown when the user is elsewhere (here: the settings over it).
+  {
+    const popup = await page.evaluate(async () => {
+      const overlay = window.__alfredOverlay;
+      overlay.setAlfredSuggestionsEnabled(true);
+      overlay.notify("run-narration", { message: "Alfred avance sur les lignes de croissance." });
+      const onLive = overlay.isOpen();
+      document.getElementById("gear-btn").click();
+      overlay.notify("run-narration", { message: "Alfred avance sur les lignes de croissance." });
+      const elsewhere = overlay.isOpen();
+      overlay.dismissPanel();
+      document.getElementById("gear-close-btn").click();
+      overlay.setAlfredSuggestionsEnabled(false);
+      return { onLive, elsewhere };
+    });
+    if (popup.onLive) failures.push(`live-${theme}: narration popup shown over the live view`);
+    if (!popup.elsewhere) failures.push(`live-${theme}: narration popup not shown with the settings open`);
+  }
   // A finished line opens its detail while the run goes on.
   await page.click("#live-lines .ln.open");
   await page.waitForSelector("#live-line-modal:not(.hidden) #live-line-detail .reco", { timeout: 5000 }).catch(() => failures.push(`live-${theme}: finished line did not open its detail`));
   await shot(page, `05b-live-line-detail-${theme}`);
   await page.click("#live-line-close");
   if (theme === "light") {
+    // Synthesis: a late line event never moves the stage back.
+    await page.evaluate(async (liveLines) => {
+      const shell = await import("/desktop-shell/shell-layout.js");
+      for (const t of ["ETD", "THR", "IOA", "KPC", "LMD"]) shell.updateSingleLineProgress(t, { status: "done", recommendation: { signal: "CONSERVER", conviction: "moderee" } });
+      shell.applyRunProgress({ run_id: "live-run", seq: 9, stage: "synthesis", reprise_lines: null, lines: { ...liveLines, waiting: 0, analyzing: 0, finished: 11 } });
+      shell.updateSingleLineProgress("ALP", { status: "analyzing", progress: "sharing insights…" });
+    }, liveLines);
+    await page.waitForTimeout(150);
+    const cur = (await page.locator("#live-stages .stg.cur .t").textContent()).replace(/\s+/g, " ").trim();
+    if (!/^✦ Synthèse du plan en cours$/.test(cur)) failures.push(`live synthesis: current stage « ${cur} »`);
+    await shot(page, "05c-live-synthesis");
     await page.evaluate(async () => {
       const shell = await import("/desktop-shell/shell-layout.js");
       shell.setActiveRunState(false);

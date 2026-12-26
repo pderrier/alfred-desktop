@@ -54,14 +54,13 @@ pub struct RecordedEvent {
     pub payload: Value,
 }
 
-/// Aggregate progress carried across ticks so the prompt can surface
-/// "X/Y positions analysées, dernière: TTE" — the same data points the
-/// alfred-analysis-progress template trigger uses. Updated on every
-/// `line_done` event.
+/// Progress the prompt states: the run progress model (stage + line counts,
+/// the same object every live indicator shows) and the last line finished.
 #[derive(Clone, Debug)]
 pub(crate) struct ProgressSnapshot {
-    pub completed: usize,
-    pub total: usize,
+    pub stage: crate::run_progress::Stage,
+    pub reprise_lines: Option<usize>,
+    pub lines: crate::run_progress::LineCounts,
     pub latest_ticker: String,
 }
 
@@ -75,11 +74,9 @@ struct NarratorState {
     /// prompt so the LLM can build on it rather than starting from zero each
     /// tick (narrative continuity).
     last_narration: Option<String>,
-    /// Latest aggregated progress (completed/total + last ticker done).
-    /// Updated from each `line_done` event and surfaced in the prompt even
-    /// when the current tick's drained events don't include a fresh
-    /// line_done. Mirrors the data the JS template trigger uses.
-    latest_progress: Option<ProgressSnapshot>,
+    /// Ticker of the last `line_done`, surfaced in the prompt's progress
+    /// line even when the current tick drained no fresh line_done.
+    latest_done_ticker: String,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -91,7 +88,7 @@ impl NarratorState {
             consecutive_failures: 0,
             degraded: false,
             last_narration: None,
-            latest_progress: None,
+            latest_done_ticker: String::new(),
             stop_flag,
         }
     }
@@ -114,42 +111,27 @@ pub fn record_event(run_id: &str, event: &Value) {
     if kind.is_empty() {
         return;
     }
-    // Only the 4 event kinds the narrator can actually describe.
+    // Only the event kinds the narrator can actually describe.
     if !matches!(
         kind.as_str(),
         "line_progress" | "line_done" | "synthesis_progress" | "stage"
     ) {
         return;
     }
+    // A coverage check run by a line batch emits `synthesis_progress` too:
+    // before the synthesis stage it is line work, told as such.
+    let kind = if kind == "synthesis_progress" && !crate::run_progress::is_synthesis_running(run_id) {
+        "lines_progress".to_string()
+    } else {
+        kind
+    };
 
     let Ok(mut guard) = narrators().lock() else { return };
     let Some(state) = guard.get_mut(run_id) else { return };
 
-    // On line_done, refresh the aggregate progress snapshot so the prompt
-    // can mention "X/Y analysées, dernière: TTE" even when the current
-    // tick drains only line_progress events.
     if kind == "line_done" {
-        let ticker = event
-            .get("ticker")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let completed = event
-            .get("completed")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
-        let total = event
-            .get("total")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
-        if let (Some(completed), Some(total)) = (completed, total) {
-            if total > 0 && !ticker.is_empty() {
-                state.latest_progress = Some(ProgressSnapshot {
-                    completed,
-                    total,
-                    latest_ticker: ticker,
-                });
-            }
+        if let Some(ticker) = event.get("ticker").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+            state.latest_done_ticker = ticker.to_string();
         }
     }
 
@@ -300,13 +282,17 @@ pub fn tick_once(run_id: &str, llm_call: &LlmCall) -> bool {
         return false;
     }
 
-    let (last_narration, progress): (Option<String>, Option<ProgressSnapshot>) = narrators()
+    let (last_narration, latest_ticker): (Option<String>, String) = narrators()
         .lock()
         .ok()
-        .and_then(|g| {
-            g.get(run_id).map(|s| (s.last_narration.clone(), s.latest_progress.clone()))
-        })
-        .unwrap_or((None, None));
+        .and_then(|g| g.get(run_id).map(|s| (s.last_narration.clone(), s.latest_done_ticker.clone())))
+        .unwrap_or_default();
+    let progress = crate::run_progress::current(run_id).map(|m| ProgressSnapshot {
+        stage: m.stage,
+        reprise_lines: m.reprise_lines,
+        lines: m.lines,
+        latest_ticker,
+    });
 
     // P0-2: first tick (no prior narration to anchor on) gets a longer
     // budget. Any tick after the first successful narration uses the
@@ -422,14 +408,7 @@ pub(crate) fn build_narration_prompt(
         _ => String::new(),
     };
 
-    let progress_block = match progress {
-        Some(p) if p.total > 0 => format!(
-            "Progression globale : {}/{} positions analys\u{00e9}es \
-             (derni\u{00e8}re finalis\u{00e9}e : {}).\n\n",
-            p.completed, p.total, p.latest_ticker
-        ),
-        _ => String::new(),
-    };
+    let progress_block = progress.map(progress_line).unwrap_or_default();
 
     format!(
         "Tu narres en direct l'analyse de portefeuille men\u{00e9}e par Alfred. \
@@ -457,6 +436,39 @@ pub(crate) fn build_narration_prompt(
         progress = progress_block,
         body = body
     )
+}
+
+/// « Progression globale : … » — the stage and the one line count of the
+/// live view (empty before any line is known).
+fn progress_line(p: &ProgressSnapshot) -> String {
+    use crate::run_progress::Stage;
+    let l = &p.lines;
+    if l.total == 0 {
+        return String::new();
+    }
+    let lines = crate::run_progress::line_count_label(l);
+    let latest = if p.latest_ticker.is_empty() {
+        String::new()
+    } else {
+        format!(", derni\u{00e8}re finalis\u{00e9}e : {}", p.latest_ticker)
+    };
+    let step = match p.stage {
+        Stage::Collect => format!(
+            "collecte des donn\u{00e9}es, {}/{} collect\u{00e9}es",
+            l.total - l.waiting - l.collecting,
+            lines
+        ),
+        Stage::Lines => {
+            let reprise = p
+                .reprise_lines
+                .map(|n| format!(", reprise de {n} ligne{} non couverte{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }))
+                .unwrap_or_default();
+            format!("analyse des lignes, {}/{} termin\u{00e9}es{reprise}{latest}", l.finished, lines)
+        }
+        Stage::Synthesis => format!("synth\u{00e8}se du plan, les {lines} sont analys\u{00e9}es"),
+        Stage::Done | Stage::Failed => return String::new(),
+    };
+    format!("Progression globale : {step}.\n\n")
 }
 
 fn format_event_line(ev: &RecordedEvent) -> String {
@@ -497,6 +509,10 @@ fn format_event_line(ev: &RecordedEvent) -> String {
             } else {
                 format!("synthesis: {progress}")
             }
+        }
+        "lines_progress" => {
+            let progress = p.get("progress").and_then(|v| v.as_str()).unwrap_or("");
+            format!("lines: {progress}")
         }
         "stage" => {
             let stage = p.get("stage").and_then(|v| v.as_str()).unwrap_or("");
@@ -656,29 +672,45 @@ mod tests {
 
     #[test]
     fn test_build_narration_prompt_includes_progress_snapshot() {
+        use crate::run_progress::{LineCounts, Stage};
         let events = vec![RecordedEvent {
             ts: SystemTime::now(),
             kind: "line_progress".to_string(),
             payload: json!({"ticker": "MSFT", "status": "analyzing"}),
         }];
-        let progress = ProgressSnapshot {
-            completed: 21,
-            total: 33,
-            latest_ticker: "TTE".to_string(),
-        };
+        let lines = LineCounts { total: 36, positions: 31, watchlist: 5, finished: 21, analyzing: 15, ..LineCounts::default() };
+        let progress = ProgressSnapshot { stage: Stage::Lines, reprise_lines: None, lines: lines.clone(), latest_ticker: "TTE".to_string() };
         let prompt = build_narration_prompt(&events, None, Some(&progress));
-        assert!(prompt.contains("21/33"));
+        assert!(prompt.contains("Progression globale : analyse des lignes, 21/36 lignes (31 positions + 5 watchlist) termin\u{00e9}es"), "{prompt}");
         assert!(prompt.contains("TTE"));
-        assert!(prompt.contains("Progression globale"));
 
-        // Zero-total is treated as no-progress (avoid bogus "0/0 positions analysées").
-        let progress_zero = ProgressSnapshot {
-            completed: 0,
-            total: 0,
-            latest_ticker: "X".to_string(),
-        };
-        let prompt_zero = build_narration_prompt(&events, None, Some(&progress_zero));
-        assert!(!prompt_zero.contains("Progression globale"));
+        // The coverage reprise and the synthesis are told as such.
+        let reprise = ProgressSnapshot { reprise_lines: Some(2), ..progress.clone() };
+        assert!(build_narration_prompt(&events, None, Some(&reprise)).contains("reprise de 2 lignes non couvertes"));
+        let synthesis = ProgressSnapshot { stage: Stage::Synthesis, ..progress.clone() };
+        assert!(build_narration_prompt(&events, None, Some(&synthesis)).contains("synth\u{00e8}se du plan, les 36 lignes (31 positions + 5 watchlist) sont analys\u{00e9}es"));
+
+        // No line known yet: no bogus "0/0".
+        let empty = ProgressSnapshot { lines: LineCounts::default(), ..progress };
+        assert!(!build_narration_prompt(&events, None, Some(&empty)).contains("Progression globale"));
+    }
+
+    /// Prod run 01a2b270f2fd: line batches call `check_coverage`, whose
+    /// « checking coverage… » `synthesis_progress` made the narrator announce
+    /// the synthesis while lines were still analysed.
+    #[test]
+    fn coverage_check_before_the_synthesis_is_told_as_line_work() {
+        let run_id = "test_narr_coverage_check";
+        install_state(run_id);
+        crate::run_progress::start(run_id);
+        crate::run_progress::note_stage(run_id, "analyzing_lines");
+        record_event(run_id, &make_event("synthesis_progress", json!({"progress": "checking coverage…"})));
+        crate::run_progress::note_stage(run_id, "llm_generating");
+        record_event(run_id, &make_event("synthesis_progress", json!({"progress": "composing…"})));
+        let lines: Vec<String> = narrators().lock().unwrap().get(run_id).unwrap().buffer.iter().map(format_event_line).collect();
+        assert_eq!(lines, vec!["lines: checking coverage…", "synthesis: composing…"]);
+        crate::run_progress::finish(run_id, true);
+        remove_state(run_id);
     }
 
     /// BUG #3: the narration prompt must instruct the model to stay factual and
@@ -708,65 +740,21 @@ mod tests {
     }
 
     #[test]
-    fn test_record_event_updates_progress_snapshot() {
+    fn test_record_event_keeps_the_last_finished_ticker() {
         let run_id = "test_progress_snapshot";
         install_state(run_id);
+        let latest = || narrators().lock().unwrap().get(run_id).unwrap().latest_done_ticker.clone();
 
-        // line_progress alone must NOT touch the progress snapshot.
-        record_event(
-            run_id,
-            &make_event("line_progress", json!({"ticker": "AAPL", "status": "analyzing"})),
-        );
-        {
-            let guard = narrators().lock().unwrap();
-            assert!(guard.get(run_id).unwrap().latest_progress.is_none());
-        }
-
-        // line_done with completed/total/ticker updates the snapshot.
-        record_event(
-            run_id,
-            &make_event(
-                "line_done",
-                json!({"ticker": "TTE", "completed": 21, "total": 33, "recommendation": {"signal": "HOLD"}}),
-            ),
-        );
-        {
-            let guard = narrators().lock().unwrap();
-            let p = guard.get(run_id).unwrap().latest_progress.as_ref().unwrap();
-            assert_eq!(p.completed, 21);
-            assert_eq!(p.total, 33);
-            assert_eq!(p.latest_ticker, "TTE");
-        }
-
-        // A later line_done overwrites the snapshot.
-        record_event(
-            run_id,
-            &make_event(
-                "line_done",
-                json!({"ticker": "MSFT", "completed": 22, "total": 33, "recommendation": {"signal": "BUY"}}),
-            ),
-        );
-        {
-            let guard = narrators().lock().unwrap();
-            let p = guard.get(run_id).unwrap().latest_progress.as_ref().unwrap();
-            assert_eq!(p.completed, 22);
-            assert_eq!(p.latest_ticker, "MSFT");
-        }
-
-        // line_done missing completed/total leaves the existing snapshot intact.
-        record_event(
-            run_id,
-            &make_event(
-                "line_done",
-                json!({"ticker": "NVDA", "recommendation": {"signal": "HOLD"}}),
-            ),
-        );
-        {
-            let guard = narrators().lock().unwrap();
-            let p = guard.get(run_id).unwrap().latest_progress.as_ref().unwrap();
-            assert_eq!(p.completed, 22);
-            assert_eq!(p.latest_ticker, "MSFT");
-        }
+        // line_progress alone does not touch it.
+        record_event(run_id, &make_event("line_progress", json!({"ticker": "AAPL", "status": "analyzing"})));
+        assert_eq!(latest(), "");
+        record_event(run_id, &make_event("line_done", json!({"ticker": "TTE", "recommendation": {"signal": "HOLD"}})));
+        assert_eq!(latest(), "TTE");
+        record_event(run_id, &make_event("line_done", json!({"ticker": "MSFT", "recommendation": {"signal": "BUY"}})));
+        assert_eq!(latest(), "MSFT");
+        // A line_done without ticker leaves it intact.
+        record_event(run_id, &make_event("line_done", json!({"recommendation": {"signal": "HOLD"}})));
+        assert_eq!(latest(), "MSFT");
 
         remove_state(run_id);
     }

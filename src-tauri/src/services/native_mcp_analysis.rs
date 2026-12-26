@@ -3139,9 +3139,7 @@ impl McpBatchDispatchQueue {
 
         // Emit analyzing_lines stage on first batch dispatch
         if self.in_flight.is_empty() && self.completed_tickers.is_empty() {
-            let _ = crate::run_state::set_native_run_stage(
-                &self.run_id, "analyzing_lines", None, None,
-            );
+            let _ = crate::run_state::set_native_run_stage(&self.run_id, "analyzing_lines");
         }
 
         let (relay_handle, relay_stop) =
@@ -3428,12 +3426,10 @@ pub(crate) fn reanalyze_missing_lines(run_id: &str, data_dir: &str) -> CoverageO
             break;
         }
 
-        for packet in &packets {
-            crate::run_state::reopen_line_for_reanalysis(
-                run_id,
-                &packet.ticker,
-                "re-analyse couverture\u{2026}",
-            );
+        // A sub-state of the line stage (live view: « reprise de N lignes »).
+        let reprise_tickers: Vec<String> = packets.iter().map(|p| p.ticker.clone()).collect();
+        if let Err(e) = crate::run_state::begin_coverage_reprise(run_id, &reprise_tickers) {
+            crate::debug_log(&format!("[coverage-reprise] run {run_id}: stage not persisted: {e}"));
         }
 
         // Reuse the exact initial-pass dispatch construct. batch_size = number
@@ -3538,11 +3534,11 @@ fn build_missing_line_packets(run_state: &Value, missing: &[String]) -> Vec<McpL
 }
 
 pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
-    crate::run_state::set_native_run_stage(run_id, "llm_generating", None, None)?;
-
     // Targeted re-analysis of any lines the initial pass left uncovered.
     // Shared chokepoint for codex + native (parity). Determines whether the
     // run may finalize clean `completed` or must be forced `completed_degraded`.
+    // It is line work: the synthesis stage starts only after it (the live
+    // view never shows « Synthèse » while lines are re-analysed).
     let coverage = reanalyze_missing_lines(run_id, data_dir);
     match &coverage {
         CoverageOutcome::Aborted => {
@@ -3552,6 +3548,7 @@ pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
         CoverageOutcome::Complete | CoverageOutcome::Degraded => {}
     }
 
+    crate::run_state::set_native_run_stage(run_id, "llm_generating")?;
     let synthesis_result = run_synthesis_inner(run_id, data_dir);
 
     // If coverage is still incomplete after the re-analysis cap, the run must
@@ -3574,7 +3571,7 @@ pub fn run_synthesis_turn(run_id: &str, data_dir: &str) -> Result<Value> {
 fn finalize_as_degraded(run_id: &str, synthesis_result: Result<Value>) -> Result<Value> {
     match synthesis_result {
         Ok(mut payload) => {
-            let _ = crate::run_state::set_native_run_stage(run_id, "completed_degraded", None, None);
+            let _ = crate::run_state::set_native_run_stage(run_id, "completed_degraded");
             // The synthesis path evicts/flushes the cache; force the degraded
             // stage to disk so a UI re-read (which loads from disk) sees it,
             // not just the in-memory cache.
@@ -3945,7 +3942,7 @@ fn codex_synthesis_fallback(run_id: &str, turn_result: &Value) -> Result<Value> 
             }
         }
         // Mark orchestration as completed so sidebar/UI stops showing "running"
-        let _ = crate::run_state::set_native_run_stage(run_id, "completed", None, None);
+        let _ = crate::run_state::set_native_run_stage(run_id, "completed");
         Ok(json!({
             "ok": true,
             "orchestration_status": "completed",

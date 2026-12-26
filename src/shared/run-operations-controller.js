@@ -3,7 +3,6 @@ import {
   isAnalysisStatusPollingTransientError,
   normalizeResilienceDuration
 } from "./resilience-policy.js";
-import { formatStageLabel } from "./run-progress-format.js";
 
 const ERROR_HINTS = {
   service_unreachable: "start local stack with `npm run dev:stack`",
@@ -237,17 +236,15 @@ export function createRunOperationsController({
             }
             const status = String(statusPayload?.status || "running");
             const stage = String(statusPayload?.stage || status || "running");
-            const collectionProgress = statusPayload?.collection_progress || null;
-            const lineProgress = statusPayload?.line_progress || null;
+            // The run progress model (stage + counts, computed in Rust).
+            const progress = statusPayload?.progress || null;
             const lineStatus = statusPayload?.line_status || null;
             const runId = String(statusPayload?.run_id || "").trim();
-            const stageLabel = formatStageLabel(stage, { collectionProgress, lineProgress });
-            applyStatus(`Running analysis... (${stageLabel})`, "status-loading");
+            applyStatus("Running analysis...", "status-loading");
             const progressSignature = JSON.stringify({
               status,
               stage,
-              collectionProgress,
-              lineProgress,
+              progress,
               lineStatus
             });
             if (progressSignature !== lastProgressSignature) {
@@ -258,10 +255,9 @@ export function createRunOperationsController({
                 operation_id: operationId,
                 run_id: runId || null,
                 status,
-                message: `Analysis ${status} (${stageLabel})`,
+                message: `Analysis ${status} (${stage})`,
                 stage,
-                collection_progress: collectionProgress,
-                line_progress: lineProgress,
+                progress,
                 line_status: lineStatus
               });
               if (status === "running") {

@@ -33,13 +33,7 @@ pub(crate) fn execute_refresh_synthesis_mode(
     _llm_token: Option<&str>,
     request_fn: HttpRequestFn,
 ) -> Result<Value> {
-    let total_lines = positions.len() as i64;
-    set_native_run_stage(
-        run_id,
-        "collecting_data",
-        Some(json!({ "completed": 0, "total": total_lines })),
-        None,
-    )?;
+    set_native_run_stage(run_id, "collecting_data")?;
 
     let line_memory_store = Arc::new(read_line_memory_store()?);
     let news_quality_threshold = payload
@@ -96,12 +90,6 @@ pub(crate) fn execute_refresh_synthesis_mode(
                 technicals_by_ticker.insert(result.ticker.clone(), snap);
             }
             let _ = crate::update_line_status(run_id, &result.ticker, "done");
-            set_native_run_stage(
-                run_id,
-                "collecting_data",
-                Some(json!({ "completed": completed, "total": total_lines })),
-                None,
-            )?;
         }
     }
     while completed < positions.len() {
@@ -196,7 +184,7 @@ pub(crate) fn execute_refresh_synthesis_mode(
             .cloned()
             .collect();
         if !stale_positions.is_empty() {
-            set_native_run_stage(run_id, "analyzing_stale", None, None)?;
+            set_native_run_stage(run_id, "analyzing_stale")?;
             let data_dir = crate::resolve_runtime_state_dir()
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())

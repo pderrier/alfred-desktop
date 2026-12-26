@@ -33,14 +33,13 @@ export {
   getLiveRunActiveId,
   renderLivePositions,
   updateSingleLineProgress,
-  renderTopBarProgress,
+  applyRunProgress,
+  getLiveSummary,
   setLiveRunContext,
   setLiveRunActiveId,
   setNarrationDegradedBadge,
   startLiveRun,
   setLiveRunIdentity,
-  updateLiveStage,
-  noteSynthesisProgress,
   addNarration,
   noteLiveActivity,
   endLiveRun,
@@ -326,6 +325,18 @@ function updateWorkspaceHeader() {
   } else {
     sub.textContent = resultSubtitle;
   }
+}
+
+/**
+ * True when the user sees the live view of the running analysis: its
+ * workspace is on screen in live mode and no dialog (settings, wizard, line
+ * detail…) covers it. The run-progress popups are then redundant.
+ */
+export function isLiveRunOnScreen() {
+  return workspaceMode === "live"
+    && Boolean(mainRunViewNode) && !mainRunViewNode.classList.contains("hidden")
+    && !$("ws-live")?.classList.contains("hidden")
+    && !document.querySelector(".modal-overlay:not(.hidden)");
 }
 
 /** Show the view the run state calls for (live while the run on screen goes). */

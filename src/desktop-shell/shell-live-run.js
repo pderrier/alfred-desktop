@@ -4,10 +4,14 @@
  * status list with filters, stop / « Voir le résultat ».
  *
  * State transitions are pure (live-run-model.js); this module keeps the state
- * of the active run and paints #ws-live. Inputs: polled `line_status`
- * snapshots (authoritative), Tauri push events (line-progress / line-done /
- * run-stage / run-narration / run-activity), and run lifecycle calls from
- * app.js.
+ * of the active run and paints #ws-live. Inputs:
+ * - the run progress model (`alfred://run-progress` push and the status poll,
+ *   computed in Rust): the ONLY source of the stage and of every count —
+ *   stage strip, counter, filter chips, header ETA, sidebar row, top bar;
+ * - per-line statuses (polled `line_status` snapshot, authoritative, and the
+ *   line-progress / line-done pushes): the rows of the list;
+ * - narrations and live activity (run-narration / run-activity);
+ * - run lifecycle calls from app.js.
  *
  * Between two narrations the « En direct » strip and the per-line activity
  * show what the engine is doing right now (step, tool call, web search,
@@ -17,7 +21,7 @@
  */
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import {
-  LINE_STATES, LINE_FILTERS, reduceLine, matchesFilter, countLines, toStage, advanceStage, stageFromLines,
+  LINE_STATES, LINE_FILTERS, reduceLine, matchesFilter, acceptProgress, linesOf, collectedOf, liveCountText, filterCounts,
   estimateRemainingMs, formatEta, buildStageStrip, journal, pushJournal, clockLabel,
   describeActivity, activityAgeLabel, isActivityQuiet, canOpenLineDetail,
 } from "/desktop-shell/live-run-model.js";
@@ -29,14 +33,12 @@ const $ = (id) => document.getElementById(id);
 
 let activeRunInProgress = false;
 let liveRunActiveId = null;
-let topBarProgressRunId = null;
-let topBarProgressHighWaterPct = 0;
 
 function emptyLive() {
   return {
-    runId: null, account: "", startedAt: null, lines: new Map(), names: new Map(), stage: "collect",
-    collection: null, collectEndAt: null, firstStartAt: null, journal: [], narration: null,
-    filter: "all", ended: null, synthesisActive: false, parallelism: null, model: "",
+    runId: null, account: "", startedAt: null, lines: new Map(), names: new Map(),
+    progress: null, stripStage: "collect", collectEndAt: null, collectedTotal: 0, firstStartAt: null, latestDone: "",
+    journal: [], narration: null, filter: "all", ended: null, parallelism: null, model: "",
     activity: null, lineActivity: new Map(), lastEventAt: null,
   };
 }
@@ -81,11 +83,10 @@ export function initLiveRunView({ onStop, onOpenLine, onChange }) {
   });
 }
 
-/** A new run starts: reset the live state, list the known lines as waiting. */
+/** A new run starts: reset the live state (rows come with the first line statuses). */
 export function startLiveRun({ runId = null, account = "", positions = [], parallelism = null, model = "" } = {}) {
   live = { ...emptyLive(), runId, account, startedAt: Date.now(), parallelism, model };
   setLiveRunContext(positions);
-  for (const ticker of live.names.keys()) live.lines.set(ticker, reduceLine(null, "waiting").entry);
   startAgeTimer();
   schedulePaint();
 }
@@ -105,14 +106,15 @@ export function setLiveRunContext(positions) {
   }
 }
 
-/** Summary of the live run, for the sidebar and the workspace header. */
+/** Summary of the live run (sidebar row, workspace header, overlay) — from the progress model. */
 export function getLiveSummary() {
-  const lines = [...live.lines.values()];
-  const counts = countLines(lines);
-  const eta = estimateRemainingMs({ total: counts.all, finished: counts.done, firstStartAt: live.firstStartAt, now: Date.now(), stage: live.ended ? "end" : live.stage });
+  const lines = linesOf(live.progress);
+  const stage = live.ended === "completed" ? "done" : live.stripStage;
+  const eta = estimateRemainingMs({ total: lines.total, finished: lines.finished, firstStartAt: live.firstStartAt, now: Date.now(), stage });
   return {
     runId: live.runId, account: live.account, active: activeRunInProgress, ended: live.ended,
-    done: counts.done, total: counts.all, startedAt: live.startedAt, eta: live.ended ? "" : formatEta(eta),
+    done: lines.finished, total: lines.total, lines, latestDone: live.latestDone,
+    startedAt: live.startedAt, eta: live.ended ? "" : formatEta(eta),
   };
 }
 
@@ -122,63 +124,59 @@ function nameOf(ticker) {
 
 function applyLine(ticker, raw, authoritative) {
   const t = String(ticker || "").toUpperCase();
-  if (!t || t === "__SYNTHESIS__") return;
+  if (!t) return;
   const now = Date.now();
   const { entry, transition } = reduceLine(live.lines.get(t), raw, { at: now, authoritative });
   live.lines.set(t, entry);
   if (!authoritative) live.lastEventAt = now;
   if (entry.state !== "wait" && live.firstStartAt == null) live.firstStartAt = now;
-  if (transition === "done") live.journal = pushJournal(live.journal, journal.lineDone(nameOf(t), entry.signal, entry.conviction, now));
+  if (transition === "done") {
+    live.latestDone = nameOf(t);
+    live.journal = pushJournal(live.journal, journal.lineDone(nameOf(t), entry.signal, entry.conviction, now));
+  }
   if (transition === "retry") live.journal = pushJournal(live.journal, journal.lineRetry(nameOf(t), now));
   if (transition === "fail") live.journal = pushJournal(live.journal, journal.lineFailed(nameOf(t), now));
-}
-
-function setStage(next) {
-  const before = live.stage;
-  live.stage = advanceStage(live.stage, next);
-  const now = Date.now();
-  if (before === "collect" && live.stage !== "collect") {
-    live.collectEndAt = now;
-    live.journal = pushJournal(live.journal, journal.collectionDone(live.lines.size || live.collection?.total || 0, now));
-  }
-  if (before !== "synth" && live.stage === "synth") live.journal = pushJournal(live.journal, journal.synthesisStarted(now));
 }
 
 /** Authoritative polled snapshot of every line (run.progress). */
 export function renderLivePositions(lineStatus) {
   if (!lineStatus || typeof lineStatus !== "object") return;
-  for (const [ticker, raw] of Object.entries(lineStatus)) {
-    if (ticker === "__synthesis__") {
-      const s = typeof raw === "object" ? raw?.status : raw;
-      live.synthesisActive = s === "generating";
-      continue;
-    }
-    applyLine(ticker, raw, true);
-  }
-  setStage(stageFromLines([...live.lines.values()], live.synthesisActive));
+  for (const [ticker, raw] of Object.entries(lineStatus)) applyLine(ticker, raw, true);
   schedulePaint();
 }
 
 /** One line's push event (line-progress / line-done) — never moves a line back. */
 export function updateSingleLineProgress(ticker, lineStatus) {
   applyLine(ticker, lineStatus, false);
-  setStage(stageFromLines([...live.lines.values()], live.synthesisActive));
   schedulePaint();
 }
 
-/** Orchestration stage (run-stage event or run.progress). */
-export function updateLiveStage(stage, payload = {}) {
-  if (payload?.collection_progress && Number.isFinite(payload.collection_progress.total)) live.collection = payload.collection_progress;
-  const s = toStage(stage);
-  if (s === "end") return; // the end is driven by run completion (endLiveRun)
-  setStage(s);
-  schedulePaint();
-}
-
-/** Synthesis streaming started / progressed. */
-export function noteSynthesisProgress() {
-  live.synthesisActive = true;
-  setStage("synth");
+/**
+ * The run progress model (push or poll). The newest `seq` of the run wins;
+ * stage transitions are journaled once.
+ */
+export function applyRunProgress(model) {
+  if (live.runId && model?.run_id && model.run_id !== live.runId) return;
+  const before = live.progress;
+  const next = acceptProgress(before, model);
+  if (next === before) return;
+  live.progress = next;
+  const now = Date.now();
+  const was = before?.stage || "collect";
+  // Collection is pipelined with the analysis (the watchlist joins mid-run):
+  // it is done when every known line is collected, whatever the stage.
+  const lines = linesOf(next);
+  if (lines.total && collectedOf(lines) === lines.total && live.collectedTotal !== lines.total) {
+    live.collectedTotal = lines.total;
+    live.collectEndAt = now;
+    live.journal = pushJournal(live.journal, journal.collectionDone(lines, now));
+  }
+  if (next.reprise_lines && next.reprise_lines !== before?.reprise_lines) {
+    live.journal = pushJournal(live.journal, journal.repriseStarted(next.reprise_lines, now));
+  }
+  if (was !== "synthesis" && next.stage === "synthesis") live.journal = pushJournal(live.journal, journal.synthesisStarted(now));
+  // A failed run keeps the strip on the stage it stopped in.
+  if (next.stage !== "failed") live.stripStage = next.stage;
   schedulePaint();
 }
 
@@ -213,7 +211,7 @@ export function endLiveRun(kind) {
   stopAgeTimer();
   const now = Date.now();
   if (kind === "completed") {
-    live.stage = "end";
+    live.stripStage = "done";
     live.journal = pushJournal(live.journal, journal.runDone(now));
   } else if (kind === "aborted") {
     live.journal = pushJournal(live.journal, journal.runStopped(now));
@@ -234,30 +232,6 @@ export function setNarrationDegradedBadge(visible, reason) {
   if (!node) return;
   node.textContent = visible ? `Narration en pause${reason ? ` (${reason})` : ""} : l'analyse continue` : "";
   node.classList.toggle("hidden", !visible);
-}
-
-// ── Top bar progress (monotonic) ─────────────────────────────────────────
-
-export function renderTopBarProgress(runSummary) {
-  const bar = $("top-bar-progress");
-  const fill = $("top-bar-progress-fill");
-  if (!bar || !fill) return;
-  const isRunning = runSummary?.status === "running";
-  const runId = runSummary?.run_id ? String(runSummary.run_id) : null;
-  bar.classList.toggle("hidden", !isRunning);
-  if (isRunning) {
-    if (runId && runId !== topBarProgressRunId) {
-      topBarProgressRunId = runId;
-      topBarProgressHighWaterPct = 0;
-    }
-    const lp = runSummary?.line_progress || {};
-    const pct = Math.min(100, Math.round(((lp.completed || 0) / (lp.total || 1)) * 100));
-    topBarProgressHighWaterPct = Math.max(topBarProgressHighWaterPct, pct);
-    fill.style.width = `${topBarProgressHighWaterPct}%`;
-  } else {
-    topBarProgressRunId = null;
-    topBarProgressHighWaterPct = 0;
-  }
 }
 
 // ── Painting ─────────────────────────────────────────────────────────────
@@ -369,18 +343,27 @@ function lineHtml(ticker, entry) {
     <div class="right">${right}</div></div>`;
 }
 
+/** Thin bar above the app: the share of finished lines of the running analysis. */
+function paintTopBar() {
+  const bar = $("top-bar-progress");
+  const fill = $("top-bar-progress-fill");
+  if (!bar || !fill) return;
+  const lines = linesOf(live.progress);
+  const running = activeRunInProgress && live.ended === null;
+  bar.classList.toggle("hidden", !running);
+  fill.style.width = `${running && lines.total ? Math.round((lines.finished / lines.total) * 100) : 0}%`;
+}
+
 function paint() {
   const lines = [...live.lines.entries()];
-  const entries = lines.map(([, e]) => e);
-  const counts = countLines(entries);
-  const stage = live.ended === "completed" ? "end" : live.stage;
+  const stage = live.ended === "completed" ? "done" : live.stripStage;
   const collectionMs = live.collectEndAt && live.startedAt ? live.collectEndAt - live.startedAt : null;
-  const strip = buildStageStrip({ stage, lines: entries, collection: live.collection, collectionMs, model: live.model, parallelism: live.parallelism });
+  const strip = buildStageStrip({ stage, progress: live.progress, collectionMs, model: live.model, parallelism: live.parallelism });
   const stagesNode = $("live-stages");
   if (stagesNode) stagesNode.innerHTML = strip.map(stageHtml).join("");
 
   const countNode = $("live-count");
-  if (countNode) countNode.textContent = counts.all ? `${counts.done}/${counts.all} lignes${counts.fail ? ` · ${counts.fail} en échec` : ""}` : "";
+  if (countNode) countNode.textContent = liveCountText(live.progress);
   $("live-stop")?.classList.toggle("hidden", !activeRunInProgress || live.ended !== null);
 
   const now = $("live-narr-now");
@@ -394,6 +377,7 @@ function paint() {
     feed.innerHTML = live.journal.map((e) => `<li><time>${clockLabel(e.at)}</time><span class="${e.kind === "narr" ? "" : `evt ${e.tone || ""}`}">${
       e.kind === "narr" ? `✦ ${escapeHtml(e.text)}` : `${e.name ? `<b>${escapeHtml(e.name)}</b> ` : ""}${escapeHtml(e.text)}`}</span></li>`).join("");
   }
+  const counts = filterCounts(live.progress);
   const filters = $("live-filters");
   if (filters) {
     filters.innerHTML = LINE_FILTERS.map((f) => `<button type="button" data-f="${f.key}" aria-pressed="${live.filter === f.key}">${f.label} · ${counts[f.key]}</button>`).join("");
@@ -403,8 +387,9 @@ function paint() {
     const shown = lines.filter(([, e]) => matchesFilter(e.state, live.filter));
     list.innerHTML = shown.length
       ? shown.map(([t, e]) => lineHtml(t, e)).join("")
-      : `<p class="panel-empty">${counts.all ? "Aucune ligne dans ce filtre." : "Alfred récupère la liste de tes lignes…"}</p>`;
+      : `<p class="panel-empty">${lines.length ? "Aucune ligne dans ce filtre." : "Alfred récupère la liste de tes lignes…"}</p>`;
   }
+  paintTopBar();
   paintActivity();
   handlers.onChange?.(getLiveSummary());
 }

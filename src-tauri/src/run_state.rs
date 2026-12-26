@@ -136,8 +136,6 @@ pub fn build_run_summary(payload: &serde_json::Value, metadata: Option<&fs::Meta
         "partial_artifacts_available": has_partial_artifacts,
         "collected_positions_count": collected_positions,
         "pending_recommendations_count": pending_recommendations,
-        "collection_progress": orchestration.and_then(|obj| obj.get("collection_progress")).cloned(),
-        "line_progress": orchestration.and_then(|obj| obj.get("line_progress")).cloned(),
         "validation_warnings": validation_warnings,
         "validation_warning_count": validation_warning_count
     }))
@@ -830,19 +828,11 @@ where
     Ok(run_state)
 }
 
-pub fn set_native_run_stage(
-    run_id: &str,
-    stage: &str,
-    collection_progress: Option<serde_json::Value>,
-    line_progress: Option<serde_json::Value>,
-) -> Result<()> {
-    // Push stage change to frontend immediately
-    crate::emit_event("alfred://run-stage", serde_json::json!({
-        "run_id": run_id,
-        "stage": stage,
-        "collection_progress": collection_progress,
-        "line_progress": line_progress,
-    }));
+/// Orchestrator stage of a run: persisted in `orchestration`, pushed as
+/// `alfred://run-stage` (early-run popups) and fed to the run progress model,
+/// which owns the stage and the counts every indicator shows.
+pub fn set_native_run_stage(run_id: &str, stage: &str) -> Result<()> {
+    emit_run_stage(run_id, stage);
     patch_run_state_with(run_id, |run_state| {
         let mut orch = crate::models::RunOrchestration::from_run_state(run_state);
         match stage {
@@ -854,10 +844,29 @@ pub fn set_native_run_stage(
                 orch.degraded = true;
             }
             "failed" => { orch.status = "failed".to_string(); orch.stage = "failed".to_string(); }
-            _ => orch.set_running(stage, collection_progress.clone(), line_progress.clone()),
+            _ => orch.set_running(stage),
         }
         orch.apply_to(run_state);
     })?;
+    Ok(())
+}
+
+/// Push an orchestrator stage (also the MCP server's `stage` event, relayed).
+pub fn emit_run_stage(run_id: &str, stage: &str) {
+    crate::emit_event("alfred://run-stage", json!({ "run_id": run_id, "stage": stage }));
+    crate::run_progress::note_stage(run_id, stage);
+}
+
+/// Coverage reprise: re-dispatch the lines the first pass left uncovered,
+/// before the synthesis. A sub-state of the line stage (never a stage flip):
+/// persisted as the `coverage_reprise` orchestrator stage, the lines reopened
+/// to `analyzing` and their count carried by the progress model.
+pub fn begin_coverage_reprise(run_id: &str, tickers: &[String]) -> Result<()> {
+    set_native_run_stage(run_id, crate::run_progress::COVERAGE_REPRISE_STAGE)?;
+    for ticker in tickers {
+        reopen_line_for_reanalysis(run_id, ticker, "re-analyse couverture\u{2026}");
+    }
+    crate::run_progress::note_reprise(run_id, tickers.len());
     Ok(())
 }
 
@@ -870,8 +879,13 @@ pub fn update_line_status(run_id: &str, ticker: &str, status: &str) -> Result<()
 /// event of the `_mcp_progress.jsonl` sidecar). LLM telemetry labels
 /// (`tokens:…`, `rate_limit:…`) are machine tokens routed to `token_usage` /
 /// `rate_limit` events, never a line's progress text: dropped here.
+/// The synthesis turn's labels (`__synthesis__`) are activity, not a line.
 pub fn update_line_status_with_progress(run_id: &str, ticker: &str, status: &str, progress: &str) -> Result<()> {
     if crate::llm_backend::is_telemetry_label(progress) {
+        return Ok(());
+    }
+    if ticker == crate::run_stats::SYNTHESIS_LINE {
+        crate::run_progress::publish_synthesis_activity(run_id, progress);
         return Ok(());
     }
     // Real work, even when the monotonic cache keeps a finished line done
@@ -898,6 +912,7 @@ pub fn reopen_line_for_reanalysis(run_id: &str, ticker: &str, progress: &str) {
     let value = json!({ "status": "analyzing", "progress": progress });
     crate::run_state_cache::reopen_line_status(run_id, ticker, value.clone());
     emit_line_status(run_id, ticker, &value);
+    crate::run_progress::note_lines(run_id);
 }
 
 /// Cache + push a line status. The cache enforces monotonicity (a done line
@@ -905,6 +920,7 @@ pub fn reopen_line_for_reanalysis(run_id: &str, ticker: &str, progress: &str) {
 fn publish_line_status(run_id: &str, ticker: &str, value: serde_json::Value) {
     if crate::run_state_cache::cache_line_status(run_id, ticker, value.clone()) {
         emit_line_status(run_id, ticker, &value);
+        crate::run_progress::note_lines(run_id);
     }
 }
 
@@ -1069,114 +1085,68 @@ pub fn initialize_with_control_plane(
     })
 }
 
-pub fn discover_running_stage(
-    run_id: Option<&String>,
-) -> Option<(
-    String,
-    String,
-    String,
-    Option<serde_json::Value>,
-    Option<serde_json::Value>,
-    Option<String>,
-    Option<String>,
-    Option<serde_json::Value>,
-)> {
+/// Orchestration state of the running analysis, for the status poll. The
+/// progress (stage, counts) the UI shows is `run_progress`, not this.
+pub struct RunningStage {
+    pub run_id: String,
+    pub status: String,
+    pub stage: String,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    /// Disk `line_status` overlaid with the in-memory cache (fresher).
+    pub line_status: serde_json::Value,
+}
+
+/// The run `run_id` (or, before the worker reported it, the most recently
+/// written running/completed/failed run).
+pub fn discover_running_stage(run_id: Option<&String>) -> Option<RunningStage> {
     let state_dir = resolve_runtime_state_dir();
-    if !state_dir.exists() || !state_dir.is_dir() {
+    if !state_dir.is_dir() {
         return None;
     }
-    let mut candidates: Vec<(
-        std::time::SystemTime,
-        String,
-        String,
-        String,
-        Option<serde_json::Value>,
-        Option<serde_json::Value>,
-        Option<String>,
-        Option<String>,
-        Option<serde_json::Value>,
-    )> = Vec::new();
-    let entries = fs::read_dir(state_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let raw = match fs::read_to_string(&path) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let payload: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let payload_run_id = payload
-            .get("run_id")
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_string());
-        if run_id.is_some() && payload_run_id.as_ref() != run_id {
-            continue;
-        }
+    let paths: Vec<std::path::PathBuf> = match run_id {
+        Some(id) => vec![state_dir.join(format!("{id}.json"))],
+        None => fs::read_dir(&state_dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect(),
+    };
+    let mut candidates: Vec<(std::time::SystemTime, RunningStage)> = Vec::new();
+    for path in paths {
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let Some(payload_run_id) = payload.get("run_id").and_then(|v| v.as_str()).map(str::to_string) else { continue };
         let orchestration = payload.get("orchestration").and_then(|v| v.as_object());
-        let status = orchestration
-            .and_then(|obj| obj.get("status"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let text = |key: &str| orchestration.and_then(|obj| obj.get(key)).and_then(|v| v.as_str()).map(str::to_string);
+        let status = text("status").unwrap_or_else(|| "unknown".to_string());
         if status != "running" && status != "completed" && status != "failed" {
             continue;
         }
-        let stage = orchestration
-            .and_then(|obj| obj.get("stage"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(status)
-            .to_string();
-        let collection_progress = orchestration
-            .and_then(|obj| obj.get("collection_progress"))
-            .cloned();
-        let error_code = orchestration
-            .and_then(|obj| obj.get("error_code"))
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_string());
-        let error_message = orchestration
-            .and_then(|obj| obj.get("error_message"))
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_string());
-        // Merge disk line_status with in-memory cache for fresh data
         let mut line_status = payload.get("line_status").cloned().unwrap_or_else(|| json!({}));
-        let run_id_str = payload_run_id.clone().unwrap_or_default();
-        if let Some(cached_ls) = crate::run_state_cache::read_cached_line_status(&run_id_str) {
+        if let Some(cached_ls) = crate::run_state_cache::read_cached_line_status(&payload_run_id) {
             if let (Some(disk_map), Some(cache_map)) = (line_status.as_object_mut(), cached_ls.as_object()) {
                 for (ticker, value) in cache_map {
                     disk_map.insert(ticker.clone(), value.clone());
                 }
             }
         }
-        // Live counter = lines done/failed/aborted out of lines with a status
-        // (not the stale orchestration field, which is only a fallback).
-        let line_progress = line_status
-            .as_object()
-            .and_then(crate::run_state_cache::line_progress_from_status)
-            .or_else(|| orchestration.and_then(|obj| obj.get("line_progress")).cloned());
-        let eff_stage = stage;
-        let eff_cp = collection_progress;
-        let eff_lp = line_progress;
-        let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+        let modified = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         candidates.push((
             modified,
-            run_id_str,
-            status.to_string(),
-            eff_stage,
-            eff_cp,
-            eff_lp,
-            error_code,
-            error_message,
-            Some(line_status),
+            RunningStage {
+                run_id: payload_run_id,
+                stage: text("stage").unwrap_or_else(|| status.clone()),
+                status,
+                error_code: text("error_code"),
+                error_message: text("error_message"),
+                line_status,
+            },
         ));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.into_iter().next().map(|(_, run_id, status, stage, cp, lp, ec, em, ls)| {
-        (run_id, status, stage, cp, lp, ec, em, ls)
-    })
+    candidates.into_iter().next().map(|(_, running)| running)
 }
 
 #[cfg(test)]

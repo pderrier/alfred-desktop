@@ -179,9 +179,6 @@ pub fn evict(run_id: &str) {
 
 // ── Line status (single writer for every `line_status` entry) ──────────────
 
-/// Key under which synthesis progress rides in `line_status` (not a line).
-pub const SYNTHESIS_LINE_KEY: &str = "__synthesis__";
-
 /// Status string of a `line_status` value (`"done"` or `{"status": "done", …}`).
 pub fn line_status_of(value: &Value) -> &str {
     value
@@ -194,27 +191,12 @@ pub fn line_status_of(value: &Value) -> &str {
 /// aborted (1) < done (2). A write may never lower the rank — a done line
 /// stays done even when MCP tools the model calls after `submit` (persist
 /// deep news / shared insights) emit `analyzing` progress for it.
-fn line_status_rank(status: &str) -> u8 {
+pub(crate) fn line_status_rank(status: &str) -> u8 {
     match status {
         "done" | "completed" => 2,
         "failed" | "aborted" => 1,
         _ => 0,
     }
-}
-
-/// `{completed, total}` for the live counter, derived from the line statuses:
-/// a line counts as completed once it is done, failed or aborted. `None` when
-/// no line has a status yet.
-pub fn line_progress_from_status(line_status: &serde_json::Map<String, Value>) -> Option<Value> {
-    let lines = line_status.iter().filter(|(ticker, _)| ticker.as_str() != SYNTHESIS_LINE_KEY);
-    let (mut completed, mut total) = (0u64, 0u64);
-    for (_, value) in lines {
-        total += 1;
-        if line_status_rank(line_status_of(value)) > 0 {
-            completed += 1;
-        }
-    }
-    (total > 0).then(|| serde_json::json!({ "completed": completed, "total": total }))
 }
 
 /// Cache a line status update. Returns `false` when the write is rejected:
@@ -267,6 +249,13 @@ fn write_line_status(run_id: &str, ticker: &str, value: Value, reopen: bool) -> 
 pub fn read(run_id: &str) -> Option<Value> {
     let guard = cache().lock().unwrap_or_else(|p| p.into_inner());
     guard.entries.get(run_id).map(|e| e.state.clone())
+}
+
+/// Run `f` on the cached state of a run without cloning it (`None` when the
+/// run is not cached in this process).
+pub fn read_with<R>(run_id: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
+    let guard = cache().lock().unwrap_or_else(|p| p.into_inner());
+    guard.entries.get(run_id).map(|e| f(&e.state))
 }
 
 /// Read cached line_status for a run (for polling).
@@ -408,19 +397,6 @@ mod tests {
         assert!(read_cached_line_status(&run_id).unwrap().as_object().unwrap().is_empty());
         evict(&run_id);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn line_progress_counts_only_real_lines_in_terminal_state() {
-        let ls = json!({
-            "A": {"status": "done"},
-            "B": "failed",
-            "C": "aborted",
-            "D": {"status": "analyzing", "progress": "thinking…"},
-            "__synthesis__": {"status": "generating", "progress": "…"},
-        });
-        assert_eq!(line_progress_from_status(ls.as_object().unwrap()), Some(json!({"completed": 3, "total": 4})));
-        assert_eq!(line_progress_from_status(&serde_json::Map::new()), None);
     }
 }
 

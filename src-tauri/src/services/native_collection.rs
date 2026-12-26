@@ -3272,10 +3272,8 @@ fn apply_collection_result(
     portfolio_source: &str,
     source_ingestion_status: &str,
     source_details: &Value,
-    total_lines: i64,
     run_id: &str,
     mcp_dispatch: &mut crate::native_mcp_analysis::McpBatchDispatchQueue,
-    collection_completed: usize,
     cross_account_context: Option<&Value>,
 ) -> Result<()> {
     let ticker = result.ticker;
@@ -3421,28 +3419,9 @@ fn apply_collection_result(
         cross_account_context,
     );
     crate::native_line_analysis::persist_native_collection_state(run_id, &partial_collection_state)?;
-    let collection_progress = json!({
-        "completed": collection_completed,
-        "total": total_lines
-    });
-    // P1-2: granular stage name for per-line collection ticks. The
-    // pipeline-bar stageMap on the JS side aliases `enriching_market` →
-    // "collecting" so the existing pipeline UI keeps working unchanged,
-    // and the new `alfred-run-stage-toast` trigger picks up these events
-    // to render "Cours marché (C/T)…" toasts.
-    set_native_run_stage(
-        run_id,
-        "enriching_market",
-        Some(collection_progress.clone()),
-        Some(json!({
-            "completed": load_run_by_id_direct(run_id)?
-                .get("pending_recommandations")
-                .and_then(|value| value.as_array())
-                .map(|rows| rows.len())
-                .unwrap_or(0),
-            "total": total_lines
-        })),
-    )?;
+    // P1-2: granular stage of the per-line collection ticks (early-run
+    // « Cours marché » popup); the counts come from the run progress model.
+    set_native_run_stage(run_id, "enriching_market")?;
     let _ = crate::update_line_status(run_id, &ticker, "analyzing");
     let name = result.hydrated_row.get("nom").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let line_type = result.hydrated_row.get("type").and_then(|v| v.as_str()).unwrap_or("position").to_string();
@@ -3534,7 +3513,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
     // Stage is emitted regardless of source — for CSV the fetch is the
     // local file read, still a few hundred ms the user shouldn't stare at
     // a blank toast surface for.
-    set_native_run_stage(&run_id, "finary_fetching", None, None)?;
+    set_native_run_stage(&run_id, "finary_fetching")?;
     let (snapshot, source_ingestion_status, source_details) =
         match resolve_native_snapshot(&run_id, &run_state, Some(&payload), request_fn) {
             Ok(result) => result,
@@ -3543,31 +3522,8 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 return Err(error);
             }
         };
-    // P1-2: once the snapshot is in memory, surface its size so the user
-    // sees "Snapshot reçu (N lignes)" before the per-line enrichment
-    // starts. The count here is the FULL snapshot — per-account scoping
-    // happens a few lines below. We tunnel the positions count via the
-    // `collection_progress.total` field on the run-stage event (the JS
-    // toast builder accepts either `snapshot_summary.positions_count` or
-    // `collection_progress.total`); this keeps us inside the existing
-    // typed RunOrchestration progress shape with no new event fields.
-    {
-        let snapshot_positions_count = snapshot
-            .get("positions")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0) as i64;
-        let collection_progress = json!({
-            "completed": 0,
-            "total": snapshot_positions_count,
-        });
-        set_native_run_stage(
-            &run_id,
-            "snapshot_received",
-            Some(collection_progress),
-            None,
-        )?;
-    }
+    // P1-2: the snapshot is in memory (« Snapshot reçu » popup).
+    set_native_run_stage(&run_id, "snapshot_received")?;
 
     let target_account = as_text(run_state.get("account"));
     if target_account.is_empty() {
@@ -3758,15 +3714,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         positions
     };
 
-    let total_lines = positions.len() as i64;
-    let collection_progress_zero = json!({ "completed": 0, "total": total_lines });
-    let line_progress_zero = json!({ "completed": 0, "total": total_lines });
-    set_native_run_stage(
-        &run_id,
-        "collecting_data",
-        Some(collection_progress_zero.clone()),
-        Some(line_progress_zero.clone()),
-    )?;
+    set_native_run_stage(&run_id, "collecting_data")?;
 
     let line_memory_store = Arc::new(read_line_memory_store()?);
     let news_quality_threshold = payload
@@ -3987,10 +3935,8 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 &portfolio_source,
                 &source_ingestion_status,
                 &source_details,
-                total_lines,
                 &run_id,
                 &mut mcp_dispatch,
-                collection_completed,
                 Some(&cross_account_context),
             )?;
             if crate::run_state_cache::should_flush() {
@@ -4018,10 +3964,8 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
             &portfolio_source,
             &source_ingestion_status,
             &source_details,
-            total_lines,
             &run_id,
             &mut mcp_dispatch,
-            collection_completed,
             Some(&cross_account_context),
         )?;
         if crate::run_state_cache::should_flush() {
@@ -4058,14 +4002,6 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 obj.insert("watchlist".to_string(), json!({ "items": &watchlist_items }));
             }
         });
-        let new_total = (positions.len() + wl_count) as i64;
-        // Update total in progress counters
-        set_native_run_stage(
-            &run_id,
-            "collecting_data",
-            Some(json!({ "completed": positions.len(), "total": new_total })),
-            Some(json!({ "completed": collection_completed, "total": new_total })),
-        )?;
         // Push watchlist items through the SAME collection + line dispatch
         for item in &watchlist_items {
             if crate::analysis_ops::is_any_operation_cancelled_for_run(&run_id) { break; }

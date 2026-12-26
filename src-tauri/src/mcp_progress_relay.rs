@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::models::{LineDoneEvent, LineProgress, LineRecommendationSummary};
+use crate::models::{LineDoneEvent, LineRecommendationSummary};
 
 /// Start a background thread that relays MCP progress events to Tauri.
 /// Returns a handle and a stop flag.
@@ -105,53 +105,31 @@ fn dispatch_event(run_id: &str, event: &Value) {
         "line_done" => {
             let ticker = event.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
             let recommendation = event.get("recommendation").cloned().unwrap_or(json!({}));
-            let completed = event.get("completed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let total = event.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-
-            // Update line status to done
-            crate::run_state_cache::cache_line_status(
-                run_id,
-                ticker,
-                json!({"status": "done"}),
-            );
-
-            // Push line-done event with recommendation summary
-            let rec_summary = LineRecommendationSummary::from_json(&recommendation);
-            let line_progress = LineProgress::new(completed, total);
+            // Single chokepoint: the line is done in line_status (monotonic
+            // cache, pushed) and the run progress model recounts.
+            let _ = crate::run_state::update_line_status(run_id, ticker, "done");
+            // The recommendation summary for the finished row.
             crate::emit_event(
                 "alfred://line-done",
                 serde_json::to_value(LineDoneEvent {
                     run_id: run_id.to_string(),
                     ticker: ticker.to_string(),
-                    recommendation: rec_summary,
-                    line_progress,
+                    recommendation: LineRecommendationSummary::from_json(&recommendation),
                 })
                 .unwrap_or(json!({})),
             );
         }
         "synthesis_progress" => {
+            // Activity only: the synthesis stage is the orchestrator's call
+            // (a line batch checking coverage emits this event too).
             let progress = event.get("progress").and_then(|v| v.as_str()).unwrap_or("");
-            crate::run_activity::publish(run_id, crate::run_stats::SYNTHESIS_LINE, progress);
-            crate::run_state_cache::cache_line_status(
-                run_id,
-                "__synthesis__",
-                json!({"status": "generating", "progress": progress}),
-            );
-            crate::emit_event(
-                "alfred://synthesis-progress",
-                json!({"run_id": run_id, "progress": progress}),
-            );
+            crate::run_progress::publish_synthesis_activity(run_id, progress);
         }
         "stage" => {
             let stage = event.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-            let line_progress = event.get("line_progress").cloned();
-            crate::emit_event(
-                "alfred://run-stage",
-                json!({
-                    "stage": stage,
-                    "line_progress": line_progress,
-                }),
-            );
+            if !stage.is_empty() {
+                crate::run_state::emit_run_stage(run_id, stage);
+            }
         }
         "done" => {
             // Terminal — relay thread will exit
@@ -220,14 +198,38 @@ mod tests {
         dispatch_event(&run_id, &progress("__synthesis__", "tokens:279262:277909:1353"));
 
         let ls = crate::run_state_cache::read_cached_line_status(&run_id).unwrap();
-        assert_eq!(ls["EQS"], json!({"status": "done"}));
+        assert_eq!(ls["EQS"], json!("done"));
         assert_eq!(ls["VU"]["progress"], json!("writing recommendation..."));
-        assert_eq!(ls["__synthesis__"]["progress"], json!("composing…"));
-        assert_eq!(
-            crate::run_state_cache::line_progress_from_status(ls.as_object().unwrap()),
-            Some(json!({"completed": 1, "total": 2}))
-        );
+        assert!(ls.get("__synthesis__").is_none(), "the synthesis is not a line");
 
+        crate::run_state_cache::evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Prod run 01a2b270f2fd: line batches call `check_coverage`, whose
+    /// `synthesis_progress` (« checking coverage… ») arrived while lines were
+    /// still analysed, and the live view jumped to « Synthèse » for 4 minutes.
+    /// The relay never moves the stage on it; only the orchestrator does.
+    #[test]
+    fn coverage_check_of_a_line_batch_does_not_start_the_synthesis() {
+        let (run_id, dir) = seed_relay_run("relay-stage");
+        crate::run_progress::start(&run_id);
+
+        let progress = |ticker: &str| json!({"type": "line_progress", "ticker": ticker, "status": "analyzing", "progress": "loading context…"});
+        dispatch_event(&run_id, &progress("AAA"));
+        dispatch_event(&run_id, &progress("BBB"));
+        dispatch_event(&run_id, &json!({"type": "line_done", "ticker": "AAA"}));
+        dispatch_event(&run_id, &json!({"type": "synthesis_progress", "progress": "checking coverage…"}));
+        let model = crate::run_progress::current(&run_id).unwrap();
+        assert_eq!(model.stage, crate::run_progress::Stage::Lines);
+        assert_eq!((model.lines.finished, model.lines.analyzing, model.lines.total), (1, 1, 2));
+        assert!(!crate::run_progress::is_synthesis_running(&run_id));
+
+        // The MCP `stage` event (finalize_report) is an orchestrator stage.
+        dispatch_event(&run_id, &json!({"type": "stage", "stage": "completed"}));
+        assert_eq!(crate::run_progress::current(&run_id).unwrap().stage, crate::run_progress::Stage::Done);
+
+        crate::run_progress::finish(&run_id, true);
         crate::run_state_cache::evict(&run_id);
         let _ = std::fs::remove_dir_all(&dir);
     }

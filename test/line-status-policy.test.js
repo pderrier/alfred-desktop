@@ -31,7 +31,8 @@ test("ranks mirror run_state_cache::line_status_rank in Rust", () => {
     fileURLToPath(new URL("../src-tauri/src/run_state_cache.rs", import.meta.url)),
     "utf8",
   );
-  const body = rs.slice(rs.indexOf("fn line_status_rank"), rs.indexOf("pub fn line_progress_from_status"));
+  const start = rs.indexOf("fn line_status_rank");
+  const body = rs.slice(start, rs.indexOf("\n}\n", start));
   const arms = [...body.matchAll(/((?:"[a-z_]+"\s*\|?\s*)+)=>\s*(\d)/g)];
   assert.ok(arms.length >= 2, "could not parse the Rust rank arms");
   for (const [, statuses, rank] of arms) {

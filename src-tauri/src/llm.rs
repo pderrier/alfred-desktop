@@ -225,14 +225,8 @@ fn update_synthesis_progress(run_id: &str, progress: &str) {
     if run_id.is_empty() {
         return;
     }
-    let payload = serde_json::json!({ "status": "generating", "progress": progress });
-    // Write to run_state_cache for polling fallback
-    crate::run_state_cache::cache_line_status(run_id, "__synthesis__", payload.clone());
-    // Push to frontend immediately
-    crate::emit_event("alfred://synthesis-progress", serde_json::json!({
-        "run_id": run_id,
-        "progress": progress,
-    }));
+    // Activity of the synthesis turn (the stage itself is the orchestrator's).
+    crate::run_progress::publish_synthesis_activity(run_id, progress);
 }
 
 // ── Live mode (upstream LLM API) ───────────────────────────────────

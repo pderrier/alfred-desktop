@@ -76,6 +76,7 @@ mod report;
 mod run_index;
 mod run_activity;
 mod run_narrator;
+mod run_progress;
 mod run_state;
 mod run_state_cache;
 mod run_stats;

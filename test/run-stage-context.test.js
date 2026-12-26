@@ -25,10 +25,10 @@ test("buildRunStageContext returns null when extra is missing", () => {
 });
 
 test("buildRunStageContext returns null for non-early-run stages", () => {
-  // line_analysis, synthesis, done are owned by other triggers
-  assert.equal(buildRunStageContext({ stage: "line_analysis" }), null);
-  assert.equal(buildRunStageContext({ stage: "synthesis" }), null);
-  assert.equal(buildRunStageContext({ stage: "done" }), null);
+  // line analysis, synthesis, completion are owned by the live view
+  assert.equal(buildRunStageContext({ stage: "analyzing_lines" }), null);
+  assert.equal(buildRunStageContext({ stage: "llm_generating" }), null);
+  assert.equal(buildRunStageContext({ stage: "completed" }), null);
   assert.equal(buildRunStageContext({ stage: "unknown_stage" }), null);
 });
 
@@ -40,52 +40,35 @@ test("finary_fetching → FR fetch message with 5s autoDismiss", () => {
   assert.deepEqual(ctx.actions, []);
 });
 
-test("snapshot_received with positions_count → 'Snapshot reçu (N lignes)'", () => {
-  const ctx = buildRunStageContext({
-    stage: "snapshot_received",
-    snapshot_summary: { positions_count: 28 }
-  });
-  assert.ok(ctx);
-  assert.equal(ctx.initialMessage, "✓ Snapshot reçu (28 lignes)");
-});
-
-test("snapshot_received with collection_progress.total → uses total", () => {
-  const ctx = buildRunStageContext({
-    stage: "snapshot_received",
-    collection_progress: { completed: 0, total: 12 }
-  });
+test("snapshot_received → line count of the run progress model", () => {
+  const ctx = buildRunStageContext({ stage: "snapshot_received", lines: { total: 12, positions: 12 } });
   assert.ok(ctx);
   assert.equal(ctx.initialMessage, "✓ Snapshot reçu (12 lignes)");
+  const wl = buildRunStageContext({ stage: "snapshot_received", lines: { total: 36, positions: 31, watchlist: 5 } });
+  assert.equal(wl.initialMessage, "✓ Snapshot reçu (36 lignes (31 positions + 5 watchlist))");
 });
 
-test("snapshot_received with no count → message without count", () => {
+test("snapshot_received with no line yet → message without count", () => {
   const ctx = buildRunStageContext({ stage: "snapshot_received" });
   assert.ok(ctx);
   assert.equal(ctx.initialMessage, "✓ Snapshot reçu");
 });
 
-test("enriching_market with progress → 'Cours marché (C/T)…'", () => {
+test("enriching_market → 'Cours marché (collected/total)…' from the model", () => {
   const ctx = buildRunStageContext({
     stage: "enriching_market",
-    collection_progress: { completed: 5, total: 28 }
+    lines: { total: 28, positions: 28, waiting: 20, collecting: 3, analyzing: 5 }
   });
   assert.ok(ctx);
   assert.equal(ctx.initialMessage, "Cours marché (5/28)…");
 });
 
-test("enriching_market without progress → generic fetch message", () => {
+test("enriching_market without lines → generic fetch message", () => {
   const ctx = buildRunStageContext({ stage: "enriching_market" });
   assert.ok(ctx);
   assert.match(ctx.initialMessage, /Récupération des cours marché/);
-});
-
-test("enriching_market with zero total → generic fetch message", () => {
-  const ctx = buildRunStageContext({
-    stage: "enriching_market",
-    collection_progress: { completed: 0, total: 0 }
-  });
-  assert.ok(ctx);
-  assert.match(ctx.initialMessage, /Récupération des cours marché/);
+  const zero = buildRunStageContext({ stage: "enriching_market", lines: { total: 0 } });
+  assert.match(zero.initialMessage, /Récupération des cours marché/);
 });
 
 test("formatStageMessage is the pure mapping unit", () => {

@@ -18,7 +18,7 @@
 
 import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
 import { CASH_WIZARD_COPY, buildCashWizardRows } from "/desktop-shell/cash-account-links.js";
-import { buildNarrationContext } from "/desktop-shell/app-alfred-narration-context.js";
+import { buildNarrationContext, buildLinesProgressContext, gateRunProgressPopup } from "/desktop-shell/app-alfred-narration-context.js";
 import { buildRunStageContext } from "/desktop-shell/app-alfred-run-stage-context.js";
 
 // ── Onboarding chat wizard ─────────────────────────────────────
@@ -97,9 +97,17 @@ async function launchOnboardingWizard() {
 /**
  * Register all default triggers with the Alfred overlay bus.
  * @param {Object} overlay — the overlay API returned by initAlfredOverlay()
+ * @param {{isLiveRunOnScreen?: () => boolean}} [view] — whether the live view
+ *   of the running analysis is on screen (its popups are then redundant)
  */
-export function registerDefaultTriggers(overlay) {
+export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => false } = {}) {
   if (!overlay || typeof overlay.registerTrigger !== "function") return;
+  // Run-progress popups repeat the live view: shown only when it is not seen
+  // (another account or run, settings or a dialog over it, window minimised).
+  const runPopupWhere = () => ({
+    liveRunOnScreen: isLiveRunOnScreen(),
+    windowVisible: typeof document === "undefined" || document.visibilityState === "visible",
+  });
 
   // ── Phase A: Welcome / demo trigger ────────────────────────────
   overlay.registerTrigger({
@@ -442,16 +450,7 @@ export function registerDefaultTriggers(overlay) {
     cooldown: 30000, // 30s between messages to avoid spam
     autoFireOn: "line-analyzed",
     label: "Analysis Progress",
-    contextBuilder: (extra) => {
-      const { completedCount, totalCount, latestTicker } = extra || {};
-      if (!completedCount || !totalCount) return null;
-      const msg = `Analyzed ${completedCount}/${totalCount} positions\u2026 just finished ${latestTicker || "a position"}.`;
-      return {
-        initialMessage: msg,
-        autoDismissMs: 8000,
-        actions: [] // No actions — informational only
-      };
-    },
+    contextBuilder: gateRunProgressPopup(buildLinesProgressContext, runPopupWhere),
     enabled: true
   });
 
@@ -467,7 +466,7 @@ export function registerDefaultTriggers(overlay) {
     cooldown: 9000,
     autoFireOn: "run-narration",
     label: "Analysis Narration",
-    contextBuilder: buildNarrationContext,
+    contextBuilder: gateRunProgressPopup(buildNarrationContext, runPopupWhere),
     enabled: true
   });
 
@@ -489,7 +488,7 @@ export function registerDefaultTriggers(overlay) {
     cooldown: 5000,
     autoFireOn: "run-stage",
     label: "Run Stage",
-    contextBuilder: buildRunStageContext,
+    contextBuilder: gateRunProgressPopup(buildRunStageContext, runPopupWhere),
     enabled: true
   });
 

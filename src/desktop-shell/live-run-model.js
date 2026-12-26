@@ -1,7 +1,9 @@
 /**
  * Live run view model — pure state for « Pendant l'analyse »: per-line status
- * (monotonic), filters and counts, the three-stage strip with its ETA, and the
- * run journal (narrations + structured events).
+ * (monotonic), the run progress model (stage + counts, computed in Rust) and
+ * what every indicator derives from it (stage strip, counter, filters, ETA),
+ * the run journal (narrations + structured events) and the visibility of the
+ * run-progress popups.
  *
  * No DOM, relative imports only: unit-tested in test/live-run-model.test.js.
  * The DOM renderer is shell-live-run.js.
@@ -119,63 +121,59 @@ export function matchesFilter(state, filter) {
   return true;
 }
 
-/** Counts per filter + failures, for the filter chips and the header. */
-export function countLines(lines) {
-  const counts = { all: 0, active: 0, done: 0, wait: 0, fail: 0, finished: 0 };
-  for (const line of lines) {
-    counts.all += 1;
-    if (ACTIVE.has(line.state)) counts.active += 1;
-    if (line.state === "wait") counts.wait += 1;
-    if (line.state === "done" || line.state === "fail") counts.done += 1;
-    if (line.state === "fail") counts.fail += 1;
-    if (line.state === "done") counts.finished += 1;
-  }
-  return counts;
+// ── Run progress (the one model, computed in Rust) ───────────────────────
+//
+// `alfred://run-progress` and the status poll carry the same object, built by
+// `run_progress.rs`: `{ run_id, seq, stage, reprise_lines, lines }` with
+// stage `collect → lines → synthesis → done | failed` (monotonic) and
+// `lines = { total, positions, watchlist, waiting, collecting, analyzing,
+// finished, failed }`. Every indicator reads it; none derives its own stage
+// or count from raw line events.
+
+/** Stages of the strip, in order (+ `failed`, terminal). */
+export const STAGES = Object.freeze(["collect", "lines", "synthesis", "done"]);
+
+const EMPTY_LINES = Object.freeze({ total: 0, positions: 0, watchlist: 0, waiting: 0, collecting: 0, analyzing: 0, finished: 0, failed: 0 });
+
+/** Line counts of a model (zeros when none yet). */
+export function linesOf(progress) {
+  return { ...EMPTY_LINES, ...(progress?.lines || {}) };
 }
 
-// ── Stages ───────────────────────────────────────────────────────────────
-
-/** Run stages of the strip, in order (+ terminal `end`). */
-export const STAGES = Object.freeze(["collect", "analyze", "synth", "end"]);
-
-const BACKEND_STAGE = {
-  starting: "collect",
-  finary_fetching: "collect",
-  snapshot_received: "collect",
-  enriching_market: "collect",
-  collecting_data: "collect",
-  collecting_market_data: "collect",
-  collection: "collect",
-  analyzing_lines: "analyze",
-  analyzing_stale: "analyze",
-  generating_watchlist: "analyze",
-  line_analysis: "analyze",
-  llm_generating: "synth",
-  composing_report: "synth",
-  synthesis: "synth",
-  syncing_line_memory: "end",
-  completed: "end",
-  completed_degraded: "end",
-  done: "end",
-};
-
-/** Strip stage of a backend orchestration stage ("" when unknown). */
-export function toStage(backendStage) {
-  return BACKEND_STAGE[String(backendStage || "").trim().toLowerCase()] || "";
+/**
+ * Keep the newest model of a run: a model of another run replaces it, an
+ * older `seq` (a poll answer computed before a push event) never rolls the
+ * view back.
+ */
+export function acceptProgress(current, next) {
+  if (!next || typeof next !== "object" || !STAGES.concat("failed").includes(next.stage)) return current;
+  if (!current || current.run_id !== next.run_id) return next;
+  return Number(next.seq) > Number(current.seq) ? next : current;
 }
 
-/** Monotonic stage: never move the strip backwards within a run. */
-export function advanceStage(current, next) {
-  if (!next) return current || "collect";
-  if (!current) return next;
-  return STAGES.indexOf(next) > STAGES.indexOf(current) ? next : current;
+/** « 36 lignes (31 positions + 5 watchlist) », « 12 lignes » — mirror of `run_progress::line_count_label`. */
+export function lineCountLabel(lines) {
+  const l = { ...EMPTY_LINES, ...(lines || {}) };
+  const total = `${l.total} ligne${l.total > 1 ? "s" : ""}`;
+  return l.watchlist ? `${total} (${l.positions} position${l.positions > 1 ? "s" : ""} + ${l.watchlist} watchlist)` : total;
 }
 
-/** Stage implied by the line statuses (any line analysing ⇒ analyze…). */
-export function stageFromLines(lines, synthesisActive = false) {
-  if (synthesisActive) return "synth";
-  if (lines.some((l) => l.state !== "wait" && l.state !== "collect")) return "analyze";
-  return lines.length > 0 ? "collect" : "";
+/** Lines collected so far (past `waiting` / `collecting`). */
+export function collectedOf(lines) {
+  return Math.max(0, lines.total - lines.waiting - lines.collecting);
+}
+
+/** « 23/36 lignes (31 positions + 5 watchlist) · 1 en échec » — the live counter ("" before any line). */
+export function liveCountText(progress) {
+  const l = linesOf(progress);
+  if (!l.total) return "";
+  return `${l.finished}/${lineCountLabel(l)}${l.failed ? ` · ${l.failed} en échec` : ""}`;
+}
+
+/** Counts of the line filters (`LINE_FILTERS` keys), from the model. */
+export function filterCounts(progress) {
+  const l = linesOf(progress);
+  return { all: l.total, active: l.collecting + l.analyzing, done: l.finished, wait: l.waiting };
 }
 
 // ── ETA ──────────────────────────────────────────────────────────────────
@@ -189,8 +187,8 @@ export const SYNTHESIS_ALLOWANCE_MS = 90_000;
  * already in the throughput). `null` until the first line finishes.
  */
 export function estimateRemainingMs({ total, finished, firstStartAt, now, stage }) {
-  if (stage === "end") return 0;
-  if (stage === "synth") return SYNTHESIS_ALLOWANCE_MS;
+  if (stage === "done" || stage === "failed") return 0;
+  if (stage === "synthesis") return SYNTHESIS_ALLOWANCE_MS;
   if (!total || !finished || !Number.isFinite(firstStartAt) || now <= firstStartAt) return null;
   const perLine = (now - firstStartAt) / finished;
   return Math.max(0, total - finished) * perLine + SYNTHESIS_ALLOWANCE_MS;
@@ -215,33 +213,41 @@ export function formatDuration(ms) {
 }
 
 /**
- * Descriptors of the three stage cards.
- * @param {{stage: string, lines: object[], collection: {completed?: number, total?: number}|null,
- *   collectionMs: number|null, model: string, parallelism: number|null}} input
+ * Descriptors of the three stage cards, from the run progress model. One
+ * stage is current; the collection card keeps its own count (the watchlist
+ * is collected while lines are analysed) without becoming current again.
+ * @param {{stage: string, progress: object|null, collectionMs?: number|null,
+ *   model?: string, parallelism?: number|null}} input — `stage` is the strip
+ *   stage (`failed` shows the stage the run stopped in)
  */
-export function buildStageStrip({ stage, lines, collection, collectionMs = null, model = "", parallelism = null }) {
-  const idx = STAGES.indexOf(stage || "collect");
+export function buildStageStrip({ stage, progress, collectionMs = null, model = "", parallelism = null }) {
+  const idx = Math.max(0, STAGES.indexOf(stage || "collect"));
   const status = (i) => (idx > i ? "done" : idx === i ? "cur" : "next");
-  const counts = countLines(lines);
-  const total = counts.all || collection?.total || 0;
-  const collected = idx > 0 ? total : Math.min(collection?.completed ?? 0, total);
+  const l = linesOf(progress);
+  const collected = collectedOf(l);
   const pct = (a, b) => (b > 0 ? Math.round((a / b) * 100) : 0);
+  const collectingOn = idx > 0 && collected < l.total;
+  const reprise = idx === 1 && progress?.reprise_lines ? progress.reprise_lines : 0;
   const analysisNote = [model, parallelism ? `${parallelism} en parallèle` : ""].filter(Boolean).join(" · ");
   return [
     {
       key: "collect", source: "data", title: "Collecte", status: status(0),
-      count: total ? `${collected}/${total}` : "",
-      pct: idx > 0 ? 100 : pct(collected, total),
-      note: ["Cours, fondamentaux, technique, news", idx > 0 && collectionMs >= 1000 ? formatDuration(collectionMs) : ""].filter(Boolean).join(" · "),
+      count: l.total ? `${collected}/${l.total}` : "",
+      pct: pct(collected, l.total),
+      note: [
+        "Cours, fondamentaux, technique, news",
+        collectingOn ? "se poursuit pendant l'analyse" : "",
+        idx > 0 && !collectingOn && collectionMs >= 1000 ? formatDuration(collectionMs) : "",
+      ].filter(Boolean).join(" · "),
     },
     {
-      key: "analyze", source: "ai", title: "Analyse des lignes", status: status(1),
-      count: total ? `${counts.done}/${total}` : "",
-      pct: idx > 1 ? 100 : pct(counts.done, total),
-      note: analysisNote || "Une analyse par ligne",
+      key: "lines", source: "ai", title: "Analyse des lignes", status: status(1),
+      count: l.total ? `${l.finished}/${l.total}` : "",
+      pct: idx > 1 ? 100 : pct(l.finished, l.total),
+      note: reprise ? `Reprise de ${reprise} ligne${reprise > 1 ? "s" : ""} non couverte${reprise > 1 ? "s" : ""}` : analysisNote || "Une analyse par ligne",
     },
     {
-      key: "synth", source: "ai", title: "Synthèse du plan", status: status(2),
+      key: "synthesis", source: "ai", title: "Synthèse du plan", status: status(2),
       count: idx > 2 ? "prête" : idx === 2 ? "en cours" : "à venir",
       pct: idx > 2 ? 100 : 0,
       indeterminate: idx === 2,
@@ -264,7 +270,8 @@ export const journal = {
   },
   lineRetry: (name, at) => ({ at, kind: "evt", tone: "warn", name, text: "nouvelle tentative après une réponse incomplète" }),
   lineFailed: (name, at) => ({ at, kind: "evt", tone: "bad", name, text: "en échec · la ligne sera reprise à la prochaine analyse" }),
-  collectionDone: (lines, at) => ({ at, kind: "evt", tone: "data", text: `◧ Collecte terminée · ${lines} ligne${lines > 1 ? "s" : ""}` }),
+  collectionDone: (lines, at) => ({ at, kind: "evt", tone: "data", text: `◧ Collecte terminée · ${lineCountLabel(lines)}` }),
+  repriseStarted: (count, at) => ({ at, kind: "evt", tone: "warn", text: `↻ Reprise de ${count} ligne${count > 1 ? "s" : ""} non couverte${count > 1 ? "s" : ""} avant la synthèse` }),
   synthesisStarted: (at) => ({ at, kind: "evt", tone: "ai", text: "✦ Toutes les lignes sont analysées · synthèse du plan en cours" }),
   runStopped: (at) => ({ at, kind: "evt", tone: "warn", text: "Analyse arrêtée par toi · les lignes terminées sont conservées" }),
   runFailed: (at) => ({ at, kind: "evt", tone: "bad", text: "L'analyse s'est arrêtée sur une erreur · les lignes terminées sont conservées" }),
@@ -370,4 +377,15 @@ export function workspaceModeFor({ runActive, liveAccount, liveRunId, selectedAc
   if (!runActive || !liveAccount || selectedAccount !== liveAccount) return "result";
   if (selectedRunId && liveRunId && selectedRunId !== liveRunId) return "result";
   return "live";
+}
+
+/**
+ * The run-progress popups of the Alfred overlay (narration, « N/M lignes
+ * analysées », early-run stage toasts) repeat what the live view shows: they
+ * appear only when the user does not see that view — another account, a
+ * past run, the settings or a dialog over it, or the window minimised.
+ * @param {{liveRunOnScreen: boolean, windowVisible: boolean}} input
+ */
+export function runProgressPopupAllowed({ liveRunOnScreen, windowVisible }) {
+  return !(liveRunOnScreen && windowVisible);
 }

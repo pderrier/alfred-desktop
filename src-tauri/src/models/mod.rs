@@ -182,21 +182,6 @@ pub struct LineDoneEvent {
     pub run_id: String,
     pub ticker: String,
     pub recommendation: LineRecommendationSummary,
-    pub line_progress: LineProgress,
-}
-
-// ── Progress counters ───────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LineProgress {
-    pub completed: usize,
-    pub total: usize,
-}
-
-impl LineProgress {
-    pub fn new(completed: usize, total: usize) -> Self {
-        Self { completed, total }
-    }
 }
 
 // ── Run orchestration state ─────────────────────────────────────
@@ -207,10 +192,6 @@ impl LineProgress {
 pub struct RunOrchestration {
     pub status: String,
     pub stage: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub collection_progress: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line_progress: Option<Value>,
     #[serde(default)]
     pub degraded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,17 +224,11 @@ impl RunOrchestration {
         }
     }
 
-    /// Set running stage with optional progress counters.
-    pub fn set_running(&mut self, stage: &str, collection_progress: Option<Value>, line_progress: Option<Value>) {
+    /// Set the running stage (progress counts live in `run_progress`).
+    pub fn set_running(&mut self, stage: &str) {
         self.status = "running".to_string();
         self.stage = stage.to_string();
         self.updated_at = Some(crate::now_iso_string());
-        if let Some(cp) = collection_progress {
-            self.collection_progress = Some(cp);
-        }
-        if let Some(lp) = line_progress {
-            self.line_progress = Some(lp);
-        }
     }
 
     /// Mark completed successfully.

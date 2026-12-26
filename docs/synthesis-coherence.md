@@ -20,7 +20,8 @@ re-composed the report from auto-derived actions.
 **Fix.** `finalize_report` no longer writes the run file: it appends a
 `{"type":"finalize","draft":…}` sidecar entry (requires a validated synthesis).
 After the turn the desktop calls `native_mcp_analysis::commit_synthesis_report`:
-merge sidecar → `evict` → `persist_retry_global_synthesis(draft)`. Native
+merge sidecar → `evict` → `persist_retry_global_synthesis(draft)` →
+`run_state::emit_run_stage("completed")` (run-progress chokepoint). Native
 dispatches the same tool in-process and commits through the same function
 (parity). Detection = "a finalize entry was merged", not a clobberable status.
 

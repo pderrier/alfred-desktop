@@ -86,9 +86,6 @@ import { extractDatedCatalysts, formatCatalystRow } from "/desktop-shell/catalys
 import { aggregateBySector } from "/desktop-shell/sector-allocation.js";
 import { formatMacroTile } from "/desktop-shell/macro-home-tile.js";
 import { openDiscussionHistoryModal, saveDiscussionThread } from "/desktop-shell/discussion-memory.js";
-import {
-  reduceRunActivityState
-} from "/desktop-shell/run-activity-model.js";
 import { initAlfredOverlay } from "/desktop-shell/app-alfred-overlay.js";
 import { registerDefaultTriggers } from "/desktop-shell/app-alfred-triggers.js";
 import { startIdleTimer } from "/desktop-shell/app-alfred-idle.js";
@@ -102,8 +99,10 @@ import {
   renderMainPanel,
   renderAccountView,
   renderStatusPill,
-  renderTopBarProgress,
   renderLivePositions,
+  applyRunProgress,
+  getLiveSummary,
+  isLiveRunOnScreen,
   showRunView,
   showMainWelcome,
   updateSnapshotTimestamp,
@@ -118,7 +117,6 @@ import {
   setLiveRunActiveId,
   startLiveRun,
   setLiveRunIdentity,
-  updateLiveStage,
   endLiveRun,
   restoreLiveRunView,
   getLiveRunActiveId,
@@ -166,10 +164,9 @@ let latestDashboardPayload = null;
 let latestFinarySessionPayload = null;
 let latestStackHealthPayload = null;
 let latestRuntimeSettings = null;
-let latestRunActivity = null;
 let activeRunRefresh = false;
 let activeRunId = null;
-let linesDoneCounter = 0; // Item 11: count done lines for overlay commentary
+let linesDoneCounter = 0; // Item 11: finished lines at the last « N/M lignes » popup
 let uiEvents = [];
 let autoRefreshTimer = null;
 let refreshInFlight = false;
@@ -216,7 +213,6 @@ const runOperations = createRunOperationsController({
   refreshAfterRun: async () => { await refreshDashboard(); },
   emitEvent: (event) => {
     pushUiEvent(event);
-    latestRunActivity = reduceRunActivityState(latestRunActivity, event);
     if (event?.type === "run.started" || event?.type === "run.accepted") {
       activeRunRefresh = true;
       linesDoneCounter = 0;
@@ -257,35 +253,9 @@ const runOperations = createRunOperationsController({
         setLiveRunIdentity({ runId: event.run_id });
         renderSidebar(latestDashboardPayload);
       }
-      if (event?.line_status) {
-        // Polled snapshot: authoritative per-line state for the live view.
-        renderLivePositions(event.line_status);
-        const tickers = Object.keys(event.line_status).filter((t) => t !== "__synthesis__");
-        let completedCount = 0;
-        let latestDoneTicker = "";
-        for (const ticker of tickers) {
-          const raw = event.line_status[ticker];
-          const s = typeof raw === "object" ? (raw?.status || "") : String(raw || "");
-          if (s === "done" || s === "failed" || s === "aborted") {
-            completedCount++;
-            if (s === "done") latestDoneTicker = ticker;
-          }
-        }
-        // Item 11: notify the overlay every 3 newly completed lines
-        if (completedCount > linesDoneCounter) {
-          const prevDone = linesDoneCounter;
-          linesDoneCounter = completedCount;
-          if (Math.floor(completedCount / 3) > Math.floor(prevDone / 3)) {
-            alfredOverlay.notify("line-analyzed", { completedCount, totalCount: tickers.length, latestTicker: latestDoneTicker });
-          }
-        }
-      }
-      updateLiveStage(event.stage || "collecting_data", event);
-      renderTopBarProgress({
-        status: event.status || "running",
-        run_id: event.run_id || activeRunId || null,
-        line_progress: event.line_progress
-      });
+      // Polled snapshot: authoritative per-line rows + the run progress model.
+      if (event?.line_status) renderLivePositions(event.line_status);
+      onRunProgress(event?.progress);
     }
     if (event?.type === "run.completed" || event?.type === "run.failed" || event?.type === "run.aborted") {
       activeRunRefresh = false;
@@ -293,7 +263,6 @@ const runOperations = createRunOperationsController({
       syncAutoRefreshPolicy();
       setStopAnalysisVisible(false);
       setActiveRunState(false);
-      renderTopBarProgress({ status: "completed" });
       // The live view stays (finished lines kept) until the run's result is
       // loaded; then « Résultat » replaces it — the run decides, not the user.
       endLiveRun(event.type === "run.completed" ? "completed" : event.type === "run.aborted" ? "aborted" : "failed");
@@ -435,9 +404,27 @@ async function openLiveLineDetail(ticker) {
 
 // ── Alfred Overlay (proactive assistant panel) ──────────────────
 
+/**
+ * The run progress model (alfred://run-progress push or status poll): every
+ * live indicator reads it. Every 3 more finished lines, the overlay may say
+ * « N/M lignes » — only when the live view is not on screen.
+ */
+function onRunProgress(model) {
+  if (!model) return;
+  applyRunProgress(model);
+  const live = getLiveSummary();
+  if (live.done > linesDoneCounter) {
+    const before = linesDoneCounter;
+    linesDoneCounter = live.done;
+    if (Math.floor(live.done / 3) > Math.floor(before / 3)) {
+      alfredOverlay.notify("line-analyzed", { lines: live.lines, latestName: live.latestDone });
+    }
+  }
+}
+
 const alfredOverlay = initAlfredOverlay();
 window.__alfredOverlay = alfredOverlay; // exposed for cross-module notify (run wizard, etc.)
-registerDefaultTriggers(alfredOverlay);
+registerDefaultTriggers(alfredOverlay, { isLiveRunOnScreen });
 startIdleTimer(() => alfredOverlay.notify("idle", {}), 300000);
 
 // ── Wizard (delegated to app-wizard.js) ──────────────────────────
@@ -1868,6 +1855,7 @@ function openWizardOnAccount(accountName) {
 initEvents({
   bridge,
   getActiveRunId: () => activeRunId,
+  onRunProgress,
 });
 
 // Wizard event handlers now in app-wizard.js

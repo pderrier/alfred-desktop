@@ -172,7 +172,7 @@ fn check_alfred_api_health(timeout_ms: u64) -> serde_json::Value {
     let url = format!("{base}/healthz");
 
     // 1. Public health check (no auth)
-    let healthz = match ureq::get(&url)
+    let healthz = match crate::net::agent().get(&url)
         .timeout(Duration::from_millis(timeout_ms.max(3000)))
         .call()
     {

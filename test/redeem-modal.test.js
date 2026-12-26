@@ -49,6 +49,7 @@ register(
 const mod = await import("../src/desktop-shell/app-redeem-modal.js");
 const {
   buildRedeemResultMessage,
+  isServerUnreachableCode,
   buildRedeemIntro,
   formatExpiryFr,
   normalizeRedeemedCode,
@@ -110,6 +111,34 @@ test("maps alfred_api_not_configured to the server-unavailable copy", () => {
   const msg = buildRedeemResultMessage({ kind: "error", code: "alfred_api_not_configured" });
   assert.equal(msg.tone, "error");
   assert.match(msg.text, /serveur indisponible/);
+});
+
+// Broken-network incident (2026-12-26): a redeem that never reached the
+// server must say so, not the generic "Réessaie plus tard".
+test("transport failures map to the server-unreachable copy", () => {
+  for (const code of [
+    "alfred_api_request_failed",
+    "alfred_api_request_failed:https://api.example.test/redeem: Network Error: timed out reading response",
+    "bridge_invoke_timeout",
+    "bridge_invoke_timeout:redeem_code_local",
+  ]) {
+    const msg = buildRedeemResultMessage({ kind: "error", code });
+    assert.equal(msg.tone, "error");
+    assert.equal(
+      msg.text,
+      "Connexion au serveur impossible. Vérifie ta connexion internet, puis réessaie.",
+      code
+    );
+  }
+});
+
+test("isServerUnreachableCode only matches transport codes", () => {
+  assert.equal(isServerUnreachableCode("alfred_api_request_failed"), true);
+  assert.equal(isServerUnreachableCode("bridge_invoke_timeout:x"), true);
+  assert.equal(isServerUnreachableCode("alfred_api_http_error:500"), false);
+  assert.equal(isServerUnreachableCode("alfred_redeem_invalid"), false);
+  assert.equal(isServerUnreachableCode("alfred_api_request_failed_extra"), false);
+  assert.equal(isServerUnreachableCode(undefined), false);
 });
 
 test("unknown error codes fall back to the generic retry copy", () => {

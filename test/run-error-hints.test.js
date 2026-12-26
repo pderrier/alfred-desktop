@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatBridgeError } from "../src/shared/run-operations-controller.js";
+import { inferCodedErrorFromText } from "../src/shared/bridge-client.js";
 
 // A run that fails because the AI provider refused every model (backend
 // error code `llm_model_unavailable`, run 01a297ab1294) must show an
@@ -12,4 +13,32 @@ test("llm_model_unavailable failure carries an actionable hint", () => {
   });
   assert.match(text, /^llm_model_unavailable: no usable AI model/);
   assert.match(text, /hint: .*ALFRED_MODEL/);
+});
+
+// Broken-network incident (2026-12-26): the Finary login succeeded in the
+// browser but Alfred could not reach Finary — the toast must name the network.
+test("finary_network_unreachable carries a connection hint", () => {
+  const text = formatBridgeError({
+    code: "finary_network_unreachable",
+    message: "finary_network_unreachable:Finary login was completed in the browser but Alfred could not reach the Finary servers to validate it (timed out)"
+  });
+  assert.match(text, /^finary_network_unreachable: /);
+  assert.match(text, /hint: Alfred n'arrive pas à joindre les serveurs Finary/);
+});
+
+// The Rust error strings must survive the bridge's code inference intact,
+// otherwise the hint / redeem copy keyed on the code never shows.
+test("network error strings infer their transport code through the bridge", () => {
+  assert.equal(
+    inferCodedErrorFromText(
+      "finary_network_unreachable:Finary login was completed in the browser but Alfred could not reach the Finary servers to validate it (https://api.example.test/users/me: Network Error: timed out reading response)"
+    ),
+    "finary_network_unreachable"
+  );
+  assert.equal(
+    inferCodedErrorFromText(
+      "alfred_api_request_failed:https://api.example.test/redeem: Network Error: timed out reading response"
+    ),
+    "alfred_api_request_failed"
+  );
 });

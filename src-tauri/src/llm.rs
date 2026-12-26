@@ -342,7 +342,7 @@ fn call_upstream_llm_streamed(
         ]
     });
 
-    let mut request = ureq::post(&url)
+    let mut request = crate::net::agent().post(&url)
         .timeout(Duration::from_millis(timeout_ms));
 
     if let Ok(token) = env::var("ALFRED_LLM_TOKEN") {

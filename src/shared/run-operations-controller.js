@@ -45,6 +45,8 @@ const ERROR_HINTS = {
   chatgpt_refresh_unavailable: "le service de connexion OpenAI est injoignable — réessaie dans un instant",
   // Analysis errors
   analysis_run_start_local_failed: "analysis could not start — check the error details above",
+  finary_network_unreachable:
+    "Alfred n'arrive pas à joindre les serveurs Finary — vérifie ta connexion internet (ou un VPN/pare-feu), puis réessaie",
   finary_snapshot_empty: "Finary returned no positions — session may be stale, reconnect Finary",
   no_positions_for_account: "no positions found for the selected account — verify account name"
 };

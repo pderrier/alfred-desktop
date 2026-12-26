@@ -80,7 +80,7 @@ pub fn check_for_update() -> Result<serde_json::Value> {
     let current = env!("CARGO_PKG_VERSION");
     crate::debug_log(&format!("updater: checking for update (current={current})"));
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout(std::time::Duration::from_secs(CHECK_TIMEOUT_SECS))
         .build();
 
@@ -123,7 +123,7 @@ pub fn check_for_update() -> Result<serde_json::Value> {
 pub fn download_update(url: &str, expected_sha256: Option<&str>) -> Result<serde_json::Value> {
     crate::debug_log(&format!("updater: downloading {url}"));
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
         .build();
 

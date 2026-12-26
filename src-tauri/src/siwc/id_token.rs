@@ -141,7 +141,7 @@ pub fn validate(token: &str, jwks: &Value, expected: &Expected<'_>, now_secs: i6
 
 /// Fetch the JWKS document from the configured (never token-supplied) URL.
 pub fn fetch_jwks(url: &str) -> Result<Value> {
-    ureq::AgentBuilder::new()
+    crate::net::agent_builder()
         .timeout(Duration::from_secs(15))
         .redirects(0)
         .build()

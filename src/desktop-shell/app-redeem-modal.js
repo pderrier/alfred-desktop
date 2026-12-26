@@ -52,6 +52,20 @@ export function buildRedeemIntro(mode = "activate") {
 }
 
 /**
+ * Error codes meaning the request never got an answer from the server
+ * (network down, DNS, connect/read timeout in Rust, or the bridge invoke
+ * itself timing out). Matched as a prefix because a raw string error carries
+ * the detail after a colon (`alfred_api_request_failed:<ureq error>`).
+ */
+const SERVER_UNREACHABLE_CODES = ["alfred_api_request_failed", "bridge_invoke_timeout"];
+
+/** Pure helper: true when `code` is a transport failure (no server answer). */
+export function isServerUnreachableCode(code) {
+  if (typeof code !== "string") return false;
+  return SERVER_UNREACHABLE_CODES.some((c) => code === c || code.startsWith(`${c}:`));
+}
+
+/**
  * Pure helper: map a redeem outcome (success payload OR thrown bridge error
  * code) to the success/error message rendered under the input. Centralises
  * the state copy so it is unit-testable without the DOM.
@@ -67,6 +81,12 @@ export function buildRedeemResultMessage(result = {}) {
     return {
       tone: "success",
       text: `Code activé — accès illimité débloqué !${tail}`,
+    };
+  }
+  if (isServerUnreachableCode(result.code)) {
+    return {
+      tone: "error",
+      text: "Connexion au serveur impossible. Vérifie ta connexion internet, puis réessaie.",
     };
   }
   switch (result.code) {
@@ -383,6 +403,7 @@ async function copyToClipboard(win, text) {
 export const __test = {
   buildRedeemIntro,
   buildRedeemResultMessage,
+  isServerUnreachableCode,
   formatExpiryFr,
   normalizeRedeemedCode,
   buildRedeemedCodeRowHtml,

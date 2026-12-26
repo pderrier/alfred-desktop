@@ -546,6 +546,21 @@ fn parse_calibration_stats(
     stats
 }
 
+/// Load a line's data for the native per-line prompt through the same
+/// `get_line_data` tool codex calls (single funnel: it records the `received`
+/// provenance the validate gate requires). A tool error is the line's failure.
+fn load_native_line_data(data_dir: &std::path::Path, run_id: &str, ticker: &str, line_type: &str) -> Result<Value> {
+    let line_data = crate::mcp_server::dispatch_tool_direct(
+        data_dir,
+        "get_line_data",
+        &json!({"run_id": run_id, "line_id": format!("{line_type}:{ticker}")}),
+    );
+    match line_data.get("error").and_then(|v| v.as_str()) {
+        Some(error) => Err(anyhow::anyhow!("line_data_unavailable:{error}")),
+        None => Ok(line_data),
+    }
+}
+
 /// Run a single line analysis with native backend: LLM returns JSON, we validate+persist.
 fn run_native_line_analysis(
     run_id: &str,
@@ -638,6 +653,11 @@ fn run_native_line_analysis(
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_else(|| vec!["validation_failed".to_string()]);
+        // Native loads the line data in Rust before the call: a data-loading
+        // refusal is not something a corrected LLM answer can fix.
+        if last_issues.iter().any(|i| i == crate::mcp_server::LINE_DATA_NOT_LOADED) {
+            return Err(anyhow::anyhow!("recommendation_not_stored:{}", crate::mcp_server::LINE_DATA_NOT_LOADED));
+        }
 
         crate::debug_log(&format!(
             "native_line: {ticker} attempt {}: issues: {:?}",
@@ -655,12 +675,22 @@ fn run_native_line_analysis(
     // Max retries exhausted — force-store best available recommendation
     if let Some(rec) = best_rec {
         crate::debug_log(&format!("native_line: {ticker} force-storing best rec after {MAX_RETRIES} retries"));
-        // Call validate with high attempt count to trigger accept-with-warnings
-        crate::mcp_server::dispatch_tool_direct(
+        // Call validate with high attempt count to trigger accept-with-warnings.
+        // A refusal that is never waived (line data not loaded) fails the line.
+        let validation = crate::mcp_server::dispatch_tool_direct(
             data_dir,
             "validate_recommendation",
             &json!({"run_id": run_id, "recommendation": serde_json::to_string(&rec).unwrap_or_default()}),
         );
+        if validation.get("stored").and_then(|v| v.as_bool()) != Some(true) {
+            let reason = validation
+                .get("issues")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                .or_else(|| validation.get("error").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_else(|| "validation_failed".to_string());
+            return Err(anyhow::anyhow!("recommendation_not_stored:{reason}"));
+        }
         persist_line_extras(data_dir, run_id, ticker, line_data, &rec);
     } else {
         crate::debug_log(&format!("native_line: {ticker} no valid JSON after {MAX_RETRIES} retries"));
@@ -2492,7 +2522,9 @@ Lignes a analyser :
 {lines_list}
 
 Pour CHAQUE ligne ci-dessus :
-1. Appelle `get_line_data(run_id="{run_id}", ticker="TICKER")` pour obtenir le contexte.
+1. Appelle `get_line_data(run_id="{run_id}", line_id="type:TICKER")` avec le line_id exact de la liste
+   (ex: "position:MC") pour obtenir les donnees Alfred de la ligne. OBLIGATOIRE avant toute analyse :
+   validate_recommendation refuse une ligne dont tu n'as pas charge les donnees.
 2. Analyse et produis un JSON de recommandation avec :
    - line_id: "type:ticker" (ex: "position:MC")
    - ticker, type, nom
@@ -2512,7 +2544,8 @@ Pour CHAQUE ligne ci-dessus :
    - reanalyse_after: date ISO, reanalyse_reason
    - sector_analysis: 2-3 phrases sur le positionnement sectoriel (COT, tendances macro)
 3. Appelle `validate_recommendation(run_id="{run_id}", recommendation=...)`.
-   Si ok=false, corrige les issues et re-appelle jusqu'a ok=true.
+   Si ok=false, corrige les issues et re-appelle jusqu'a ok=true
+   (issue line_data_not_loaded : fais l'appel indique dans required_action, puis refais l'analyse).
 4. BUDGET WEB: maximum 1 recherche web par ligne. Utilise-la uniquement si
    deep_news_quality_score < 30 et les donnees de get_line_data sont vraiment insuffisantes.
    Prefere TOUJOURS analyser avec les donnees disponibles.
@@ -3155,17 +3188,17 @@ impl McpBatchDispatchQueue {
                 // line_data — the per-line prompt builder reads
                 // `line_data["calibration_stats"]` to render the
                 // CALIBRATION CONVICTION block.
-                let line_data_vec: Vec<(String, String, String, Value)> = tickers.iter().map(|(ticker, nom, line_type)| {
-                    let mut line_data = crate::mcp_server::dispatch_tool_direct(
-                        &dd,
-                        "get_line_data",
-                        &serde_json::json!({"run_id": progress_run_id, "line_id": format!("{line_type}:{ticker}")}),
-                    );
-                    if !calibration_envelope.is_null() {
-                        if let Some(obj) = line_data.as_object_mut() {
-                            obj.insert("calibration_stats".to_string(), calibration_envelope.clone());
+                // A line whose data cannot be loaded fails here, before any
+                // LLM call: the model must never analyse it without its data.
+                let line_data_vec: Vec<(String, String, String, Result<Value>)> = tickers.iter().map(|(ticker, nom, line_type)| {
+                    let line_data = load_native_line_data(&dd, &progress_run_id, ticker, line_type).map(|mut line_data| {
+                        if !calibration_envelope.is_null() {
+                            if let Some(obj) = line_data.as_object_mut() {
+                                obj.insert("calibration_stats".to_string(), calibration_envelope.clone());
+                            }
                         }
-                    }
+                        line_data
+                    });
                     (ticker.clone(), nom.clone(), line_type.clone(), line_data)
                 }).collect();
 
@@ -3183,7 +3216,10 @@ impl McpBatchDispatchQueue {
                             return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
                         }
                         let progress_cb = native_progress_callback(&pdd, &rid, &tk, "analyzing");
-                        match run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, Some(progress_cb)) {
+                        let analysis = line_data.and_then(|line_data| {
+                            run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, Some(progress_cb))
+                        });
+                        match analysis {
                             Ok(()) => Ok(tk.clone()),
                             Err(e) => {
                                 eprintln!("[mcp-native] line {tk} failed: {e}");
@@ -4071,6 +4107,60 @@ pub fn maybe_run_zero_price_repair_at_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `tool(name=…)` call the codex batch prompt documents must use the
+    /// tool's real argument names, with all required ones present. Run
+    /// of 2026-12-26: the prompt said `get_line_data(…, ticker=…)` while the
+    /// schema requires `line_id` — a whole batch never loaded its data.
+    #[test]
+    fn batch_prompt_tool_calls_match_the_tool_schemas() {
+        let prompt = build_batch_prompt(
+            "run-x",
+            &[
+                ("MC".into(), "LVMH".into(), "position".into()),
+                ("ASML".into(), "ASML".into(), "watchlist".into()),
+            ],
+        );
+        let schemas = crate::mcp_server::tool_definitions_openai();
+        let mut checked = 0;
+        for schema in &schemas {
+            let name = schema["name"].as_str().unwrap_or_default();
+            let needle = format!("`{name}(");
+            for (start, _) in prompt.match_indices(&needle) {
+                let call = &prompt[start + needle.len()..];
+                let call = &call[..call.find(")`").expect("documented call is closed")];
+                let args: Vec<&str> = call
+                    .split(", ")
+                    .filter_map(|arg| arg.split_once('=').map(|(k, _)| k.trim()))
+                    .collect();
+                let props = schema["parameters"]["properties"].as_object().expect("properties");
+                for arg in &args {
+                    assert!(props.contains_key(*arg), "`{name}` has no `{arg}` argument (prompt: {call})");
+                }
+                for required in schema["parameters"]["required"].as_array().expect("required") {
+                    let required = required.as_str().unwrap_or_default();
+                    assert!(args.contains(&required), "`{name}` call misses required `{required}` (prompt: {call})");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "the prompt documents get_line_data and validate_recommendation calls");
+        assert!(
+            prompt.contains("get_line_data(run_id=\"run-x\", line_id="),
+            "the data-loading call names the line by its line_id"
+        );
+    }
+
+    /// Native parity of the data-loading contract: a line whose data cannot be
+    /// loaded is failed before any LLM call (the model would otherwise analyse
+    /// an error envelope and the validate gate would refuse it anyway).
+    #[test]
+    fn native_line_data_load_error_is_a_line_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = load_native_line_data(dir.path(), "no-such-run", "MC", "position")
+            .expect_err("a run without state cannot provide line data");
+        assert!(err.to_string().starts_with("line_data_unavailable:"), "{err}");
+    }
 
     #[test]
     fn batch_noise_labels_are_filtered_but_step_labels_kept() {

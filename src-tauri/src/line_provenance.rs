@@ -21,12 +21,15 @@
 //!   for native, the batch for codex (attributed at fold time to the line whose
 //!   data the model loaded last).
 //!
-//! ## Attaching
-//! `attach` folds the sidecar for one line and stores the result under
-//! `line_provenance` on the recommendation, right before it is persisted by
-//! `mcp_server::tool_validate_recommendation`. From there it travels with the
-//! recommendation (sidecar → `pending_recommandations` → `composed_payload`).
-//! The field is server-authoritative: any model-supplied value is overwritten.
+//! ## Gating and attaching
+//! `mcp_server::tool_validate_recommendation` folds the sidecar for the
+//! recommendation's line (`line`) BEFORE anything else: a line whose data the
+//! model never received in this run (`context_loaded == false`) is refused —
+//! a recommendation is never stored from web search alone (codex run of 2026-12-26).
+//! Accepted, the folded result is stored under `line_provenance` (`attach`)
+//! and travels with the recommendation (sidecar → `pending_recommandations` →
+//! `composed_payload`). The field is server-authoritative: any model-supplied
+//! value is overwritten.
 
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -367,21 +370,30 @@ pub fn fold(events: &[Value], ticker: &str) -> Value {
     })
 }
 
-/// Store the folded provenance of the recommendation's line under
+/// The line a recommendation is for: the ticker of its `line_id` — the key
+/// `tool_get_line_data` records `received` under — else its `ticker` field.
+pub fn recommendation_ticker(rec: &Value) -> String {
+    let line_id = text(rec.get("line_id"));
+    let from_line_id = line_id.rsplit(':').next().unwrap_or_default().trim();
+    let ticker = if from_line_id.is_empty() { text(rec.get("ticker")) } else { from_line_id.to_string() };
+    ticker.to_ascii_uppercase()
+}
+
+/// Folded provenance of `ticker`'s line in `run_id`.
+pub fn line(data_dir: &Path, run_id: &str, ticker: &str) -> Value {
+    fold(&read_events(data_dir, run_id), ticker)
+}
+
+/// Whether the folded provenance records the model receiving the line's data.
+/// `mcp_server::tool_validate_recommendation` refuses a recommendation whose
+/// line is not loaded, so a stored recommendation never carries `false`.
+pub fn context_loaded(provenance: &Value) -> bool {
+    provenance.get("context_loaded").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Store `provenance` (from [`line`]) on the recommendation under
 /// `line_provenance` (server-authoritative: overwrites any model output).
-pub fn attach(data_dir: &Path, run_id: &str, rec: &mut Value) {
-    let ticker = {
-        let t = text(rec.get("ticker"));
-        if t.is_empty() {
-            text(rec.get("line_id")).rsplit(':').next().unwrap_or_default().to_string()
-        } else {
-            t
-        }
-    };
-    if ticker.is_empty() {
-        return;
-    }
-    let provenance = fold(&read_events(data_dir, run_id), &ticker);
+pub fn attach(rec: &mut Value, provenance: Value) {
     if let Some(obj) = rec.as_object_mut() {
         obj.insert(RECOMMENDATION_FIELD.to_string(), provenance);
     }
@@ -508,17 +520,26 @@ mod tests {
         let label = codex_web_search_label(&json!({ "item": { "type": "webSearch", "query": "Exemple SA" } })).unwrap();
         assert!(record_web_search_label(dir.path(), "run1", &["AAA".into()], &label));
         let mut rec = json!({ "line_id": "position:AAA", "ticker": "AAA", "line_provenance": "made up" });
-        attach(dir.path(), "run1", &mut rec);
+        let provenance = line(dir.path(), "run1", &recommendation_ticker(&rec));
+        assert!(context_loaded(&provenance));
+        attach(&mut rec, provenance);
         let p = &rec[RECOMMENDATION_FIELD];
         assert_eq!(p["version"], SCHEMA_VERSION);
         assert_eq!(p["blocks"]["fundamentals"]["state"], "partial");
         assert_eq!(p["blocks"]["news"]["state"], "absent");
         assert_eq!(p["web_searches"]["count"], 1);
+        assert!(!context_loaded(&line(dir.path(), "run1", "BBB")), "a line never loaded is not");
+    }
 
-        // ticker falls back to the line_id when absent
-        let mut by_line = json!({ "line_id": "position:AAA" });
-        attach(dir.path(), "run1", &mut by_line);
-        assert_eq!(by_line[RECOMMENDATION_FIELD]["context_loaded"], true);
+    /// The line identity is the `line_id` (what `get_line_data` records), not
+    /// a model-written `ticker` that may carry an exchange suffix.
+    #[test]
+    fn recommendation_ticker_prefers_the_line_id() {
+        assert_eq!(recommendation_ticker(&json!({ "line_id": "position:aaa", "ticker": "AAA.PA" })), "AAA");
+        assert_eq!(recommendation_ticker(&json!({ "line_id": "watchlist:BBB" })), "BBB");
+        assert_eq!(recommendation_ticker(&json!({ "ticker": "ccc" })), "CCC");
+        assert_eq!(recommendation_ticker(&json!({ "line_id": "position:", "ticker": "ddd" })), "DDD");
+        assert_eq!(recommendation_ticker(&json!({})), "");
     }
 
     /// Cross-language contract: the folded shape is pinned by a fixture that

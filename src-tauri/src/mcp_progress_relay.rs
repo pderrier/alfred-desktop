@@ -93,6 +93,12 @@ fn dispatch_event(run_id: &str, event: &Value) {
             let ticker = event.get("ticker").and_then(|v| v.as_str()).unwrap_or("");
             let status = event.get("status").and_then(|v| v.as_str()).unwrap_or("analyzing");
             let progress = event.get("progress").and_then(|v| v.as_str()).unwrap_or("");
+            // A line the MCP tools gave up on carries its error (e.g.
+            // `line_data_not_loaded`): surfaced as the line's failure.
+            if let Some(error) = event.get("error").and_then(|v| v.as_str()) {
+                let _ = crate::run_state::update_line_status_with_error(run_id, ticker, status, Some(error));
+                return;
+            }
             // Single chokepoint (telemetry filter + monotonic cache + UI push).
             let _ = crate::run_state::update_line_status_with_progress(run_id, ticker, status, progress);
         }
@@ -176,14 +182,9 @@ pub fn write_progress_event(data_dir: &std::path::Path, run_id: &str, ticker: &s
 mod tests {
     use super::*;
 
-    /// Replays the prod run 01a297f73f6e sequence through the relay: after
-    /// `line_done`, the model's persist tools (shared insights / deep news)
-    /// emit `analyzing` progress, and the synthesis callback emits raw
-    /// `tokens:` labels. The final line_status must keep the line done and
-    /// never carry a telemetry label.
-    #[test]
-    fn relay_keeps_done_lines_done_and_drops_telemetry_labels() {
-        let run_id = format!("relay-test-{}-{:?}", std::process::id(), std::time::SystemTime::now());
+    /// A cached run with an empty line_status, in a fresh temp data dir.
+    fn seed_relay_run(prefix: &str) -> (String, std::path::PathBuf) {
+        let run_id = format!("{prefix}-{}-{:?}", std::process::id(), std::time::SystemTime::now());
         let run_id: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         let dir = std::env::temp_dir().join(&run_id);
         std::fs::create_dir_all(dir.join("runtime-state")).unwrap();
@@ -193,6 +194,17 @@ mod tests {
         )
         .unwrap();
         crate::run_state_cache::load(&dir, &run_id).unwrap();
+        (run_id, dir)
+    }
+
+    /// Replays the prod run 01a297f73f6e sequence through the relay: after
+    /// `line_done`, the model's persist tools (shared insights / deep news)
+    /// emit `analyzing` progress, and the synthesis callback emits raw
+    /// `tokens:` labels. The final line_status must keep the line done and
+    /// never carry a telemetry label.
+    #[test]
+    fn relay_keeps_done_lines_done_and_drops_telemetry_labels() {
+        let (run_id, dir) = seed_relay_run("relay-test");
 
         let progress = |ticker: &str, label: &str| {
             json!({"type": "line_progress", "ticker": ticker, "status": "analyzing", "progress": label})
@@ -214,6 +226,25 @@ mod tests {
             crate::run_state_cache::line_progress_from_status(ls.as_object().unwrap()),
             Some(json!({"completed": 1, "total": 2}))
         );
+
+        crate::run_state_cache::evict(&run_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line the MCP tools gave up on (`validate_recommendation` refusing a
+    /// line whose data was never loaded) reaches line_status as a failure
+    /// carrying its error — never as a silent in-progress label.
+    #[test]
+    fn relay_surfaces_a_line_error_as_failed_status() {
+        let (run_id, dir) = seed_relay_run("relay-err");
+
+        dispatch_event(&run_id, &json!({
+            "type": "line_progress", "ticker": "AAA", "status": "failed",
+            "progress": "line data never loaded", "error": "line_data_not_loaded: x",
+        }));
+
+        let ls = crate::run_state_cache::read_cached_line_status(&run_id).unwrap();
+        assert_eq!(ls["AAA"], json!({"status": "failed", "error": "line_data_not_loaded: x"}));
 
         crate::run_state_cache::evict(&run_id);
         let _ = std::fs::remove_dir_all(&dir);

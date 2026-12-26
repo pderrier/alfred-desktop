@@ -2831,16 +2831,18 @@ const MAX_BATCH_RETRIES: u32 = 2;
 /// cancellation and the wait deadline while no batch result arrives.
 const JOIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Progress callback of one native LLM call made for `line` (a ticker, or
-/// `run_stats::SYNTHESIS_LINE`): telemetry labels become per-line
-/// `token_usage` / `llm_retry` events, human labels the line's progress
-/// (`status`). Shared across the call's validation retries so every attempt
-/// is measured.
-fn native_progress_callback(
+/// Progress callback of the LLM call(s) made for `line` (a native line's
+/// ticker, or `run_stats::SYNTHESIS_LINE` for either engine's synthesis):
+/// telemetry labels become per-line `token_usage` / `llm_retry` events of
+/// `mode` (`native` per call, `codex` cumulative per thread), human labels
+/// the line's progress (`status`). Shared across the call's retries so every
+/// attempt is measured.
+fn line_progress_callback(
     data_dir: &std::path::Path,
     run_id: &str,
     line: &str,
     status: &'static str,
+    mode: &'static str,
 ) -> crate::llm_backend::SharedProgressFn {
     let (data_dir, run_id, line) = (data_dir.to_path_buf(), run_id.to_string(), line.to_string());
     std::sync::Arc::new(move |_bytes, _lines, label| {
@@ -2848,7 +2850,7 @@ fn native_progress_callback(
             return;
         }
         if crate::llm_backend::is_telemetry_label(label) {
-            crate::run_stats::append_line_telemetry_event(&data_dir, &run_id, &line, label, "native");
+            crate::run_stats::append_line_telemetry_event(&data_dir, &run_id, &line, label, mode);
             return;
         }
         if line.is_empty() {
@@ -3210,7 +3212,7 @@ impl McpBatchDispatchQueue {
                         if crate::analysis_ops::is_any_operation_cancelled_for_run(&rid) {
                             return Err(anyhow::anyhow!("run_aborted:analysis stopped by user"));
                         }
-                        let progress_cb = native_progress_callback(&pdd, &rid, &tk, "analyzing");
+                        let progress_cb = line_progress_callback(&pdd, &rid, &tk, "analyzing", "native");
                         let analysis = line_data.and_then(|line_data| {
                             run_native_line_analysis(&rid, &tk, &nom, &line_type, &line_data, &pdd, Some(progress_cb))
                         });
@@ -3261,10 +3263,12 @@ impl McpBatchDispatchQueue {
                 let pdd = std::path::PathBuf::from(&progress_data_dir);
 
                 let batch_lines = progress_tickers.clone();
-                let progress_cb: Option<crate::llm_backend::ProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
+                // Shared by every attempt: a retried batch's tokens and
+                // progress are recorded too.
+                let progress_cb: crate::llm_backend::SharedProgressFn = std::sync::Arc::new(move |_bytes, _lines, label| {
                     if crate::line_provenance::record_web_search_label(&pdd, &prid, &batch_lines, label) { return; }
                     if crate::llm_backend::is_telemetry_label(label) {
-                        crate::run_stats::append_telemetry_event(&pdd, &prid, label, "codex");
+                        crate::run_stats::append_batch_telemetry_event(&pdd, &prid, &batch_lines, label);
                         return;
                     }
 
@@ -3277,12 +3281,11 @@ impl McpBatchDispatchQueue {
                     crate::mcp_progress_relay::write_progress_event(
                         &pdd, &prid, &lead_ticker, "analyzing", &label.replace('\u{2026}', "..."),
                     );
-                }));
+                });
 
                 // Retry transient errors (capacity, stream disconnect, network)
                 // with backoff. Fatal errors (model refused, invalid request)
                 // are never retried — they can only fail again.
-                let mut progress_cb = progress_cb; // make mutable for .take()
                 let mut last_err = None;
                 for attempt in 0..=MAX_BATCH_RETRIES {
                     if crate::analysis_ops::is_any_operation_cancelled_for_run(&progress_run_id) {
@@ -3301,9 +3304,8 @@ impl McpBatchDispatchQueue {
                         std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
                     }
 
-                    // Progress callback is consumed on first attempt only
-                    let cb = if attempt == 0 { progress_cb.take() } else { None };
-                    let result = crate::llm_backend::run_prompt(&prompt, timeout_ms, cb);
+                    let cb = crate::llm_backend::forward_progress(&progress_cb);
+                    let result = crate::llm_backend::run_prompt(&prompt, timeout_ms, Some(cb));
 
                     match result {
                         Ok(_) => { last_err = None; break; }
@@ -3605,22 +3607,19 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
     // Codex backend: MCP tool-based synthesis (model calls validate_synthesis + finalize_report)
     let (relay_handle, relay_stop) = crate::mcp_progress_relay::start_relay(run_id, data_dir);
 
+    let started = std::time::Instant::now();
     let prompt = build_synthesis_prompt(run_id);
-    let pdd = std::path::PathBuf::from(data_dir);
-    let prid = run_id.to_string();
     // Use dedicated app-server with only synthesis tools — prevents model from
     // re-analyzing individual lines via get_line_data/validate_recommendation.
-    let synthesis_progress: Option<crate::codex::CodexProgressFn> = Some(Box::new(move |_bytes, _lines, label| {
-        let progress_text = label.replace('\u{2026}', "...");
-        crate::mcp_progress_relay::write_progress_event(
-            &pdd, &prid, "__synthesis__", "generating", &progress_text,
-        );
-    }));
+    let synthesis_progress = line_progress_callback(
+        std::path::Path::new(data_dir), run_id, crate::run_stats::SYNTHESIS_LINE, "generating", "codex",
+    );
     // Retry transient errors for synthesis too
     const MAX_SYNTH_RETRIES: u32 = 2;
-    let mut synthesis_progress = synthesis_progress;
     let mut last_result = None;
+    let mut attempts = 0u32;
     for attempt in 0..=MAX_SYNTH_RETRIES {
+        attempts = attempt + 1;
         if attempt > 0 {
             let backoff_secs = 15 * attempt as u64;
             eprintln!("[mcp-synthesis] retry {attempt}/{MAX_SYNTH_RETRIES} in {backoff_secs}s");
@@ -3632,8 +3631,8 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
             std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
         }
 
-        let cb = if attempt == 0 { synthesis_progress.take() } else { None };
-        match crate::codex::run_synthesis_prompt(&prompt, cb) {
+        let cb = crate::llm_backend::forward_progress(&synthesis_progress);
+        match crate::codex::run_synthesis_prompt(&prompt, Some(cb)) {
             Ok(v) => { last_result = Some(Ok(v)); break; }
             Err(e) => {
                 let msg = format!("{e}");
@@ -3656,6 +3655,13 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
     // Merge synthesis results from MCP sidecar
     merge_mcp_results(run_id, data_dir);
 
+    let outcome = |path: &str, detail: &str| {
+        crate::run_stats::append_synthesis_outcome(
+            std::path::Path::new(data_dir),
+            run_id,
+            &crate::run_stats::SynthesisOutcome { mode: "codex", path, detail, attempts, started },
+        );
+    };
     match last_result.unwrap_or_else(|| Err(anyhow::anyhow!("synthesis_no_result"))) {
         Ok(turn_result) => {
             line_memory_flush_now();
@@ -3686,6 +3692,7 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
             let finalize_ran = status == "completed" || status == "completed_degraded";
 
             if finalize_ran {
+                outcome("normal", "finalize_report");
                 crate::run_state_cache::drop_without_flush(run_id);
                 Ok(json!({
                     "ok": true,
@@ -3695,16 +3702,21 @@ fn run_synthesis_inner(run_id: &str, data_dir: &str) -> Result<Value> {
             } else {
                 // Model didn't call finalize_report — persist the merged recos,
                 // then extract a report from the turn output.
+                outcome("fallback", "finalize_report_not_called");
                 crate::run_state_cache::flush_now(run_id);
                 codex_synthesis_fallback(run_id, &turn_result)
             }
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            outcome("failed", "llm_error");
+            Err(e)
+        }
     }
 }
 
 /// Native backend synthesis: LLM returns JSON, we validate (with retry) + finalize.
 fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
+    let started = std::time::Instant::now();
     crate::run_state_cache::flush_now(run_id);
     let run_state = crate::load_run_by_id_direct(run_id)?;
     let prompt = crate::llm_prompts::build_report_prompt(&run_state);
@@ -3714,12 +3726,20 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
 
     const MAX_RETRIES: u32 = 2;
     let mut last_issues: Vec<String> = Vec::new();
-    let progress = native_progress_callback(
+    let progress = line_progress_callback(
         dd,
         run_id,
         crate::run_stats::SYNTHESIS_LINE,
         "generating",
+        "native",
     );
+    let outcome = |path: &str, detail: &str, attempt: u32| {
+        crate::run_stats::append_synthesis_outcome(
+            dd,
+            run_id,
+            &crate::run_stats::SynthesisOutcome { mode: "native", path, detail, attempts: attempt + 1, started },
+        );
+    };
 
     for attempt in 0..=MAX_RETRIES {
         // Stop: no further LLM call (a correction attempt issued after the
@@ -3744,7 +3764,8 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
             300_000,
             Some(crate::llm_backend::forward_progress(&progress)),
             crate::llm_backend::ToolScope::WebSearchOnly,
-        )?;
+        )
+        .inspect_err(|_| outcome("failed", "llm_error", attempt))?;
 
         // Extract synthesis JSON
         let draft = if result.get("synthese_marche").is_some() {
@@ -3780,8 +3801,11 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
 
         let valid = validation.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if valid || attempt == MAX_RETRIES {
-            if !valid {
+            if valid {
+                outcome("normal", "validated", attempt);
+            } else {
                 crate::debug_log(&format!("[native-synthesis] accepting after {MAX_RETRIES} retries despite issues"));
+                outcome("fallback", "accepted_with_issues", attempt);
             }
             crate::debug_log(&format!("[native-synthesis] synthesis ({} chars), finalizing", synthese.len()));
             crate::mcp_server::dispatch_tool_direct(dd, "finalize_report", &json!({"run_id": run_id}));

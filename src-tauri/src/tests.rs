@@ -1336,6 +1336,57 @@ use crate::storage::read_json_file;
         assert!(provenance.is_empty(), "a refused call records no received data");
     }
 
+    /// Real codex run of 2026-12-26: one `get_line_data` result was ~19k
+    /// chars, 60 % of it the line memory served twice — raw under
+    /// `position.memoire_ligne` (collection hydration, with 20 full past
+    /// syntheses) and again as `line_memory`. The model gets the memory once,
+    /// as the compact view; the persisted entry and run state are untouched.
+    #[test]
+    fn get_line_data_serves_line_memory_once_as_compact_view() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let (base_dir, state_dir, data_dir, run_id) = seed_validation_run("lmdiet", &["MC"]);
+        let history: Vec<serde_json::Value> = (0..10)
+            .map(|i| json!({"date": format!("2026-02-{:02}", 20 - i), "signal": "CONSERVER", "conviction": "moderee", "price_at_signal": 100.0 + i as f64, "run_id": format!("r{i}")}))
+            .collect();
+        let runs: Vec<serde_json::Value> = (0..20)
+            .map(|i| json!({"date": format!("2026-02-{:02}T09:00:00Z", 20 - i), "signal": "CONSERVER", "synthese": "S".repeat(400)}))
+            .collect();
+        let entry = json!({
+            "schema_version": 2, "ticker": "MC", "signal": "CONSERVER", "conviction": "moderee",
+            "signal_history": history, "run_history": runs, "memory_narrative": "Thesis.",
+            "last_recommendation": {"signal": "CONSERVER"}, "deep_news_seen_urls": ["https://example.test/x"],
+        });
+        fs::write(state_dir.join("line-memory.json"), json!({"by_ticker": {"MC": entry}}).to_string()).unwrap();
+        let run_path = state_dir.join(format!("{run_id}.json"));
+        let mut state: serde_json::Value = serde_json::from_str(&fs::read_to_string(&run_path).unwrap()).unwrap();
+        state["portfolio"]["positions"][0]["memoire_ligne"] = entry.clone();
+        fs::write(&run_path, state.to_string()).unwrap();
+
+        let payload = crate::mcp_server::dispatch_tool_direct(
+            &data_dir, "get_line_data", &json!({"run_id": run_id, "line_id": "position:MC"}),
+        );
+        let persisted: serde_json::Value = serde_json::from_str(&fs::read_to_string(state_dir.join("line-memory.json")).unwrap()).unwrap();
+
+        std::env::remove_var("ALFRED_STATE_DIR");
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert!(payload.get("error").is_none(), "{payload}");
+        assert_eq!(payload["position"]["ticker"], json!("MC"));
+        assert!(payload["position"].get("memoire_ligne").is_none(), "memory served once: {}", payload["position"]);
+        let memory = &payload["line_memory"];
+        assert_eq!(memory["memory_narrative"], json!("Thesis."));
+        for dropped in ["run_history", "last_recommendation", "deep_news_seen_urls"] {
+            assert!(memory.get(dropped).is_none(), "{dropped} is not served");
+        }
+        let signals = memory["signal_history"].as_array().unwrap();
+        assert_eq!(signals.len(), crate::line_memory_view::RECENT_SIGNALS);
+        assert_eq!(signals[0]["date"], json!("2026-02-20"));
+        assert_eq!(signals[0]["reason"].as_str().unwrap().chars().count(), crate::line_memory_view::SIGNAL_REASON_MAX_CHARS);
+        assert_eq!(payload["collection_quality"]["memory"]["quality"], json!("fresh"), "memory still counted present");
+        assert_eq!(persisted["by_ticker"]["MC"]["run_history"].as_array().unwrap().len(), 20, "persisted entry untouched");
+    }
+
     #[test]
     fn native_line_done_completed_does_not_reset_across_batch_merge() {
         let _guard = env_lock();
@@ -5328,6 +5379,45 @@ use crate::storage::read_json_file;
         );
     }
 
+    /// Contract (whitelist): every field `sync_line_memory` persists is
+    /// classified served-or-dropped by the `get_line_data` memory view, so a
+    /// new memory field cannot silently vanish from (or bloat) the payload.
+    #[test]
+    fn line_memory_view_classifies_every_persisted_field() {
+        use crate::line_memory_view::{llm_view, DROPPED_FIELDS, KEPT_FIELDS};
+        let _guard = env_lock();
+        let state_dir = std::env::temp_dir().join(format!("alfred-lm-view-{}", std::process::id()));
+        fs::create_dir_all(&state_dir).unwrap();
+        std::env::set_var("ALFRED_STATE_DIR", &state_dir);
+        crate::native_mcp_analysis::line_memory_reset_for_tests();
+        for (run, price) in [("run-a", 10.0), ("run-b", 11.0)] {
+            let rec = json!({
+                "ticker": "ACME", "signal": "ACHAT", "conviction": "forte",
+                "synthese": "A synthesis long enough to be a reason.", "memory_narrative": "Thesis.",
+                "deep_news_memory_summary": "News memory.", "action_recommandee": "Renforcer.",
+            });
+            crate::native_mcp_analysis::sync_line_memory_for_test(run, "ACME", None, &rec, Some((price, false)));
+        }
+        let store = crate::native_mcp_analysis::line_memory_read_for_test();
+        let entry = crate::native_mcp_analysis::read_line_memory_entry(&store, "ACME", None);
+        crate::native_mcp_analysis::line_memory_reset_for_tests();
+        std::env::remove_var("ALFRED_STATE_DIR");
+        let _ = fs::remove_dir_all(&state_dir);
+
+        let dropped: Vec<&str> = DROPPED_FIELDS.iter().map(|(field, _)| *field).collect();
+        let unclassified: Vec<&String> = entry
+            .as_object()
+            .expect("persisted entry")
+            .keys()
+            .filter(|k| !KEPT_FIELDS.contains(&k.as_str()) && !dropped.contains(&k.as_str()))
+            .collect();
+        assert!(unclassified.is_empty(), "classify in line_memory_view: {unclassified:?}");
+        let view = llm_view(&entry);
+        let served: Vec<&String> = view.as_object().unwrap().keys().collect();
+        assert!(served.iter().all(|k| KEPT_FIELDS.contains(&k.as_str())), "served {served:?}");
+        assert!(view["signal_history"].as_array().is_some_and(|s| !s.is_empty() && s[0].get("reason").is_some()));
+    }
+
     // ── Contract test: persist must propagate every field build emits ─────
     //
     // Production bug surfaced 2026-05-15: a v0.3.0 run had `technicals: {}`
@@ -6422,14 +6512,14 @@ use crate::storage::read_json_file;
         // thread) and one SIWC direct call (one event per call).
         let label = |total: u64, stream: &str, auth: &str| crate::llm_backend::TokenTelemetry {
             total, input: total - 10, output: 10,
-            stream: stream.into(), auth_kind: auth.into(), model: "gpt-6-luna".into(),
+            stream: stream.into(), auth_kind: auth.into(), model: "gpt-6-luna".into(), ..Default::default()
         }.label();
         for l in [label(900, "n1", "codex-oauth"), label(1200, "n1", "codex-oauth"), label(1100, "n2", "codex-oauth"), label(400, "", "siwc")] {
             crate::run_stats::append_telemetry_event(&tmp, run_id, &l, crate::run_stats::NARRATION_MODE);
         }
         crate::run_stats::append_telemetry_event(&tmp, run_id, &crate::llm_backend::TokenTelemetry {
             total: 5000, input: 4000, output: 1000, stream: "a1".into(),
-            auth_kind: "codex-oauth".into(), model: "gpt-6.3-astra".into(),
+            auth_kind: "codex-oauth".into(), model: "gpt-6.3-astra".into(), ..Default::default()
         }.label(), "codex");
         let stats = crate::run_stats::aggregate_from_progress_file(tmp.to_string_lossy().as_ref(), run_id);
         assert_eq!(stats["token_usage"]["total_tokens"], json!(5000), "analysis only");

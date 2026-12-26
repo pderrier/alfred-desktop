@@ -1163,10 +1163,17 @@ pub(crate) fn parse_response_stream(
                             let (total, input, output_t) = (field("total_tokens"), field("input_tokens"), field("output_tokens"));
                             if total > 0 {
                                 if let Some(ref cb) = on_progress {
+                                    // One call = one response: its `last_*` are its own counts.
                                     let telemetry = crate::llm_backend::TokenTelemetry {
                                         total,
                                         input,
                                         output: output_t,
+                                        cached_input: usage
+                                            .pointer("/input_tokens_details/cached_tokens")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0),
+                                        last_input: input,
+                                        last_output: output_t,
                                         stream: String::new(),
                                         auth_kind: kind.telemetry_kind().to_string(),
                                         model: str_at(resp_obj, "/model"),

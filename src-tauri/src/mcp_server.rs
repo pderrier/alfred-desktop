@@ -888,10 +888,13 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
     };
     // P1-82 Layer-1 ban safety net (parity with native/oauth's
     // build_memory_for_prompt): strip banned-run signal_history entries and
-    // recompute derived fields before the codex agent sees them.
+    // recompute derived fields before the codex agent sees them. Then serve
+    // the compact model-facing view (thesis + recent signals, no full
+    // history dumps) — `line_memory_view` classifies every persisted field.
     let line_memory = {
         let banned = crate::run_deletion::load_banned_run_ids();
-        crate::native_mcp_analysis::sanitize_entry_for_banned_runs(&line_memory, &banned)
+        let sanitized = crate::native_mcp_analysis::sanitize_entry_for_banned_runs(&line_memory, &banned);
+        crate::line_memory_view::llm_view(&sanitized)
     };
 
     // Quality indicators — per-run `run_state.quality.by_ticker` map, NOT
@@ -916,7 +919,7 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
             "type": "line_progress",
             "ticker": ticker,
             "status": "analyzing",
-            "progress": "loading context\u{2026}",
+            "progress": crate::run_stats::LINE_CONTEXT_PROGRESS,
             "at": now_iso(),
         }),
     );
@@ -941,7 +944,9 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         "line_type": line_type,
         "ticker": ticker,
         "sector": sector_slug,
-        "position": position_row,
+        // The memory is served once, as `line_memory` (not again under the
+        // row's `memoire_ligne` collection hydration).
+        "position": crate::line_memory_view::position_for_llm(&position_row),
         "market_data": market_data,
         "news": news,
         "shared_insights": shared_insights,
@@ -1293,7 +1298,7 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
             "type": "line_progress",
             "ticker": ticker_for_progress,
             "status": "analyzing",
-            "progress": "validating recommendation\u{2026}",
+            "progress": crate::run_stats::LINE_VALIDATION_PROGRESS,
         }));
     }
 
@@ -1820,10 +1825,13 @@ fn dispatch_tool(data_dir: &Path, name: &str, arguments: &Value) -> Value {
     };
 
     match result {
+        // Compact JSON: the model parses it as well as pretty JSON, and a
+        // codex batch re-sends every tool result on each model round, so
+        // indentation is paid many times over.
         Ok(value) => json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&value).unwrap_or_default(),
+                "text": serde_json::to_string(&value).unwrap_or_default(),
             }],
             "isError": false,
         }),

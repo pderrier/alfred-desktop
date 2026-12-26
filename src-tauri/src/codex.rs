@@ -1333,24 +1333,28 @@ pub fn codex_auth_kind() -> &'static str {
     }
 }
 
-/// `tokens:` label for a `thread/tokenUsage/updated` notification (cumulative
-/// for the thread). `None` when the update carries no tokens.
+/// `tokens:` label for a `thread/tokenUsage/updated` notification:
+/// `tokenUsage.total` is cumulative for the thread, `tokenUsage.last` the
+/// latest model response alone. `None` when the update carries no tokens.
 fn codex_token_label(thread: &ThreadEngine, params: &Value) -> Option<String> {
-    let count = |field: &str| {
+    let count = |scope: &str, field: &str| {
         params
-            .pointer(&format!("/tokenUsage/total/{field}"))
+            .pointer(&format!("/tokenUsage/{scope}/{field}"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
     };
-    let total = count("totalTokens");
+    let total = count("total", "totalTokens");
     if total == 0 {
         return None;
     }
     Some(
         crate::llm_backend::TokenTelemetry {
             total,
-            input: count("inputTokens"),
-            output: count("outputTokens"),
+            input: count("total", "inputTokens"),
+            output: count("total", "outputTokens"),
+            cached_input: count("total", "cachedInputTokens"),
+            last_input: count("last", "inputTokens"),
+            last_output: count("last", "outputTokens"),
             stream: thread.id.clone(),
             auth_kind: thread.auth_kind.to_string(),
             model: thread.model.clone(),

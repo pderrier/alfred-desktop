@@ -2000,6 +2000,90 @@ fn run_stdio_server_with_filter(data_dir: PathBuf, tool_filter: Option<Vec<Strin
 mod tests {
     use super::*;
 
+    // ── The `--mcp-server` child never writes the run file ─────────
+
+    /// The desktop process is the run file's single writer; the codex
+    /// `--mcp-server` child reports through the sidecars only (run
+    /// 01a2b270f2fd: the child's stale cache flush clobbered the completed
+    /// report). Every tool the child exposes is called through the child's
+    /// JSON-RPC entry point, then its run-state cache is flushed as its
+    /// background thread would: the run file must be byte-for-byte unchanged
+    /// while the sidecar did receive the results.
+    #[test]
+    fn mcp_child_tools_never_write_the_run_file() {
+        let _guard = crate::helpers::test_env_lock();
+        let saved: Vec<(&str, Option<String>)> = ["ALFRED_STATE_DIR", "ALFRED_API_ENABLED"]
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        crate::run_state_cache::reset_cache();
+        let base = std::env::temp_dir().join(format!("alfred-mcp-child-{}-{}", std::process::id(), crate::now_epoch_ms()));
+        let state_dir = base.join("runtime-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        std::env::set_var("ALFRED_STATE_DIR", &state_dir);
+        std::env::set_var("ALFRED_API_ENABLED", "0");
+
+        let run_id = "mcpchild_run";
+        let run = json!({
+            "run_id": run_id, "account": "PEA Demo",
+            "orchestration": { "status": "running", "stage": "llm_generating" },
+            "portfolio": {
+                "valeur_totale": 1000.0, "liquidites": 0.0, "liquidites_known": true,
+                "positions": [{ "ticker": "MC", "nom": "MC SA", "type": "position", "quantite": 10.0,
+                                "prix_actuel": 100.0, "valeur_actuelle": 1000.0, "isin": "FR0000000001" }],
+            },
+            "market": { "MC": { "prix_actuel": 100.0, "currency": "EUR", "source": "boursorama:spot" } },
+            "line_status": { "MC": "analyzing" },
+            "pending_recommandations": [],
+        });
+        let run_path = state_dir.join(format!("{run_id}.json"));
+        fs::write(&run_path, serde_json::to_string_pretty(&run).unwrap()).unwrap();
+        let before = fs::read(&run_path).unwrap();
+
+        let rec = json!({
+            "line_id": "position:MC", "ticker": "MC", "type": "position", "signal": "CONSERVER",
+            "conviction": "moderee", "attractivite_nouvel_euro": 50,
+            "synthese": "MC: conserver la ligne avec discipline active, suivi du risque et lecture fondamentale suffisamment detaillee pour valider.",
+            "analyse_technique": "Momentum stable.", "analyse_fondamentale": "Qualite robuste.",
+            "analyse_sentiment": "Neutre.", "raisons_principales": ["Qualite", "Execution"],
+            "action_recommandee": "Conserver",
+        });
+        let arguments = json!({
+            "run_id": run_id, "line_id": "position:MC", "ticker": "MC", "isin": "FR0000000001",
+            "recommendation": rec.to_string(),
+            "synthese_marche": "Synthese suffisamment longue du portefeuille pour passer le controle de longueur du validateur de synthese.",
+            "actions_immediates": "[]", "prochaine_analyse": "Dans un mois", "opportunites_watchlist": "",
+            "fundamentals": {}, "insights": [], "summary": "Resume.", "url": "https://example.test/a", "reason": "noise",
+        });
+        let names: Vec<String> = tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| as_text(t.get("name")))
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            let msg = json!({ "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+                              "params": { "name": name, "arguments": arguments } });
+            assert!(handle_request(&base, &msg, None).is_some(), "{name} answered");
+        }
+        crate::run_state_cache::flush_to_disk();
+        let after = fs::read(&run_path).unwrap();
+        let sidecar = fs::read_to_string(crate::run_state::mcp_results_path(&state_dir, run_id)).unwrap_or_default();
+
+        crate::run_state_cache::reset_cache();
+        for (key, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(names.len() >= 10, "every exposed tool is exercised: {names:?}");
+        assert!(sidecar.contains("\"type\":\"recommendation\""), "the tools did run (sidecar): {sidecar}");
+        assert!(before == after, "the --mcp-server child wrote the run file");
+    }
+
     // ── apply_sector_to_market ─────────────────────────────────────
 
     #[test]

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.5.3
+
+**Required update.** Correct values for stocks quoted in another currency, a global synthesis that follows your strategy, and a calmer analysis view.
+
+### Fixed
+
+- **No more wrong values for stocks quoted in another currency.** A line listed in DKK, GBp or USD could be re-valued as if its price were in euros, inflating its value, its gain and your portfolio total. Alfred now only uses a price quoted in euros to value a line; otherwise it keeps the value your broker reports. The line's price is shown in its own currency (e.g. « 273,95 DKK »). CSV lines quoted in a foreign currency are shown as « Cours en devise étrangère, non converti » and left out of totals until they can be converted.
+- **The global synthesis is no longer overwritten.** A fallback could replace the real synthesis with generic text and only sell/trim actions. A synthesis that cannot be completed is now clearly marked as incomplete, with a retry.
+- **Consistent signals.** « Surveiller » and « Surveillance » are the same signal, and « Ce qui a bougé » no longer reports fake upgrades; changes are ranked from exit to strong buy. When prices in two different currencies would be compared, the scorecard says « non comparable ».
+- **Lines are no longer analysed twice** in the same run.
+
+### Analysis
+
+- **The synthesis follows your strategy.** It sees every line's signal, conviction, weight and gain, your cash and recent operations, and must say how to invest your available cash (amounts and limit prices) — or explain why it keeps it. A sale or trim that goes against your strategy must be justified.
+- **Each line says how attractive it is for new money**, and convictions are more discriminating.
+- **One clear progress view.** A single stage and a single line count everywhere (« 23/36 lignes (31 positions + 5 watchlist) »); the synthesis is no longer shown while lines are still being analysed, and the popup at the bottom no longer repeats what the analysis view already shows.
+- **Leaner runs.** About 70% less line context sent to the AI. Token statistics now count the synthesis and cached input; the estimated cost uses the cached rate where it is known.
+
 ## v0.5.2
 
 **Required update.** More reliable analyses, a livelier analysis view, and an app that keeps working on flaky networks.

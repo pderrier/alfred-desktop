@@ -65,7 +65,13 @@ if (-not (Test-Path $NodeExe)) {
 # 3. Install @openai/codex via npm (in staging dir).
 $NpmCmd = JP $StageDir "npm.cmd"
 Write-Host "Installing @openai/codex@$CodexVersion via portable npm..."
-& $NpmCmd install -g "@openai/codex@$CodexVersion" --prefix="$StageDir" 2>&1 | Write-Host
+# PS 5.1 turns any native stderr line (an "npm notice") into a terminating
+# error under "Stop": judge npm on its exit code instead.
+$ErrorActionPreference = "Continue"
+& $NpmCmd install -g "@openai/codex@$CodexVersion" --prefix="$StageDir" 2>&1 | ForEach-Object { Write-Host "$_" }
+$NpmExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($NpmExit -ne 0) { throw "npm install of @openai/codex@$CodexVersion failed with exit code $NpmExit" }
 
 # 4. Locate native binary and copy to output.
 # 2026-05-24: @openai/codex 0.133+ ships native binaries via npm-alias
@@ -144,7 +150,10 @@ if ($RgBin) {
 }
 
 # Verify version
-$ver = & (JP $OutDir "codex.exe") --version 2>&1
+# Same trap: a warning on stderr is neither an error nor part of the version.
+$ErrorActionPreference = "Continue"
+$ver = & (JP $OutDir "codex.exe") --version 2>$null
+$ErrorActionPreference = "Stop"
 if ("$ver".Trim() -ne "codex-cli $CodexVersion") {
     throw "bundled codex is '$ver', expected 'codex-cli $CodexVersion'"
 }

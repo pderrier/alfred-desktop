@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -579,6 +579,65 @@ fn arm_kill_watchdog(control: Arc<TurnControl>, turn_id: String, grace: Duration
     }
 }
 
+/// The time allowed to one call of a dedicated app-server. The call blocks
+/// reading the process' stdout: when the time is over the process is killed,
+/// which ends that read. Dropped with the call.
+struct CallDeadline {
+    limit: Duration,
+    shared: Arc<(Mutex<DeadlineState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct DeadlineState {
+    /// The app-server serving the call, once there is one.
+    control: Option<Arc<TurnControl>>,
+    done: bool,
+    expired: bool,
+}
+
+impl CallDeadline {
+    fn start(limit: Duration) -> Result<Self> {
+        let shared = Arc::new((Mutex::new(DeadlineState::default()), Condvar::new()));
+        let watched = shared.clone();
+        std::thread::Builder::new()
+            .name("codex-call-deadline".into())
+            .spawn(move || {
+                let (state, finished) = &*watched;
+                let (mut state, _) = finished
+                    .wait_timeout_while(lock(state), limit, |s| !s.done)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !state.done {
+                    state.expired = true;
+                    if let Some(control) = &state.control {
+                        control.stop();
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("codex_call_deadline_not_started:{e}"))?;
+        Ok(Self { limit, shared })
+    }
+
+    /// `control` now serves the call (killed at once when the time is over).
+    fn watch(&self, control: &Arc<TurnControl>) {
+        let mut state = lock(&self.shared.0);
+        if state.expired {
+            control.stop();
+        }
+        state.control = Some(control.clone());
+    }
+
+    fn expired(&self) -> bool {
+        lock(&self.shared.0).expired
+    }
+}
+
+impl Drop for CallDeadline {
+    fn drop(&mut self) {
+        lock(&self.shared.0).done = true;
+        self.shared.1.notify_all();
+    }
+}
+
 /// Send `turn/interrupt` to every running turn of an interrupted call on
 /// every interruptible app-server — without taking any slot mutex — and arm
 /// the kill watchdog for each. Called by `llm_backend::interrupt_in_flight`
@@ -1079,9 +1138,17 @@ fn map_rpc_error(err: &Value) -> anyhow::Error {
 /// so both go through one spawn/init/model-resolution path (DRY). `label` is
 /// only used for debug logging (e.g. "1" or "narration"). A live client is
 /// left untouched; a dead one is replaced.
-fn ensure_client(guard: &mut Option<AppServerClient>, label: &str, profile: SpawnProfile) -> Result<()> {
+fn ensure_client(
+    guard: &mut Option<AppServerClient>,
+    label: &str,
+    profile: SpawnProfile,
+    deadline: Option<&CallDeadline>,
+) -> Result<()> {
     if let Some(client) = guard.as_mut() {
         if client.is_alive() {
+            if let Some(deadline) = deadline {
+                deadline.watch(&client.control);
+            }
             return Ok(());
         }
         crate::debug_log(&format!("codex app-server[{label}]: process died, restarting"));
@@ -1092,6 +1159,9 @@ fn ensure_client(guard: &mut Option<AppServerClient>, label: &str, profile: Spaw
     ensure_mcp_config();
 
     let mut client = AppServerClient::spawn(profile)?;
+    if let Some(deadline) = deadline {
+        deadline.watch(&client.control);
+    }
     client.initialize()?;
 
     crate::debug_log(&format!("codex app-server[{label}]: ready"));
@@ -1105,7 +1175,7 @@ fn ensure_slot(slot_idx: usize) -> Result<()> {
     let mut guard = pool.slots[slot_idx]
         .lock()
         .map_err(|e| anyhow!("codex_app_server_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, &slot_idx.to_string(), ANALYSIS_PROFILE)
+    ensure_client(&mut guard, &slot_idx.to_string(), ANALYSIS_PROFILE, None)
 }
 
 /// Initialize the first slot (used for session_status, login, etc.)
@@ -1163,7 +1233,7 @@ where
     let mut guard = pool.slots[i]
         .lock()
         .map_err(|e| anyhow!("codex_app_server_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, &i.to_string(), ANALYSIS_PROFILE)?;
+    ensure_client(&mut guard, &i.to_string(), ANALYSIS_PROFILE, None)?;
     let client = guard
         .as_mut()
         .ok_or_else(|| anyhow!("codex_app_server_not_running"))?;
@@ -1174,22 +1244,32 @@ where
 ///
 /// Uses ONLY that reserved slot — it never iterates or blocks on the analysis
 /// `slots`, so neither side can contend with the other for a process. The
-/// slot's codex process is started lazily on first use.
+/// slot's codex process is started lazily on first use. Past `limit` (process
+/// start included) the process is killed and the slot released: a call that
+/// hangs cannot hold back the next one, a login or `stop_app_server`.
 fn with_dedicated_app_server<F, R>(
     slot: &Mutex<Option<AppServerClient>>,
     label: &str,
     profile: SpawnProfile,
+    limit: Option<Duration>,
     f: F,
 ) -> Result<R>
 where
     F: FnOnce(&mut AppServerClient) -> Result<R>,
 {
     let mut guard = slot.lock().map_err(|e| anyhow!("codex_{label}_slot_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, label, profile)?;
-    let client = guard
-        .as_mut()
-        .ok_or_else(|| anyhow!("codex_{label}_app_server_not_running"))?;
-    f(client)
+    let deadline = limit.map(CallDeadline::start).transpose()?;
+    let result = ensure_client(&mut guard, label, profile, deadline.as_ref()).and_then(|()| {
+        f(guard.as_mut().ok_or_else(|| anyhow!("codex_{label}_app_server_not_running"))?)
+    });
+    match (result, deadline.filter(CallDeadline::expired)) {
+        (Err(e), Some(deadline)) => {
+            crate::debug_log(&format!("codex app-server[{label}]: killed at its deadline ({e})"));
+            *guard = None;
+            Err(anyhow!("codex_{label}_timeout: pas de réponse en {} s", deadline.limit.as_secs()))
+        }
+        (result, _) => result,
+    }
 }
 
 /// `-c` override that auto-approves alfred-mcp tool calls. codex >= 0.17x
@@ -1500,7 +1580,7 @@ pub fn run_codex_prompt_narration(
             }
         }
     }
-    with_dedicated_app_server(&app_server_pool().narration_slot, "narration", NARRATION_PROFILE, |client| {
+    with_dedicated_app_server(&app_server_pool().narration_slot, "narration", NARRATION_PROFILE, None, |client| {
         crate::llm_models::run_with_model_fallback(
             client,
             crate::llm_models::unusable_models(),
@@ -1512,8 +1592,8 @@ pub fn run_codex_prompt_narration(
 
 /// One message of a discussion with the user, on the dedicated chat slot
 /// (`CHAT_PROFILE`). Returns the model's answer as text, without the working
-/// commentary that may precede it.
-pub fn run_chat_prompt(prompt: &str) -> Result<String> {
+/// commentary that may precede it, or `codex_chat_timeout` after `timeout_ms`.
+pub fn run_chat_prompt(prompt: &str, timeout_ms: u64) -> Result<String> {
     if let Some(slot) = CODEX_MOCK.get() {
         if let Ok(guard) = slot.lock() {
             if let Some(mock_fn) = *guard {
@@ -1522,7 +1602,7 @@ pub fn run_chat_prompt(prompt: &str) -> Result<String> {
             }
         }
     }
-    with_dedicated_app_server(&app_server_pool().chat_slot, "chat", CHAT_PROFILE, |client| {
+    with_dedicated_app_server(&app_server_pool().chat_slot, "chat", CHAT_PROFILE, Some(Duration::from_millis(timeout_ms)), |client| {
         run_with_codex_model(client, |client, model| {
             run_turn_messages(client, model, prompt, &None, ThreadOptions::default())
         })
@@ -3227,6 +3307,31 @@ mod tests {
         assert!(control.kill_if_still_running("tu-1"), "turn still running past the grace");
         control.clear_turn();
         assert!(!control.kill_if_still_running("tu-1"), "a finished turn is left alone");
+    }
+
+    /// A chat whose app-server never answers is ended at its deadline, by
+    /// killing the process, and its slot is free for the next message.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_dedicated_call_is_ended_and_releases_its_slot() {
+        let silent_client = || {
+            let mut child = Command::new("sleep").arg("600").stdout(Stdio::piped()).spawn().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            AppServerClient::assemble(Box::new(stdout), Box::new(std::io::sink()), None, Some(child), false)
+        };
+        let slot = Mutex::new(Some(silent_client()));
+        let limit = Some(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let err = with_dedicated_app_server(&slot, "chat", CHAT_PROFILE, limit, |c| c.recv().map(|_| ())).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(err.to_string().starts_with("codex_chat_timeout:"), "{err}");
+        assert!(slot.try_lock().unwrap().is_none(), "the next message starts a fresh app-server");
+
+        // A call that ends in time keeps its app-server, deadline forgotten.
+        *slot.lock().unwrap() = Some(silent_client());
+        with_dedicated_app_server(&slot, "chat", CHAT_PROFILE, limit, |_| Ok(())).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        assert!(slot.lock().unwrap().as_mut().unwrap().is_alive());
     }
 
     #[test]

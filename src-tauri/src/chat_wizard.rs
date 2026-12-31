@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use crate::chat_context::{self, ChatScope};
 use crate::llm_backend::{run_text_prompt, ToolScope};
 
-/// Time allowed to one answer (native; a codex turn has no deadline).
-const CHAT_TIMEOUT_MS: u64 = 120_000;
+/// Time allowed to one answer, in both LLM modes.
+const CHAT_TIMEOUT_MS: u64 = 180_000;
 
 /// The user's message to Alfred. `history`: the prior `{ role, content }`
 /// messages. Returns `{ "response": "…" }`.

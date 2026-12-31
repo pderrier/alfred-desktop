@@ -320,7 +320,7 @@ pub fn run_text_prompt(prompt: &str, timeout_ms: u64, scope: ToolScope) -> Resul
     if resolve_backend() == "native" {
         return crate::openai_client::run_text_prompt(prompt, timeout_ms, scope);
     }
-    crate::codex::run_chat_prompt(prompt)
+    crate::codex::run_chat_prompt(prompt, timeout_ms)
 }
 
 /// Execute a prompt through the active backend.

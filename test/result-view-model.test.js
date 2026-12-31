@@ -20,8 +20,12 @@ import {
   UNCONVERTED_QUOTE_FIELD,
   UNCONVERTED_QUOTE_LABEL,
   unconvertedQuoteLabel,
+  SPOT_DIVERGENCE_FIELD,
+  SPOT_DIVERGENCE_LABEL,
+  spotDivergenceText,
+  snapshotRowFigures,
 } from "../src/desktop-shell/result-view-model.js";
-import { buildAllocation } from "../src/desktop-shell/report-view-model.js";
+import { buildAllocation, buildReportViewModel } from "../src/desktop-shell/report-view-model.js";
 import { normalizeLineProvenance } from "../src/desktop-shell/line-provenance-model.js";
 import { readFileSync } from "node:fs";
 
@@ -119,6 +123,39 @@ test("unconverted foreign line: labelled, never valued at 0 nor weighted", () =>
     },
   };
   assert.deepEqual(buildAllocation(run, []).map((a) => [a.ticker, a.weight]), [["EUX", 100]]);
+});
+
+test("report view keeps the quote currency and the Finary / market price gap", () => {
+  const rust = readFileSync(new URL("../src-tauri/src/services/finary_valuation.rs", import.meta.url), "utf8");
+  assert.equal(SPOT_DIVERGENCE_FIELD, rust.match(/const SPOT_DIVERGENCE_FIELD: &str = "([a-z_]+)";/)?.[1]);
+
+  const gap = { prix_finary_eur: 3, prix_marche_eur: 1.125, ratio_finary_sur_marche: 2.67 };
+  const rec = { ticker: "QRX", signal: "CONSERVER", run_id: "r1" };
+  const run = {
+    run_id: "r1", status: "completed",
+    portfolio: { valeur_totale: 120, positions: [{ ticker: "QRX", quantite: 40, prix_actuel: 3, prix_revient: 5, valeur_actuelle: 120, plus_moins_value_pct: -40, [SPOT_DIVERGENCE_FIELD]: gap }] },
+    market: { QRX: { prix_actuel: 1.25, currency: "USD" } },
+    composed_payload: { recommandations: [rec] },
+  };
+  const line = buildReportViewModel({ snapshot: { latest_run: run } }).recommendations.find((r) => r.ticker === "QRX");
+  assert.deepEqual(buildLineKpis(line).map((k) => k.value), ["40", "1,25 USD", "120 €", "−40 %"]);
+  assert.equal(buildLineFacts(line, null)[0].value, "1,25 USD");
+  const text = spotDivergenceText(line.details.position);
+  assert.equal(SPOT_DIVERGENCE_LABEL, "Écart de cours à vérifier");
+  assert.equal(text, "Finary compte l'action à 3,00 €, mais le marché la cote 1,13 € une fois convertie en euros. "
+    + "La valeur et la plus-value de cette ligne viennent de Finary : vérifie-les avant de décider.");
+  assert.equal(spotDivergenceText({ prix_actuel: 3 }), "");
+  assert.equal(spotDivergenceText(null), "");
+});
+
+test("a line with an unknown cost shows its value and no gain", () => {
+  const position = { quantite: 40, prix_actuel: 3, prix_revient: null, valorisation: 120, plus_moins_value_pct: null };
+  assert.deepEqual(positionFigures({ details: { position } }), { value: "120 €", pv: "—", tone: "" });
+  assert.deepEqual(buildLineKpis({ details: { position } }).map((k) => k.value), ["40", "3,00 €", "120 €", "—"]);
+  // Account view, straight from the snapshot row.
+  const row = { quantite: 40, prix_actuel: 3, valeur_actuelle: 120, plus_moins_value_pct: null };
+  assert.deepEqual(snapshotRowFigures(row), { value: "120 €", pv: "—", tone: "" });
+  assert.deepEqual(snapshotRowFigures({ ...row, plus_moins_value_pct: -40 }), { value: "120 €", pv: "−40 %", tone: "neg" });
 });
 
 test("line KPIs prefer the collected price, derive value when missing", () => {

@@ -26,6 +26,14 @@ test("finary_network_unreachable carries a connection hint", () => {
   assert.match(text, /hint: Alfred n'arrive pas à joindre les serveurs Finary/);
 });
 
+// No run on a cached snapshot whose foreign amounts may read as euros.
+test("finary_snapshot_outdated tells the user to reconnect Finary", () => {
+  const text = "finary_snapshot_outdated:cached data of an older version, and Finary could not be reached";
+  const code = inferCodedErrorFromText(text);
+  assert.equal(code, "finary_snapshot_outdated");
+  assert.match(formatBridgeError({ code, message: text }), /hint: .*reconnecte Finary, puis relance l'analyse/);
+});
+
 // The Rust error strings must survive the bridge's code inference intact,
 // otherwise the hint / redeem copy keyed on the code never shows.
 test("network error strings infer their transport code through the bridge", () => {

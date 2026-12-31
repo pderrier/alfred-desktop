@@ -1,5 +1,5 @@
 import { normalizeLineProvenance } from "./line-provenance-model.js";
-import { UNCONVERTED_QUOTE_FIELD } from "./result-view-model.js";
+import { SPOT_DIVERGENCE_FIELD, UNCONVERTED_QUOTE_FIELD } from "./result-view-model.js";
 
 function createUiCodedError(code, message) {
   const error = new Error(message || code);
@@ -139,7 +139,9 @@ function normalizeAnalysisDetails(rec, latestRun) {
           valorisation: row?.valorisation ?? row?.valeur_actuelle ?? null,
           // Quote currency of a line left without an EUR price (foreign
           // quote not converted) — out of totals, labelled in the UI.
-          [UNCONVERTED_QUOTE_FIELD]: row?.[UNCONVERTED_QUOTE_FIELD] ?? null
+          [UNCONVERTED_QUOTE_FIELD]: row?.[UNCONVERTED_QUOTE_FIELD] ?? null,
+          // Finary price far from the market spot (both EUR prices).
+          [SPOT_DIVERGENCE_FIELD]: row?.[SPOT_DIVERGENCE_FIELD] ?? null
         }
       : null,
     ticker,
@@ -148,6 +150,8 @@ function normalizeAnalysisDetails(rec, latestRun) {
       market && typeof market === "object"
         ? {
             prix_actuel: market?.prix_actuel ?? null,
+            // Quote currency: without it a USD quote would read as EUR.
+            currency: market?.currency ?? null,
             pe_ratio: market?.pe_ratio ?? null,
             revenue_growth: market?.revenue_growth ?? null,
             profit_margin: market?.profit_margin ?? null,

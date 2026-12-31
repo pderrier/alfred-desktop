@@ -170,6 +170,21 @@ export function unconvertedQuoteLabel(position) {
   return currency ? UNCONVERTED_QUOTE_LABEL : "";
 }
 
+/**
+ * Gap between the Finary price valuing the line and its market spot (both in
+ * EUR), recorded at collection — mirror of Rust
+ * `finary_valuation::SPOT_DIVERGENCE_FIELD`.
+ */
+export const SPOT_DIVERGENCE_FIELD = "ecart_cours_marche";
+export const SPOT_DIVERGENCE_LABEL = "Écart de cours à vérifier";
+
+/** One sentence with both EUR prices ("" when the line does not diverge). */
+export function spotDivergenceText(position) {
+  const gap = position?.[SPOT_DIVERGENCE_FIELD];
+  if (!Number.isFinite(gap?.prix_finary_eur) || !Number.isFinite(gap?.prix_marche_eur)) return "";
+  return `Finary compte l'action à ${eur(gap.prix_finary_eur)}, mais le marché la cote ${eur(gap.prix_marche_eur)} une fois convertie en euros. La valeur et la plus-value de cette ligne viennent de Finary : vérifie-les avant de décider.`;
+}
+
 /** Row figures of a position (value, unrealised %). */
 export function positionFigures(rec) {
   const pos = rec?.details?.position || {};
@@ -179,6 +194,11 @@ export function positionFigures(rec) {
   const value = Number.isFinite(pos.valorisation) ? pos.valorisation : null;
   const pv = Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
   return { value: value === null ? "—" : eur(value, 0), pv: pct(pv), tone: toneOf(pv) };
+}
+
+/** Same figures for a raw snapshot row (account never analysed). */
+export function snapshotRowFigures(row) {
+  return positionFigures({ details: { position: { ...row, valorisation: row?.valeur_actuelle ?? row?.valorisation } } });
 }
 
 /** Four KPIs of the line detail header. */

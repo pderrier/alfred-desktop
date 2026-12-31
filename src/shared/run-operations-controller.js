@@ -47,6 +47,8 @@ const ERROR_HINTS = {
   finary_network_unreachable:
     "Alfred n'arrive pas à joindre les serveurs Finary — vérifie ta connexion internet (ou un VPN/pare-feu), puis réessaie",
   finary_snapshot_empty: "Finary returned no positions — session may be stale, reconnect Finary",
+  finary_snapshot_outdated:
+    "les données Finary en mémoire viennent d'une ancienne version, avec des montants peut-être non convertis en euros — reconnecte Finary, puis relance l'analyse",
   no_positions_for_account: "no positions found for the selected account — verify account name"
 };
 
@@ -57,6 +59,7 @@ const CRITICAL_ERRORS = new Set([
   "chatgpt_usage_limit",
   "codex_usage_limit",
   "finary_snapshot_empty",
+  "finary_snapshot_outdated",
   "finary_credentials_missing"
 ]);
 

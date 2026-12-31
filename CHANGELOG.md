@@ -4,30 +4,19 @@
 
 **Required update.** Correct euro amounts for foreign-currency shares and cash, a synthesis written like a letter from your adviser, and an Alfred who can answer from your portfolio.
 
-### Lighter analyses
-
-- **A line that barely moved keeps its analysis.** When a full analysis is less than 15 days old, the price moved by less than 3 %, and neither your quantity, your notes nor your strategy changed, Alfred only reads the new articles about the line. If nothing in them matters, the analysis is kept; at the slightest doubt, the line is analysed in full. If no article was found, he searches the web first.
-- **You can see it on the line.** The detail shows « Analyse complète du … · vérifiée le … » and why the analysis was kept. The progress counter shows the checked lines apart.
-- **You stay in control.** « Demander une analyse complète » in the detail of a line applies to the next run, and a box in the launch window redoes every line.
-- **Fewer tokens for each line analysed.** Alfred receives the data of the lines at once, without the general-purpose tools and instructions he never used. The gain depends on the run.
-- **« Mise à jour, sans nouvelle suggestion de watchlist »** replaces « Refresh + synthesis only ». It now follows the same rules as a normal analysis.
-
 ### Fixed
 
-- **Key levels are prices again.** The « niveau clé » of the synthesis could show the value of your whole line instead of a share price. A level that is not a price is no longer shown.
-- **No figure borrowed from another line.** Alfred refuses an analysis that quotes the price or purchase price of another line.
-- **Sold lines are not analysed any more.** A line Finary reports with 0 shares stays in your account but is no longer analysed or counted. An unknown quantity is no longer read as 0.
-- **Fewer lines analysed twice.** Invisible characters in some articles made Alfred redo a correct analysis.
 - **Your totals can change, often downwards.** Some shares and cash held in a foreign currency were counted as if their amounts were already in euros: 1,000 yen counted as 1,000 €. Alfred now uses the euro amounts Finary provides. **Your holdings have not moved**: only the way they were counted was wrong. The new totals appear as soon as Alfred starts.
-- **Run a new analysis.** Advice already written for these accounts was based on the wrong amounts and is not rewritten. Launch a new analysis to get advice based on the right ones.
+- **Run a new analysis.** Advice already written for these accounts was based on the wrong amounts and is not rewritten. Launch a new analysis: the first one after this update redoes every line in full.
+- **Key levels are prices again.** The « niveau clé » of the synthesis could show the value of your whole line instead of a share price. A level that is not a price is no longer shown.
+- **Order prices are prices too.** The limit price of a proposed order could be another amount of its explanation, such as the sum to bring in. Orders already saved are shown with the right price when the explanation gives it.
+- **No figure borrowed from another line.** Alfred refuses an analysis that quotes the price or purchase price of another line.
+- **Sold lines are gone from the results.** A line Finary reports with 0 shares is no longer analysed, counted or listed. Its history is kept. An unknown quantity is no longer read as 0.
+- **Fewer lines analysed twice.** Invisible characters in some articles made Alfred redo a correct analysis.
 - **One line per share in each account.** When Finary lists the same share twice in an account, Alfred now shows a single line.
 - **No invented gain.** When the purchase price of a line is unknown, its gain shows « — » instead of being calculated as if the shares had been free.
 - **Buys and sells on the right line.** An operation on another company whose name contained the line's ticker could appear in its history, and dividends, taxes and fees could be read as sales or purchases.
 - **Overall wealth is known to the synthesis again.** The totals of your other accounts were read as 0. Loans are now counted as debts.
-
-### New
-
-- **« Écart de cours à vérifier ».** When Finary's price for a share is far from the market price, the line says so and gives both prices in euros. Its value still comes from Finary.
 
 ### The plan synthesis
 
@@ -43,9 +32,22 @@
 - **A discussion no longer stays stuck.** If no answer comes within three minutes, Alfred says so and you can send your message again.
 - **Earlier notes saved on a portfolio's global summary are no longer used.** They were stored together for all accounts, so Alfred cannot tell which account they were about. Tell him again from the summary of the account concerned. Notes on individual lines are kept.
 
+### Lighter analyses
+
+- **A line that barely moved keeps its analysis.** From your second analysis on, Alfred only reads the new articles about a line when its full analysis is less than 15 days old, the price moved by less than 3 %, no expected date (results, publication) has passed, and neither your quantity, your notes nor your strategy changed. If anything in the news matters, or at the slightest doubt, the line is analysed in full. If no article was found, he searches the web first. Your cash and the weight of the line are weighed again in the synthesis, not in the kept analysis.
+- **You can see it on the line.** The detail shows « Analyse complète du … · vérifiée le … » and why the analysis was kept. The progress counter shows the checked lines apart.
+- **You stay in control.** « Demander une analyse complète » in the detail of a line applies to the next run, and a box in the launch window redoes every line.
+- **Fewer tokens for each line analysed.** Alfred receives the data of the lines at once, without the general-purpose tools and instructions he never used. The gain depends on the run.
+- **« Mise à jour, sans nouvelle suggestion de watchlist »** replaces « Refresh + synthesis only ». It now follows the same rules as a normal analysis. It still redoes every line that needs it, so it is not always fast.
+
+### New
+
+- **« Écart de cours à vérifier ».** When Finary's price for a share is far from the market price, the line says so and gives both prices in euros. Its value still comes from Finary.
+
 ### Analysis view
 
 - **Clearer activity.** « Alfred appelle l'outil… » is replaced by what he is doing (« vérifie qu'aucune ligne ne manque », « retient ce qu'il a appris »).
+- **Readable in the light theme.** The box where you write to Alfred was dark grey on dark grey.
 
 ## v0.5.3
 

@@ -2,7 +2,9 @@
 // run-driven workspace mode (live-run-model.js, pure).
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
+  TOOL_LABELS,
   describeActivity,
   activityAgeLabel,
   isActivityQuiet,
@@ -16,9 +18,26 @@ test("codex step labels read in French with their kind", () => {
   assert.deepEqual(describeActivity("analyzing data…"), { kind: "think", text: "analyse les données" });
   assert.deepEqual(describeActivity("writing recommendation..."), { kind: "write", text: "rédige la recommandation" });
   assert.deepEqual(describeActivity("refining analysis (step 4)…"), { kind: "think", text: "affine l'analyse (étape 4)" });
-  assert.deepEqual(describeActivity("calling get_line_data…"), { kind: "tool", text: "appelle l'outil get_line_data" });
+  assert.deepEqual(describeActivity("calling get_line_data…"), { kind: "tool", text: "charge les données de la ligne" });
   assert.deepEqual(describeActivity("searching: LVMH guidance 2027…"), { kind: "search", text: "recherche web : « LVMH guidance 2027 »" });
   assert.deepEqual(describeActivity("web search (2)…"), { kind: "search", text: "recherche web n° 2" });
+});
+
+test("a tool name never reaches the user, from either engine", () => {
+  assert.equal(describeActivity("calling ban_deep_news…").text, "écarte une actualité hors sujet");
+  assert.equal(describeActivity("tool:validate_synthesis").text, "vérifie la synthèse", "native engine label");
+  for (const label of ["calling tool…", "calling some_new_tool…", "tool:some_new_tool"]) {
+    assert.deepEqual(describeActivity(label), { kind: "tool", text: "poursuit son travail" });
+  }
+});
+
+test("every Alfred tool has a French label", () => {
+  const source = readFileSync(new URL("../src-tauri/src/mcp_server.rs", import.meta.url), "utf8");
+  const start = source.indexOf("fn tool_definitions()");
+  const block = source.slice(start, source.indexOf("\n}\n", start));
+  const tools = [...block.matchAll(/"name": "(\w+)"/g)].map((m) => m[1]);
+  assert.ok(tools.length >= 10, `tool_definitions() not found (${tools.length} tools)`);
+  assert.deepEqual(tools.filter((tool) => !TOOL_LABELS[tool]), []);
 });
 
 test("native streaming labels: reasoning preview, byte counter, text tail", () => {

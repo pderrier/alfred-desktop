@@ -301,6 +301,26 @@ export const ACTIVITY_QUIET_MS = 45_000;
 const quote = (s) => `« ${s} »`;
 
 /**
+ * What each Alfred tool does, in the user's words. A tool name never reaches
+ * the screen; every tool of `tool_definitions()` (mcp_server.rs) has an entry
+ * (pinned by test/live-activity.test.js).
+ */
+export const TOOL_LABELS = {
+  get_run_context: "consulte le portefeuille",
+  get_line_data: "charge les données de la ligne",
+  get_line_dossier: "relit le dossier de la ligne",
+  validate_recommendation: "vérifie la recommandation",
+  validate_synthesis: "vérifie la synthèse",
+  check_coverage: "vérifie que chaque ligne est couverte",
+  finalize_report: "enregistre le rapport",
+  persist_extracted_fundamentals: "met en mémoire les fondamentaux",
+  persist_shared_insights: "met en mémoire les enseignements",
+  persist_deep_news: "met en mémoire une actualité",
+  ban_deep_news: "écarte une actualité hors sujet",
+};
+const UNKNOWN_TOOL_LABEL = "poursuit son travail";
+
+/**
  * Backend progress labels (codex and native LLM clients, MCP tools) → the
  * live view's French wording, with a kind for the icon/tone:
  * `step` (a pipeline step), `think` (reasoning), `search` (web search),
@@ -319,7 +339,7 @@ export function describeActivity(label) {
   if ((m = s.match(/^writing \(([\d.]+)kB\)$/))) return { kind: "write", text: `rédige sa réponse (${m[1].replace(".", ",")} ko)` };
   if ((m = s.match(/^searching:\s*(.+)$/))) return { kind: "search", text: `recherche web : ${quote(m[1])}` };
   if ((m = s.match(/^web search \((\d+)\)$/))) return { kind: "search", text: `recherche web n° ${m[1]}` };
-  if ((m = s.match(/^calling (.+)$/))) return { kind: "tool", text: `appelle l'outil ${m[1]}` };
+  if ((m = s.match(/^(?:calling |tool:)(.+)$/))) return { kind: "tool", text: TOOL_LABELS[m[1].trim()] || UNKNOWN_TOOL_LABEL };
   if ((m = s.match(/^refining analysis \(step (\d+)\)$/))) return { kind: "think", text: `affine l'analyse (étape ${m[1]})` };
   if ((m = s.match(/^round (\d+)$/))) return { kind: "step", text: `échange n° ${m[1]} avec le modèle` };
   if ((m = s.match(/^retry (\d+)\/(\d+)$/))) return { kind: "retry", text: `nouvelle tentative ${m[1]}/${m[2]}` };

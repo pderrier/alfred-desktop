@@ -4,8 +4,20 @@
 
 **Required update.** Correct euro amounts for foreign-currency shares and cash, a synthesis written like a letter from your adviser, and an Alfred who can answer from your portfolio.
 
+### Lighter analyses
+
+- **A line that barely moved keeps its analysis.** When a full analysis is less than 15 days old, the price moved by less than 3 %, and neither your quantity, your notes nor your strategy changed, Alfred only reads the new articles about the line. If nothing in them matters, the analysis is kept; at the slightest doubt, the line is analysed in full. If no article was found, he searches the web first.
+- **You can see it on the line.** The detail shows « Analyse complète du … · vérifiée le … » and why the analysis was kept. The progress counter shows the checked lines apart.
+- **You stay in control.** « Demander une analyse complète » in the detail of a line applies to the next run, and a box in the launch window redoes every line.
+- **Fewer tokens for each line analysed.** Alfred receives the data of the lines at once, without the general-purpose tools and instructions he never used. The gain depends on the run.
+- **« Mise à jour, sans nouvelle suggestion de watchlist »** replaces « Refresh + synthesis only ». It now follows the same rules as a normal analysis.
+
 ### Fixed
 
+- **Key levels are prices again.** The « niveau clé » of the synthesis could show the value of your whole line instead of a share price. A level that is not a price is no longer shown.
+- **No figure borrowed from another line.** Alfred refuses an analysis that quotes the price or purchase price of another line.
+- **Sold lines are not analysed any more.** A line Finary reports with 0 shares stays in your account but is no longer analysed or counted. An unknown quantity is no longer read as 0.
+- **Fewer lines analysed twice.** Invisible characters in some articles made Alfred redo a correct analysis.
 - **Your totals can change, often downwards.** Some shares and cash held in a foreign currency were counted as if their amounts were already in euros: 1,000 yen counted as 1,000 €. Alfred now uses the euro amounts Finary provides. **Your holdings have not moved**: only the way they were counted was wrong. The new totals appear as soon as Alfred starts.
 - **Run a new analysis.** Advice already written for these accounts was based on the wrong amounts and is not rewritten. Launch a new analysis to get advice based on the right ones.
 - **One line per share in each account.** When Finary lists the same share twice in an account, Alfred now shows a single line.

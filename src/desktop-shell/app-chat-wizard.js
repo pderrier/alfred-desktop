@@ -9,7 +9,7 @@
  * Usage:
  *   const result = await openChatWizard({
  *     title: "Configuration d'Alfred",
- *     systemContext: "Tu es Alfred…",
+ *     chatScope: { kind: "topic", topic: "…" },
  *     initialMessage: "Bienvenue…",
  *     returnHistoryOnClose: true,
  *   });
@@ -19,17 +19,26 @@ import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import { CASH_NONE, CASH_WIZARD_COPY } from "/desktop-shell/cash-account-links.js";
 import { debugLog as jsLog } from "/desktop-shell/debug-log.js";
 
+/** Shown when the model answered nothing. */
+export const CHAT_NO_ANSWER = "Je n'ai pas de réponse à te donner cette fois. Peux-tu reformuler ?";
+
+/** A failed message, said plainly (never presented as an answer). */
+export function chatErrorText(err) {
+  return `Je n'ai pas pu te répondre : ${err?.message || err}. Tu peux renvoyer ton message.`;
+}
+
 /**
  * @param {Object} config
  * @param {string} config.title — Modal title
- * @param {string} config.systemContext — System prompt for the LLM
+ * @param {{kind: string, runId?: string, ticker?: string, topic?: string}} config.chatScope — where the
+ *   discussion takes place; Rust builds what Alfred knows from it (chat_context.rs)
  * @param {string} config.initialMessage — First assistant message shown to user
  * @param {Function} [config.extractResult] — (history) => any — parse the final answer from conversation
  * @param {boolean} [config.returnHistoryOnClose] — if true, return history array even on cancel/close (for post-chat LLM synthesis)
  * @returns {Promise<any|null>} — resolves with result on confirm, null on cancel (or history if returnHistoryOnClose)
  */
 export function openChatWizard(config) {
-  const { title, systemContext, initialMessage, extractResult, returnHistoryOnClose, onDone, discussionScope, discussionMetadata } = config;
+  const { title, chatScope, initialMessage, extractResult, returnHistoryOnClose, onDone } = config;
 
   return new Promise((resolve) => {
     // ── State ───────────────────────────────────────────────
@@ -58,16 +67,16 @@ export function openChatWizard(config) {
       <div class="modal-card" style="width:min(40rem,calc(100vw - 2rem));max-height:min(80vh,48rem);display:flex;flex-direction:column;padding:0">
         <div style="display:flex;align-items:center;justify-content:space-between;padding:1rem 1.2rem 0.6rem;border-bottom:1px solid rgba(73,100,126,0.3)">
           <h3 style="margin:0;font-size:1rem;color:var(--sea-text,#e0e8f0)">${escapeHtml(title)}</h3>
-          <button class="cw-close-btn" style="background:none;border:none;color:var(--sea-muted,#8a9bb0);font-size:1.2rem;cursor:pointer;padding:0.2rem 0.4rem" title="Close">&times;</button>
+          <button class="cw-close-btn" style="background:none;border:none;color:var(--sea-muted,#8a9bb0);font-size:1.2rem;cursor:pointer;padding:0.2rem 0.4rem" title="Fermer">&times;</button>
         </div>
         <div class="cw-messages" style="flex:1;overflow-y:auto;padding:1rem 1.2rem;display:flex;flex-direction:column;gap:0.6rem;min-height:12rem"></div>
         <div style="display:flex;gap:0.5rem;padding:0.8rem 1.2rem;border-top:1px solid rgba(73,100,126,0.3);align-items:flex-end">
-          <textarea class="cw-input" rows="2" placeholder="Type your reply..." style="flex:1;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:none;font-family:inherit"></textarea>
-          <button class="cw-send-btn cmd-btn" style="white-space:nowrap;padding:0.5rem 1rem">Send</button>
+          <textarea class="cw-input" rows="2" placeholder="Écris à Alfred…" style="flex:1;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:none;font-family:inherit"></textarea>
+          <button class="cw-send-btn cmd-btn" style="white-space:nowrap;padding:0.5rem 1rem">Envoyer</button>
         </div>
         <div class="cw-actions" style="display:none;padding:0 1.2rem 1rem;gap:0.5rem;justify-content:flex-end">
-          <button class="cw-confirm-btn cmd-btn">Confirm</button>
-          <button class="cw-reject-btn cmd-btn ghost-btn">Reject</button>
+          <button class="cw-confirm-btn cmd-btn">Confirmer</button>
+          <button class="cw-reject-btn cmd-btn ghost-btn">Refuser</button>
         </div>
       </div>
     `;
@@ -157,7 +166,7 @@ export function openChatWizard(config) {
       if (!actionsDiv.querySelector(".cw-done-btn")) {
         const doneBtn = document.createElement("button");
         doneBtn.className = "cw-done-btn cmd-btn";
-        doneBtn.textContent = "Done \u2014 save insights";
+        doneBtn.textContent = onDone ? "Terminer et enregistrer" : "Terminer";
         doneBtn.addEventListener("click", async (e) => {
           e.stopPropagation();
           jsLog(`chat-wizard: Done button clicked, history.length=${history.length} onDone=${!!onDone}`);
@@ -184,7 +193,7 @@ export function openChatWizard(config) {
     function setInputEnabled(enabled) {
       inputEl.disabled = !enabled;
       sendBtn.disabled = !enabled;
-      sendBtn.textContent = enabled ? "Send" : "...";
+      sendBtn.textContent = enabled ? "Envoyer" : "…";
     }
 
     async function sendMessage() {
@@ -203,16 +212,16 @@ export function openChatWizard(config) {
       // Call backend
       try {
         const tauriInvoke = window?.__TAURI__?.core?.invoke;
-        if (!tauriInvoke) throw new Error("Tauri not available");
+        if (!tauriInvoke) throw new Error("application indisponible");
 
         const result = await tauriInvoke("chat_wizard_send_local", {
-          context: systemContext,
+          scope: chatScope,
           history: history.slice(0, -1), // all prior messages (the latest user msg is passed separately)
           userMessage: text,
         });
 
         removeTypingIndicator();
-        const response = result?.response || "(no response)";
+        const response = result?.response || CHAT_NO_ANSWER;
         addBubble("assistant", response);
         history.push({ role: "assistant", content: response });
 
@@ -227,7 +236,7 @@ export function openChatWizard(config) {
         }
       } catch (err) {
         removeTypingIndicator();
-        addBubble("assistant", `Error: ${err?.message || err}`);
+        addBubble("assistant", chatErrorText(err));
       }
 
       sending = false;

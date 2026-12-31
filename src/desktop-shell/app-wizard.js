@@ -497,14 +497,16 @@ ${insight}` : insight;
               if (format === "unknown") {
                 // Unknown format — free-text help is the right tool. Keep
                 // the chat wizard for this narrow case.
-                setWizardStatus("Waiting for CSV format identification...", "status-loading");
+                setWizardStatus("Identification du format du CSV…", "status-loading");
                 const headerList = (preview.headers || []).map((h, i) => `  [${i}] ${h}`).join("\n");
+                const sampleRows = (preview.sample_rows || []).slice(0, 3).map((row, i) => `  Ligne ${i + 1} : ${row.join(" | ")}`).join("\n");
                 const chatResult = await openChatWizard({
-                  title: "Identify CSV Format",
-                  systemContext: `You are helping the user import a CSV file into their portfolio tracker. The format could not be automatically detected. Here are the headers and first rows:\n\nHeaders:\n${headerList}\n\nSample data:\n${(preview.sample_rows || []).slice(0, 3).map((row, i) => "  Row " + (i + 1) + ": " + row.join(" | ")).join("\n")}\n\nHelp the user understand what format this is. If they confirm, the import will proceed.`,
-                  initialMessage: `I could not automatically detect the format of your CSV. Here are the columns I found:\n\n${headerList}\n\nDoes this look like a **position snapshot** (current holdings) or a **transaction history** (buy/sell orders)?`,
-                  discussionScope: "wizard:csv_confirmation",
-                  discussionMetadata: { format, account },
+                  title: "Identifier le format du CSV",
+                  chatScope: {
+                    kind: "topic",
+                    topic: `Il importe un fichier CSV dans son portefeuille et le format n'a pas été reconnu automatiquement. Aide-le à dire ce que contient ce fichier (positions détenues ou historique d'ordres). S'il confirme, l'import continue.\n\nColonnes :\n${headerList}\n\nPremières lignes :\n${sampleRows}`,
+                  },
+                  initialMessage: `Je n'ai pas reconnu le format de ton CSV. Voici les colonnes que j'y trouve :\n\n${headerList}\n\nEst-ce la liste de tes positions actuelles, ou un historique d'achats et de ventes ?`,
                   extractResult: (history) => {
                     const lastUserMsg = [...history].reverse().find(m => m.role === "user");
                     const text = (lastUserMsg?.content || "").toLowerCase().trim();
@@ -513,13 +515,13 @@ ${insight}` : insight;
                   }
                 });
                 if (!chatResult || !chatResult.confirmed) {
-                  setWizardStatus("CSV import cancelled.", "status-idle");
+                  setWizardStatus("Import annulé.", "status-idle");
                   return;
                 }
-                setWizardStatus("CSV confirmed. Starting analysis...", "status-success");
+                setWizardStatus("CSV confirmé, l'analyse démarre…", "status-success");
               } else {
                 // Known format — open the structured confirm modal.
-                setWizardStatus("Waiting for CSV confirmation...", "status-loading");
+                setWizardStatus("En attente de ta confirmation du CSV…", "status-loading");
                 const modalResult = await openCsvConfirmModal({
                   previewPayload: preview,
                   account: account || "",

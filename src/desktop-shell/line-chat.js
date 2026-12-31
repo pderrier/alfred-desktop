@@ -1,55 +1,78 @@
 /**
- * Line chat — « En discuter » on a position or an action, the conversation
- * summary, and the « Enregistrer dans la mémoire » panel. Moved from the
- * former line modal (app-line-modal.js) in v0.5.0.
+ * Discussions with Alfred — « En discuter » on a line, on the plan synthesis
+ * or on the home summary: the chat, what is kept of it, and the « Enregistrer
+ * dans la mémoire » panel.
+ *
+ * The UI only says where the discussion takes place (`chatScope`: kind,
+ * runId, ticker, topic). Rust assembles the facts (chat_context.rs), reads
+ * what the user said out of the discussion (chat_wizard.rs) and stores it
+ * where no analysis overwrites it (user_memory.rs).
  */
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
 import { saveDiscussionThread } from "/desktop-shell/discussion-memory.js";
-import { buildPositionContext } from "/desktop-shell/line-detail-helpers.js";
 
 /**
- * Open the chat about one line; on close, offer to save what was learnt into
- * the line memory (and keep the thread under « Discussions »).
+ * Open a discussion; on « Terminer », keep the thread under « Discussions »
+ * and, when `memory` is given, offer to save what was said.
+ *
+ * @param {Object} config
+ * @param {string} config.title
+ * @param {{kind: string, runId?: string, ticker?: string, topic?: string}} config.chatScope
+ * @param {string} config.subject — what is discussed, for the summary (« Acme (ACME) »)
+ * @param {string} config.initialMessage
+ * @param {{scope: string, title: string, metadata?: object}} config.thread
+ * @param {{label: string, currentNote?: string, themes?: {name: string, checked: boolean}[]}} [config.memory]
  */
+export async function openDiscussion({ title, chatScope, subject, initialMessage, thread, memory }) {
+  let doneHandled = false;
+  await openChatWizard({
+    title,
+    chatScope,
+    initialMessage,
+    returnHistoryOnClose: true,
+    onDone: async (history) => {
+      doneHandled = true;
+      const kept = history.some((m) => m.role === "user") ? await summarizeDiscussion(subject, history) : null;
+      if (kept?.reasoning || kept?.note) {
+        saveDiscussionThread({ ...thread, summary: kept.reasoning || "", note: kept.note || "" });
+      }
+      if (memory) showSaveToMemoryPanel(chatScope, memory, kept);
+    },
+  });
+  if (!doneHandled && memory) showSaveToMemoryPanel(chatScope, memory, null);
+}
+
+/** « En discuter » on one line. */
 export async function openLineDiscussion(rec) {
   if (!rec) return;
   const ticker = rec.ticker || "N/A";
   const name = rec.name || "";
   const label = name ? `${name} (${ticker})` : ticker;
-  let doneHandled = false;
-  await openChatWizard({
+  const known = Array.isArray(rec.lineMemory?.news_themes) ? rec.lineMemory.news_themes : [];
+  const badges = Array.isArray(rec.details?.analysis?.badges_keywords) ? rec.details.analysis.badges_keywords : [];
+  await openDiscussion({
     title: `En discuter — ${ticker}`,
-    systemContext: buildPositionContext(rec),
-    initialMessage: `Je peux répondre à tes questions sur ${label}. La recommandation actuelle est ${rec.signal || "N/A"} (${rec.conviction || "N/A"}). Que veux-tu savoir ?`,
-    discussionScope: `line:${ticker}`,
-    discussionMetadata: { ticker, name },
-    returnHistoryOnClose: true,
-    onDone: async (history) => {
-      doneHandled = true;
-      const hadConversation = history.some((m) => m.role === "user");
-      const prefill = hadConversation ? await synthesizeChatForMemoryWithUI(ticker, name, history) : null;
-      if (prefill?.keyReasoning || prefill?.userNote) {
-        saveDiscussionThread({
-          scope: `line:${ticker}`,
-          title: `Ligne ${ticker}`,
-          summary: prefill?.keyReasoning || "",
-          note: prefill?.userNote || "",
-          metadata: { ticker, name },
-        });
-      }
-      showSaveToMemoryPanel(rec, prefill);
+    chatScope: { kind: "line", runId: rec.runId, ticker },
+    subject: label,
+    initialMessage: `Parlons de ${label}. Aujourd'hui, je te recommande : ${rec.signal || "aucun signal"} (conviction ${rec.conviction || "non précisée"}). Qu'est-ce que tu veux creuser ?`,
+    thread: { scope: `line:${ticker}`, title: `Ligne ${ticker}`, metadata: { ticker, name } },
+    memory: {
+      label: ticker,
+      currentNote: rec.lineMemory?.user_note || "",
+      themes: [...new Set([...known, ...badges])].filter(Boolean).map((theme) => ({ name: theme, checked: known.includes(theme) })),
     },
   });
-  if (!doneHandled) showSaveToMemoryPanel(rec, null);
 }
 
-// ── LLM chat synthesis for save pre-fill ────────────────────────
-
 /**
- * Synthesize with a visible loading overlay so the user knows something is happening.
+ * What the user said and what was concluded, read from the discussion by
+ * Rust. `null` when it could not be done: the panel then opens empty.
+ * @returns {Promise<{reasoning: string, note: string}|null>}
  */
-export async function synthesizeChatForMemoryWithUI(ticker, name, chatHistory) {
+async function summarizeDiscussion(subject, history) {
+  const invoke = window?.__TAURI__?.core?.invoke;
+  if (!invoke) return null;
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   overlay.style.zIndex = "10001";
@@ -61,124 +84,58 @@ export async function synthesizeChatForMemoryWithUI(ticker, name, chatHistory) {
   `;
   document.body.appendChild(overlay);
   try {
-    const result = await synthesizeChatForMemory(ticker, name, chatHistory);
-    return result;
+    return await invoke("summarize_discussion_local", { subject, history });
+  } catch (err) {
+    console.error("summarize_discussion_failed", err);
+    return null;
   } finally {
     overlay.remove();
   }
 }
 
-/**
- * Synthesize a chat conversation into memory_narrative + user_note via LLM.
- * Returns { keyReasoning, userNote } or null on failure.
- */
-export async function synthesizeChatForMemory(ticker, name, chatHistory) {
-  if (!Array.isArray(chatHistory)) return null;
-  const userMessages = chatHistory.filter((m) => m.role === "user");
-  if (userMessages.length === 0) return null;
+// ── « Enregistrer dans la mémoire » ─────────────────────────────
 
-  const formatted = chatHistory
-    .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-    .join("\n\n");
-
-  const prompt = `Given this conversation about ${ticker}${name ? ` (${name})` : ""}, extract:
-1. KEY_REASONING: The main analytical insight or thesis update (1-3 sentences)
-2. USER_NOTE: Any personal observation or decision the user expressed (1-2 sentences, or empty if none)
-
-Conversation:
-${formatted}
-
-Respond exactly as:
-KEY_REASONING: ...
-USER_NOTE: ...`;
-
-  try {
-    const invoke = window?.__TAURI__?.core?.invoke;
-    if (!invoke) return null;
-    const result = await invoke("chat_wizard_send_local", {
-      context: "You extract structured insights from portfolio analysis conversations. Be concise and faithful to what was discussed.",
-      history: [],
-      userMessage: prompt,
-    });
-    const response = result?.response || "";
-    const krMatch = response.match(/KEY_REASONING:\s*([\s\S]*?)(?=\nUSER_NOTE:|$)/);
-    const unMatch = response.match(/USER_NOTE:\s*([\s\S]*?)$/);
-    const keyReasoning = krMatch?.[1]?.trim() || "";
-    const userNote = unMatch?.[1]?.trim() || "";
-    return {
-      keyReasoning: keyReasoning && keyReasoning.toLowerCase() !== "empty" ? keyReasoning : "",
-      userNote: userNote && userNote.toLowerCase() !== "empty" ? userNote : "",
-    };
-  } catch (err) {
-    console.error("chat_synthesis_failed", err);
-    return null;
-  }
-}
-
-// ── Save to Memory panel ────────────────────────────────────────
+const FIELD_STYLE = "width:100%;background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:vertical;font-family:inherit";
+const LABEL_STYLE = "display:block;font-size:0.8rem;color:var(--sea-muted,#8a9bb0);margin-bottom:0.3rem";
 
 /**
- * Show an inline overlay panel where the user can persist insights
- * from a chat drill-down back into line-memory.json.
- * Fields: memory_narrative (textarea), user_note (textarea), news_themes (checkboxes).
- *
- * @param {Object} rec — the recommendation / position record
- * @param {Object} [prefill] — optional LLM-generated pre-fill values
- * @param {string} [prefill.keyReasoning] — suggested memory narrative text
- * @param {string} [prefill.userNote] — suggested personal note text
+ * Let the user keep what matters of a discussion: his own note, the
+ * conclusion, and (line only) the news themes to follow.
+ * @param {object} scope — the discussion's `chatScope`
+ * @param {object} memory — see `openDiscussion`
+ * @param {{reasoning: string, note: string}|null} kept — pre-fill
  */
-export function showSaveToMemoryPanel(rec, prefill) {
-  if (!rec) return;
-  const ticker = rec.ticker || "";
-  const memory = rec.lineMemory || {};
-  const existingReasoning = memory.memory_narrative || "";
-  const existingThemes = Array.isArray(memory.news_themes) ? memory.news_themes : [];
-  // Merge existing reasoning with prefill if both present
-  const prefillReasoning = prefill?.keyReasoning || "";
-  const mergedReasoning = existingReasoning && prefillReasoning
-    ? `${existingReasoning}\n---\n${prefillReasoning}`
-    : prefillReasoning || existingReasoning;
-  const mergedNote = prefill?.userNote || "";
-  // Merge run badges with existing themes for checkbox list
-  const analysis = rec.details?.analysis || {};
-  const runBadges = Array.isArray(analysis.badges_keywords) ? analysis.badges_keywords : [];
-  const allThemes = [...new Set([...existingThemes, ...runBadges])].filter(Boolean);
-
-  // Build overlay
+function showSaveToMemoryPanel(scope, memory, kept) {
+  const themes = memory.themes || [];
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   overlay.style.zIndex = "10001"; // above chat wizard
 
-  const themesHtml = allThemes.length > 0
-    ? allThemes.map((t) => {
-        const checked = existingThemes.includes(t) ? "checked" : "";
-        const id = `stm-theme-${t.replace(/\W/g, "_")}`;
-        return `<label class="stm-theme-label" for="${id}">
-          <input type="checkbox" id="${id}" value="${escapeHtml(t)}" ${checked} class="stm-theme-cb" />
-          ${escapeHtml(t)}
-        </label>`;
-      }).join("")
-    : `<span class="stm-empty-hint">Aucun thème.</span>`;
+  const themesHtml = themes.length === 0 ? "" : `
+        <div>
+          <label style="${LABEL_STYLE}">Thèmes d'actualité</label>
+          <div class="stm-themes-grid" style="display:flex;flex-wrap:wrap;gap:0.4rem 0.8rem">${themes.map((theme) => `<label class="stm-theme-label">
+          <input type="checkbox" value="${escapeHtml(theme.name)}" ${theme.checked ? "checked" : ""} class="stm-theme-cb" />
+          ${escapeHtml(theme.name)}
+        </label>`).join("")}</div>
+        </div>`;
 
   overlay.innerHTML = `
     <div class="modal-card" style="width:min(36rem,calc(100vw - 2rem));max-height:min(70vh,42rem);display:flex;flex-direction:column;padding:0">
       <div style="display:flex;align-items:center;justify-content:space-between;padding:1rem 1.2rem 0.6rem;border-bottom:1px solid var(--line)">
-        <h3 style="margin:0;font-size:1rem;color:var(--sea-text,#e0e8f0)">Enregistrer dans la mémoire \u2014 ${escapeHtml(ticker)}</h3>
+        <h3 style="margin:0;font-size:1rem;color:var(--sea-text,#e0e8f0)">Enregistrer dans la mémoire \u2014 ${escapeHtml(memory.label)}</h3>
         <button class="stm-cancel-btn" style="background:none;border:none;color:var(--sea-muted,#8a9bb0);font-size:1.2rem;cursor:pointer;padding:0.2rem 0.4rem" title="Annuler">&times;</button>
       </div>
       <div style="flex:1;overflow-y:auto;padding:1rem 1.2rem;display:flex;flex-direction:column;gap:1rem">
         <div>
-          <label style="display:block;font-size:0.8rem;color:var(--sea-muted,#8a9bb0);margin-bottom:0.3rem">Mémoire de la ligne</label>
-          <textarea class="stm-key-reasoning" rows="4" style="width:100%;background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:vertical;font-family:inherit">${escapeHtml(mergedReasoning)}</textarea>
+          <label style="${LABEL_STYLE}">Ta note : ce que tu penses, veux ou as décidé</label>
+          <textarea class="stm-user-note" rows="3" placeholder="Alfred en tiendra compte à chaque analyse\u2026" style="${FIELD_STYLE}">${escapeHtml(kept?.note || "")}</textarea>
+          ${memory.currentNote ? `<p style="margin:0.3rem 0 0;font-size:0.75rem;color:var(--sea-muted,#8a9bb0)">Note actuelle : ${escapeHtml(memory.currentNote)}</p>` : ""}
         </div>
         <div>
-          <label style="display:block;font-size:0.8rem;color:var(--sea-muted,#8a9bb0);margin-bottom:0.3rem">Note personnelle</label>
-          <textarea class="stm-user-note" rows="3" placeholder="Ta note sur cette ligne\u2026" style="width:100%;background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:vertical;font-family:inherit">${escapeHtml(mergedNote)}</textarea>
-        </div>
-        <div>
-          <label style="display:block;font-size:0.8rem;color:var(--sea-muted,#8a9bb0);margin-bottom:0.3rem">Thèmes d'actualité</label>
-          <div class="stm-themes-grid" style="display:flex;flex-wrap:wrap;gap:0.4rem 0.8rem">${themesHtml}</div>
-        </div>
+          <label style="${LABEL_STYLE}">Conclusion de la discussion</label>
+          <textarea class="stm-reasoning" rows="4" style="${FIELD_STYLE}">${escapeHtml(kept?.reasoning || "")}</textarea>
+        </div>${themesHtml}
       </div>
       <div style="display:flex;gap:0.5rem;padding:0.8rem 1.2rem;border-top:1px solid var(--line);justify-content:flex-end">
         <button class="stm-cancel-btn ghost-btn" type="button">Annuler</button>
@@ -190,14 +147,12 @@ export function showSaveToMemoryPanel(rec, prefill) {
   document.body.appendChild(overlay);
 
   const confirmBtn = overlay.querySelector(".stm-confirm-btn");
-  const cancelBtns = overlay.querySelectorAll(".stm-cancel-btn");
-  const reasoningEl = overlay.querySelector(".stm-key-reasoning");
+  const reasoningEl = overlay.querySelector(".stm-reasoning");
   const noteEl = overlay.querySelector(".stm-user-note");
 
   function close() { overlay.remove(); }
 
-  // Cancel: close without saving
-  for (const btn of cancelBtns) btn.addEventListener("click", close);
+  for (const btn of overlay.querySelectorAll(".stm-cancel-btn")) btn.addEventListener("click", close);
   // Only allow backdrop dismiss after a mousedown+mouseup cycle on the overlay itself
   // This prevents stale click events from prior overlays from closing this one
   let backdropMouseDown = false;
@@ -207,32 +162,22 @@ export function showSaveToMemoryPanel(rec, prefill) {
     backdropMouseDown = false;
   });
 
-  // Confirm: collect fields and call Tauri command
   confirmBtn.addEventListener("click", async () => {
-    const memoryNarrative = reasoningEl.value.trim() || null;
+    const reasoning = reasoningEl.value.trim() || null;
     const userNote = noteEl.value.trim() || null;
-    const checkedThemes = [...overlay.querySelectorAll(".stm-theme-cb:checked")]
-      .map((cb) => cb.value);
+    const checkedThemes = [...overlay.querySelectorAll(".stm-theme-cb:checked")].map((cb) => cb.value);
     const newsThemes = checkedThemes.length > 0 ? checkedThemes : null;
-
-    // Nothing to save
-    if (!memoryNarrative && !userNote && !newsThemes) {
+    if (!reasoning && !userNote && !newsThemes) {
       close();
       return;
     }
 
     confirmBtn.disabled = true;
     confirmBtn.textContent = "Enregistrement\u2026";
-
     try {
       const invoke = window?.__TAURI__?.core?.invoke;
-      if (!invoke) throw new Error("Tauri not available");
-      await invoke("update_line_memory_local", {
-        ticker,
-        memoryNarrative,
-        userNote,
-        newsThemes,
-      });
+      if (!invoke) throw new Error("tauri_unavailable");
+      await invoke("save_discussion_memory_local", { scope, reasoning, userNote, newsThemes });
       close();
     } catch (err) {
       confirmBtn.textContent = "Échec \u2014 réessayer";
@@ -241,6 +186,5 @@ export function showSaveToMemoryPanel(rec, prefill) {
     }
   });
 
-  // Focus the reasoning textarea
-  reasoningEl?.focus();
+  noteEl?.focus();
 }

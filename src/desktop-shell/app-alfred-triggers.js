@@ -23,7 +23,7 @@ import { buildRunStageContext } from "/desktop-shell/app-alfred-run-stage-contex
 
 // ── Onboarding chat wizard ─────────────────────────────────────
 
-const ONBOARDING_SYSTEM_CONTEXT = `Tu es Alfred, l'assistant intelligent de gestion de portefeuille. L'utilisateur vient de lancer l'application pour la première fois et n'a pas encore configuré son compte.
+const ONBOARDING_TOPIC = `L'utilisateur vient de lancer l'application pour la première fois et n'a pas encore configuré son compte.
 
 Guide-le à travers les 3 étapes de configuration, une à la fois. Sois accueillant, concis et utile.
 
@@ -50,16 +50,16 @@ Règles :
 - Sois encourageant et montre que la configuration est simple.
 - Ne demande PAS de données sensibles. La connexion Finary se fait via le navigateur, pas par token.`;
 
-const ONBOARDING_INITIAL_MESSAGE = `Bienvenue dans Alfred ! Je suis votre assistant de gestion de portefeuille.
+const ONBOARDING_INITIAL_MESSAGE = `Bienvenue dans Alfred ! Je suis ton conseiller pour ce portefeuille.
 
-Je vais vous guider à travers la configuration en 3 étapes rapides :
-1. Connecter votre portefeuille (Finary ou CSV)
-2. Choisir votre moteur d'analyse IA
-3. Lancer votre première analyse
+Je te guide dans la configuration, en 3 étapes rapides :
+1. Connecter ton portefeuille (Finary ou CSV)
+2. Choisir le moteur d'analyse
+3. Lancer ta première analyse
 
-Commençons ! Comment souhaitez-vous connecter votre portefeuille ?
-- **Finary** : synchronisation automatique de vos comptes
-- **CSV** : import manuel de vos positions`;
+Commençons ! Comment veux-tu connecter ton portefeuille ?
+- Finary : synchronisation automatique de tes comptes
+- CSV : import manuel de tes positions`;
 
 /**
  * Launch the onboarding chat wizard modal.
@@ -73,7 +73,7 @@ async function launchOnboardingWizard() {
 
   const history = await openChatWizard({
     title: "Configuration d'Alfred",
-    systemContext: ONBOARDING_SYSTEM_CONTEXT,
+    chatScope: { kind: "topic", topic: ONBOARDING_TOPIC },
     initialMessage: ONBOARDING_INITIAL_MESSAGE,
     returnHistoryOnClose: true,
   });
@@ -117,8 +117,8 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     label: "Bienvenue",
     contextBuilder: () => ({
       initialMessage:
-        "Bienvenue\u00a0! Je suis Alfred, votre assistant. " +
-        "Je vous signalerai les \u00e9l\u00e9ments importants.",
+        "Bienvenue\u00a0! Je suis Alfred, ton conseiller. " +
+        "Je te signalerai ce qui compte.",
       actions: [
         { label: "OK", dismiss: true }
       ]
@@ -133,23 +133,21 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 8,
     cooldown: 0,
     autoFireOn: "run-failed",
-    label: "Analysis Failed",
+    label: "Analyse interrompue",
     contextBuilder: (extra) => {
-      const errorMsg = extra?.message || extra?.error || "An unknown error occurred.";
-      const guidance =
-        "The analysis encountered an issue. Common causes: " +
-        "API key expired, network timeout, LLM rate limit.";
+      const errorMsg = extra?.message || extra?.error || "Cause inconnue.";
+      const guidance = "Causes fréquentes : connexion à OpenAI expirée, réseau coupé, limite d'utilisation atteinte.";
       return {
-        initialMessage: `The analysis didn\u2019t complete. ${errorMsg}\n\n${guidance}`,
+        initialMessage: `L'analyse ne s'est pas terminée. ${errorMsg}\n\n${guidance}`,
         actions: [
           {
-            label: "Retry Analysis",
+            label: "Relancer l'analyse",
             callback: () => {
               document.getElementById("cmd-run-analysis")?.click();
             }
           },
           {
-            label: "Check Settings",
+            label: "Voir les réglages",
             callback: () => {
               // Navigate to the settings tab
               const settingsLink = document.querySelector('[data-tab="settings"]');
@@ -158,16 +156,12 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
               }
             }
           },
-          { label: "Got it", dismiss: true }
+          { label: "Compris", dismiss: true }
         ],
-        systemContext:
-          "The user's portfolio analysis just failed with error: " + errorMsg +
-          ". Help them diagnose the issue and suggest next steps. Common causes " +
-          "include expired API keys, network timeouts, and LLM rate limits. " +
-          "Be concise and practical.",
-        chatMessage:
-          "The analysis encountered an error: " + errorMsg +
-          "\n\nLet me help you understand what happened and how to fix it."
+        chatTopic:
+          `L'analyse de son portefeuille vient d'échouer avec cette erreur : ${errorMsg}. ` +
+          `Aide-le à comprendre et dis-lui quoi faire. ${guidance}`,
+        chatMessage: `L'analyse ne s'est pas terminée : ${errorMsg}\n\nRegardons ensemble comment la relancer.`
       };
     },
     enabled: true
@@ -178,7 +172,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 5,
     cooldown: 0,
     autoFireOn: "run-completed",
-    label: "Analysis Complete",
+    label: "Analyse terminée",
     contextBuilder: async (extra) => {
       // Fetch stale positions and run diff from Tauri backend
       const invoke = window.__TAURI__?.core?.invoke;
@@ -201,10 +195,10 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
             signalChanges = s.signal_changes || 0;
             const parts = [];
             if (signalChanges > 0) {
-              parts.push(`${signalChanges} signal change${signalChanges !== 1 ? "s" : ""}`);
+              parts.push(`${signalChanges} signa${signalChanges > 1 ? "ux ont changé" : "l a changé"}`);
             }
             if (s.significant_moves > 0) {
-              parts.push(`${s.significant_moves} significant price move${s.significant_moves !== 1 ? "s" : ""}`);
+              parts.push(`${s.significant_moves} mouvement${s.significant_moves > 1 ? "s" : ""} de cours marquant${s.significant_moves > 1 ? "s" : ""}`);
             }
             diffSummaryText = parts.join(", ");
           }
@@ -220,23 +214,23 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
       }
       if (staleCount > 0) {
         highlights.push(
-          `${staleCount} position${staleCount !== 1 ? "s" : ""} need${staleCount === 1 ? "s" : ""} reanalysis`
+          `${staleCount} position${staleCount > 1 ? "s" : ""} à réanalyser`
         );
       }
 
-      let message = "Analysis complete!";
+      let message = "Ton analyse est prête.";
       if (highlights.length > 0) {
-        message += " " + highlights.join(". ") + ".";
+        message += " " + highlights.join(" · ") + ".";
       } else {
-        message += " Your portfolio has been updated.";
+        message += " Aucun signal n'a changé.";
       }
 
       return {
         initialMessage: message,
         actions: [
-          { label: "Talk to Alfred", chat: true },
+          { label: "En parler avec Alfred", chat: true },
           {
-            label: "View Details",
+            label: "Voir le détail",
             callback: () => {
               const diffSection = document.querySelector(".run-diff-section") ||
                                   document.getElementById("run-diff-container");
@@ -247,18 +241,12 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
           },
           { label: "OK", dismiss: true }
         ],
-        systemContext:
-          "The user just completed a portfolio analysis. " +
-          (signalChanges > 0
-            ? `There were ${signalChanges} signal changes since the last run. `
-            : "No signal changes were detected. ") +
-          (staleCount > 0
-            ? `${staleCount} positions are overdue for reanalysis. `
-            : "") +
-          "Offer to explain the key findings and recommendations. " +
-          "Be concise and practical.",
-        chatMessage: message +
-          " Let me walk you through the key findings and recommendations."
+        chatTopic:
+          "Son analyse vient de se terminer. " +
+          (signalChanges > 0 ? `Signaux modifiés depuis la précédente : ${signalChanges}. ` : "Aucun signal n'a changé. ") +
+          (staleCount > 0 ? `Positions à réanalyser : ${staleCount}. ` : "") +
+          "Dis-lui ce qui compte le plus et ce que tu lui conseilles de faire.",
+        chatMessage: `${message} Veux-tu que je t'explique ce que je te conseille, et pourquoi ?`
       };
     },
     enabled: true
@@ -271,7 +259,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 3,
     cooldown: 43200000, // 12 hours
     autoFireOn: "dashboard-loaded",
-    label: "Stale Positions",
+    label: "Positions à revoir",
     contextBuilder: async (_extra) => {
       const invoke = window.__TAURI__?.core?.invoke;
       if (!invoke) return null;
@@ -280,33 +268,30 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
         const staleCount = result?.stale_count || 0;
         if (staleCount === 0) return null; // nothing to show
         const oldestDays = result?.oldest_days_overdue || result?.oldest_days || 0;
-        let message = `${staleCount} position${staleCount !== 1 ? "s" : ""} haven't been analyzed recently.`;
+        let message = `${staleCount} position${staleCount > 1 ? "s n'ont" : " n'a"} pas été analysée${staleCount > 1 ? "s" : ""} récemment.`;
         if (oldestDays > 0) {
-          message += ` The oldest is overdue by ${oldestDays} day${oldestDays !== 1 ? "s" : ""}.`;
+          message += ` La plus ancienne a ${oldestDays} jour${oldestDays > 1 ? "s" : ""} de retard.`;
         }
         return {
           initialMessage: message,
           actions: [
             {
-              label: "Run analysis",
+              label: "Lancer une analyse",
               callback: () => {
                 document.getElementById("cmd-run-analysis")?.click();
               }
             },
             {
-              label: "View positions",
+              label: "Voir les positions",
               callback: () => {
                 const table = document.getElementById("positions-panel");
                 if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
               }
             },
-            { label: "Dismiss", dismiss: true }
+            { label: "Fermer", dismiss: true }
           ],
-          systemContext:
-            `The user has ${staleCount} positions that are overdue for reanalysis` +
-            (oldestDays > 0 ? ` (oldest by ${oldestDays} days)` : "") +
-            ". Help them prioritize which positions to review first. Be concise.",
-          chatMessage: message + " Let me help you prioritize which ones to review first."
+          chatTopic: `${message} Aide-le à choisir lesquelles revoir en premier.`,
+          chatMessage: `${message} Voyons lesquelles revoir en premier.`
         };
       } catch (e) {
         console.warn("[Alfred] get_stale_positions_local failed:", e);
@@ -333,44 +318,38 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
       }
       if (staleCount > 0) {
         return {
-          initialMessage:
-            `You have ${staleCount} position${staleCount !== 1 ? "s" : ""} that need${staleCount === 1 ? "s" : ""} reanalysis. Want to review them?`,
+          initialMessage: `${staleCount} position${staleCount > 1 ? "s" : ""} à réanalyser. On regarde ensemble ?`,
           actions: [
             {
-              label: "Review positions",
+              label: "Voir les positions",
               callback: () => {
                 const table = document.getElementById("positions-panel");
                 if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
               }
             },
-            { label: "Ask Alfred", chat: true },
-            { label: "Not now", dismiss: true }
+            { label: "En parler avec Alfred", chat: true },
+            { label: "Plus tard", dismiss: true }
           ],
-          systemContext:
-            `The user has been idle for 5 minutes. ${staleCount} positions are overdue for reanalysis. ` +
-            "Offer helpful portfolio review suggestions. Be concise and friendly.",
-          chatMessage:
-            `You have ${staleCount} positions that need reanalysis. Would you like me to help you prioritize them?`
+          chatTopic: `Positions à réanalyser : ${staleCount}. Aide-le à choisir lesquelles revoir en premier.`,
+          chatMessage: `${staleCount} position${staleCount > 1 ? "s" : ""} à réanalyser. Veux-tu que je te dise par lesquelles commencer ?`
         };
       }
       return {
         initialMessage:
-          "Need help with your portfolio? I can walk you through your latest analysis.",
+          "Veux-tu qu'on reprenne ensemble ta dernière analyse ?",
         actions: [
           {
-            label: "Review positions",
+            label: "Voir les positions",
             callback: () => {
               const table = document.getElementById("positions-panel");
               if (table) table.scrollIntoView({ behavior: "smooth", block: "start" });
             }
           },
-          { label: "Ask Alfred", chat: true },
-          { label: "Not now", dismiss: true }
+          { label: "En parler avec Alfred", chat: true },
+          { label: "Plus tard", dismiss: true }
         ],
-        systemContext:
-          "The user has been idle for 5 minutes. Offer helpful portfolio review suggestions. Be concise and friendly.",
-        chatMessage:
-          "I can help you review your portfolio, explore your latest analysis, or answer any investment questions."
+        chatTopic: "Il a un moment devant lui : propose-lui le point le plus utile à regarder dans son portefeuille.",
+        chatMessage: "On peut reprendre ta dernière analyse, ou parler d'une ligne qui te préoccupe. Par quoi commence-t-on ?"
       };
     },
     enabled: true
@@ -405,7 +384,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 4,
     cooldown: 86400000, // 24 hours
     autoFireOn: "dashboard-loaded",
-    label: "Cash Accounts",
+    label: "Comptes espèces",
     contextBuilder: async (extra) => {
       const invoke = window.__TAURI__?.core?.invoke;
       if (!invoke) return null;
@@ -433,9 +412,9 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
           },
           { label: CASH_WIZARD_COPY.later, dismiss: true, snoozeDuration: 86400000 }
         ],
-        systemContext:
+        chatTopic:
           `${pending} compte(s) d'investissement n'ont pas encore de compte espèces lié. ` +
-          "Explique en français (tutoiement) pourquoi ce lien compte pour connaître les liquidités de chaque compte.",
+          "Explique-lui pourquoi ce lien compte pour connaître les liquidités de chaque compte.",
         chatMessage: CASH_WIZARD_COPY.nudge(pending)
       };
     },
@@ -449,7 +428,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 2,
     cooldown: 30000, // 30s between messages to avoid spam
     autoFireOn: "line-analyzed",
-    label: "Analysis Progress",
+    label: "Analyse en cours",
     contextBuilder: gateRunProgressPopup(buildLinesProgressContext, runPopupWhere),
     enabled: true
   });
@@ -465,7 +444,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 3,
     cooldown: 9000,
     autoFireOn: "run-narration",
-    label: "Analysis Narration",
+    label: "Analyse en cours",
     contextBuilder: gateRunProgressPopup(buildNarrationContext, runPopupWhere),
     enabled: true
   });
@@ -487,7 +466,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 1,
     cooldown: 5000,
     autoFireOn: "run-stage",
-    label: "Run Stage",
+    label: "Analyse en cours",
     contextBuilder: gateRunProgressPopup(buildRunStageContext, runPopupWhere),
     enabled: true
   });
@@ -503,26 +482,23 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     id: "alfred-theme-concentration",
     priority: 5,
     cooldown: 86400000, // 24 hours
-    label: "Theme Concentration",
+    label: "Concentration",
     contextBuilder: (extra) => {
-      const count = extra?.themeCount || "several";
+      const count = extra?.themeCount || "Plusieurs";
       const themes = extra?.themes || [];
-      const themeList = themes.length > 0 ? themes.join(", ") : "multiple themes";
+      const themeList = themes.length > 0 ? themes.join(", ") : "plusieurs thèmes";
       return {
         initialMessage:
-          `I notice ${count} themes are concentrated across your portfolio (${themeList}). ` +
-          "This could indicate sector concentration risk. Want to discuss?",
+          `${count} thèmes reviennent sur plusieurs de tes lignes (${themeList}). ` +
+          "Elles risquent de bouger ensemble. On en parle ?",
         actions: [
-          { label: "Talk to Alfred", chat: true },
-          { label: "Not now", dismiss: true }
+          { label: "En parler avec Alfred", chat: true },
+          { label: "Plus tard", dismiss: true }
         ],
-        systemContext:
-          "The user's portfolio shows theme concentration. " +
-          `Concentrated themes: ${themeList}. ` +
-          "Help them understand concentration risk and potential diversification strategies. Be concise.",
-        chatMessage:
-          `I've noticed theme concentration in your portfolio across: ${themeList}. ` +
-          "Let me help you understand what this means for your risk exposure."
+        chatTopic:
+          `Thèmes concentrés dans son portefeuille : ${themeList}. ` +
+          "Dis-lui quel risque commun cela crée et ce que tu lui conseilles.",
+        chatMessage: `Plusieurs de tes lignes dépendent des mêmes thèmes : ${themeList}. Regardons ce que ça change pour ton risque.`
       };
     },
     autoFireOn: "theme-concentration-detected",
@@ -535,7 +511,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     priority: 4,
     cooldown: 0, // per-run (fires once per run completion)
     autoFireOn: "run-completed-with-data",
-    label: "Accuracy Check",
+    label: "Retour sur mes signaux",
     contextBuilder: (extra) => {
       const recommendations = extra?.recommendations;
       if (!Array.isArray(recommendations) || recommendations.length === 0) return null;
@@ -582,17 +558,17 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
 
       const lines = top.map((m) => {
         const dir = m.returnPct >= 0 ? "+" : "";
-        return `**${m.ticker}**: price moved ${dir}${m.returnPct.toFixed(1)}% against ${m.signal} signal`;
+        return `${m.ticker} : cours ${dir}${m.returnPct.toFixed(1)} % depuis mon signal ${m.signal}`;
       });
 
       const firstTicker = top[0].ticker;
       return {
         initialMessage:
-          `My call on ${top.length === 1 ? firstTicker : `${top.length} positions`} hasn't aged well.\n\n` +
+          `Le marché m'a donné tort sur ${top.length === 1 ? firstTicker : `${top.length} positions`}.\n\n` +
           lines.join("\n") +
-          "\n\nWant to revisit?",
+          "\n\nOn y revient ?",
         actions: top.map((m) => ({
-          label: `Revisit ${m.ticker}`,
+          label: `Revoir ${m.ticker}`,
           callback: () => {
             if (window.__openLineMemoryModal) {
               const rec = recommendations.find((r) => (r.ticker || r.nom) === m.ticker);
@@ -600,14 +576,13 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
             }
           },
         })).concat([
-          { label: "Dismiss", dismiss: true },
+          { label: "Fermer", dismiss: true },
         ]),
-        systemContext:
-          `The user's portfolio has ${top.length} position(s) where the recommendation signal is not aligned with price movement:\n` +
-          top.map((m) => `- ${m.ticker}: signal ${m.signal}, return ${m.returnPct.toFixed(1)}%`).join("\n") +
-          "\nHelp them evaluate whether to adjust their position or maintain conviction. Be concise and practical.",
-        chatMessage:
-          `I've noticed ${top.length} position${top.length > 1 ? "s" : ""} where the price has moved against the recommendation signal. Let me help you evaluate whether to adjust.`,
+        chatTopic:
+          "Tes signaux que le cours a contredits :\n" +
+          top.map((m) => `- ${m.ticker} : signal ${m.signal}, cours ${m.returnPct.toFixed(1)} % depuis`).join("\n") +
+          "\nDis-lui si tu maintiens ta conviction ou s'il faut changer d'avis.",
+        chatMessage: `Le cours a contredit mon signal sur ${top.length} position${top.length > 1 ? "s" : ""}. Voyons si je maintiens mon avis.`,
       };
     },
     enabled: true,
@@ -617,30 +592,23 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     id: "alfred-run-diff-highlight",
     priority: 4,
     cooldown: 0,
-    label: "Signal Changes",
+    label: "Signaux modifiés",
     contextBuilder: (extra) => {
       const changes = extra?.signalChanges || 0;
       const upgrades = extra?.upgrades || 0;
       const downgrades = extra?.downgrades || 0;
-      let detail = `${changes} position${changes !== 1 ? "s" : ""} changed signal since last analysis`;
+      let detail = `${changes} signa${changes > 1 ? "ux ont changé" : "l a changé"} depuis la dernière analyse`;
       if (upgrades > 0 || downgrades > 0) {
-        const parts = [];
-        if (upgrades > 0) parts.push(`${upgrades} upgrade${upgrades !== 1 ? "s" : ""}`);
-        if (downgrades > 0) parts.push(`${downgrades} downgrade${downgrades !== 1 ? "s" : ""}`);
-        detail += ` (${parts.join(", ")})`;
+        detail += ` (${upgrades} plus favorable${upgrades > 1 ? "s" : ""}, ${downgrades} moins favorable${downgrades > 1 ? "s" : ""})`;
       }
       return {
-        initialMessage: detail + ". Want me to walk you through the changes?",
+        initialMessage: `${detail}. On les regarde ?`,
         actions: [
-          { label: "Talk to Alfred", chat: true },
-          { label: "Not now", dismiss: true }
+          { label: "En parler avec Alfred", chat: true },
+          { label: "Plus tard", dismiss: true }
         ],
-        systemContext:
-          "The user's latest analysis shows signal changes compared to the previous run. " +
-          `Summary: ${changes} signal changes, ${upgrades} upgrades, ${downgrades} downgrades. ` +
-          "Walk them through the most significant changes concisely.",
-        chatMessage:
-          `Your latest analysis shows ${detail}. Let me highlight the most important changes.`
+        chatTopic: `${detail}. Explique-lui les plus importants.`,
+        chatMessage: `${detail}. Je te montre les plus importants.`
       };
     },
     autoFireOn: "run-diff-available",
@@ -651,25 +619,20 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     id: "alfred-scorecard-review",
     priority: 3,
     cooldown: 604800000, // 7 days
-    label: "Scorecard Review",
+    label: "Justesse des signaux",
     contextBuilder: (extra) => {
-      const trend = extra?.trend || "changed";
-      const accuracy = extra?.accuracy != null ? `${extra.accuracy}%` : "recently changed";
+      const trend = extra?.trend || "en évolution";
+      const accuracy = extra?.accuracy != null ? `${extra.accuracy}%` : "à revoir";
       return {
         initialMessage:
-          `Your signal accuracy has ${trend} \u2014 currently at ${accuracy}. ` +
-          "Want to review your recommendation scorecard?",
+          `Justesse de mes signaux : ${accuracy} (tendance : ${trend}). ` +
+          "Veux-tu qu'on les passe en revue ?",
         actions: [
-          { label: "Talk to Alfred", chat: true },
-          { label: "Not now", dismiss: true }
+          { label: "En parler avec Alfred", chat: true },
+          { label: "Plus tard", dismiss: true }
         ],
-        systemContext:
-          "The user's signal accuracy scorecard shows a change. " +
-          `Current trend: ${trend}, accuracy: ${accuracy}. ` +
-          "Help them understand their recommendation accuracy and what it means for their strategy. Be practical.",
-        chatMessage:
-          `Your signal accuracy is ${accuracy} and the trend is ${trend}. ` +
-          "Let me help you review what this means for your investment decisions."
+        chatTopic: `Justesse de tes signaux : ${accuracy}, tendance : ${trend}. Dis-lui ce que cela implique pour ses décisions.`,
+        chatMessage: `Justesse de mes signaux : ${accuracy}, tendance : ${trend}. Voyons ce que ça change pour tes décisions.`
       };
     },
     autoFireOn: "scorecard-review-due",
@@ -681,7 +644,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
     id: "alfred-strategy-refine",
     priority: 4,
     cooldown: 86400000 * 7, // 7 days
-    label: "Investment Strategy",
+    label: "Ta stratégie",
     enabled: true,
     contextBuilder: async (extra) => {
       try {
@@ -706,66 +669,54 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
         // Don't fire if 5+ aspects are covered
         if (covered.length >= 5) return null;
         const isEmpty = guidelines.length === 0;
-        const missingLabels = { horizon: "time horizon", risk: "risk tolerance", style: "investment style", sectors: "sector preferences", geography: "geographic focus", constraints: "account type (PEA/CTO)", goals: "investment goals" };
+        const missingLabels = { horizon: "ton horizon", risk: "ta tolérance au risque", style: "ton style d'investissement", sectors: "tes secteurs préférés", geography: "tes zones géographiques", constraints: "le type de compte (PEA, CTO)", goals: "tes objectifs" };
         const missingList = missing.slice(0, 3).map(a => missingLabels[a.key]).join(", ");
         const msg = isEmpty
-          ? "Your portfolio analysis runs without an investment strategy defined. " +
-            "I can help you build one through a quick conversation — covering risk tolerance, " +
-            "time horizon, sector preferences, and goals."
-          : `Your strategy covers ${covered.length}/7 aspects. ` +
-            `Missing: ${missingList}${missing.length > 3 ? "..." : ""}. ` +
-            "A complete strategy helps me give better-targeted recommendations.";
+          ? "J'analyse ton portefeuille sans connaître ta stratégie. " +
+            "Quelques questions suffisent pour la définir : risque, horizon, secteurs, objectifs."
+          : `Ta stratégie couvre ${covered.length} aspects sur 7. ` +
+            `Il me manque : ${missingList}${missing.length > 3 ? "…" : ""}. ` +
+            "Mieux je te connais, plus mes conseils te ressemblent.";
         return {
           initialMessage: msg,
           actions: [
             {
-              label: "Refine my strategy",
+              label: "Préciser ma stratégie",
               primary: true,
               chat: true,
-              systemContext:
-                "You are Alfred, a portfolio analysis assistant helping the user define their investment strategy. " +
-                "Guide them through these aspects one at a time, in a conversational way:\n" +
-                "1. **Investment horizon**: short-term (< 1 year), medium (1-5 years), long-term (5+ years)\n" +
-                "2. **Risk tolerance**: conservative, balanced, or aggressive\n" +
-                "3. **Investment style**: value, growth, income/dividends, index/passive, or mixed\n" +
-                "4. **Sector preferences**: any sectors to favor or avoid? (tech, energy, healthcare, etc.)\n" +
-                "5. **Geographic focus**: France/Europe only, global, emerging markets?\n" +
-                "6. **Account constraints**: PEA (French tax wrapper — EU stocks only), CTO (no restrictions), both?\n" +
-                "7. **Specific goals**: retirement, house purchase, education fund, wealth building?\n" +
-                "8. **Current concerns**: anything worrying them about the market or their portfolio?\n\n" +
-                "After gathering answers, produce a structured strategy summary in this format:\n" +
-                "STRATEGY:\n" +
-                "Horizon: ...\n" +
-                "Risk: ...\n" +
-                "Style: ...\n" +
-                "Sectors: ...\n" +
-                "Geography: ...\n" +
-                "Constraints: ...\n" +
-                "Goals: ...\n" +
-                "Notes: ...\n\n" +
-                (guidelines ? `Current guidelines (user wrote): "${guidelines}"\nBuild on these — skip aspects already covered.\n` : "") +
-                (missing.length < 7 ? `Already covered: ${covered.map(a => a.key).join(", ")}. Focus on what's missing: ${missing.map(a => a.key).join(", ")}.\n` : "") +
-                "Be concise, friendly, use French if the user responds in French. " +
-                "One question at a time. Summarize at the end.",
+              chatTopic:
+                "Tu l'aides à définir sa stratégie d'investissement, une question à la fois :\n" +
+                "1. Horizon : court (moins d'un an), moyen (1 à 5 ans) ou long terme\n" +
+                "2. Risque : prudent, équilibré ou dynamique\n" +
+                "3. Style : value, croissance, dividendes, indiciel ou mixte\n" +
+                "4. Secteurs à privilégier ou à éviter\n" +
+                "5. Zones géographiques\n" +
+                "6. Contraintes du compte (PEA, CTO)\n" +
+                "7. Objectifs : retraite, achat immobilier, études, patrimoine\n" +
+                "8. Ce qui l'inquiète en ce moment\n\n" +
+                (guidelines ? `Ce qu'il a déjà écrit : « ${guidelines} ». Pars de là et ne repose pas ces questions.\n` : "") +
+                (missing.length < 7 ? `Déjà couvert : ${covered.map(a => a.key).join(", ")}. À compléter : ${missing.map(a => a.key).join(", ")}.\n` : "") +
+                "Quand tu as ses réponses, termine par un résumé dans ce format exact, sans rien après :\n" +
+                "STRATEGIE :\nHorizon : …\nRisque : …\nStyle : …\nSecteurs : …\nGéographie : …\nContraintes : …\nObjectifs : …\nNotes : …",
               chatMessage: isEmpty
-                ? "Let's define your investment strategy! First — what's your investment horizon? Are you investing for the short term (less than a year), medium term (1-5 years), or long term (5+ years)?"
-                : `Your strategy covers ${covered.map(a => a.key).join(", ")} — nice! Let me help fill in the gaps. ${missing.length > 0 ? `First: ${missingLabels[missing[0].key]}?` : "Anything you'd like to refine?"}`
+                ? "Définissons ta stratégie. Première question : tu investis à quel horizon ? Moins d'un an, 1 à 5 ans, ou plus long terme ?"
+                : `Ta stratégie est déjà bien avancée. ${missing.length > 0 ? `Parlons de ce qui me manque, à commencer par ${missingLabels[missing[0].key]}.` : "Que veux-tu préciser ?"}`
             },
-            { label: "Not now", dismiss: true }
+            { label: "Plus tard", dismiss: true }
           ],
-          // After chat, extract the STRATEGY block and save to guidelines
+          // After chat, extract the STRATEGIE block and save to guidelines
           onChatComplete: async (history) => {
             try {
               const lastAssistant = [...history].reverse().find(m => m.role === "assistant");
               if (!lastAssistant) return;
-              const strategyMatch = lastAssistant.content.match(/STRATEGY:\s*\n([\s\S]*?)(?:\n\n|$)/i);
+              const strategyMatch = lastAssistant.content.match(/STRAT[EÉ]GIE\s*:\s*\n([\s\S]*?)(?:\n\n|$)/i);
               if (strategyMatch) {
                 const strategy = strategyMatch[1].trim();
                 // Per-account patch (merged server-side).
                 await invoke("save_user_preferences_local", {
                   prefs: { guidelines_by_account: { [account]: strategy } },
                 });
-                window.__SHELL_LAYOUT?.showToast?.("Investment strategy saved — next analysis will use it.", "success");
+                window.__SHELL_LAYOUT?.showToast?.("Stratégie enregistrée : la prochaine analyse en tiendra compte.", "success");
               }
             } catch { /* best effort */ }
           }

@@ -43,6 +43,7 @@ mod sqlite_migrations;
 mod agentos_artifacts;
 mod alfred_api_client;
 mod analysis_ops;
+mod chat_context;
 mod chat_wizard;
 mod cli;
 mod codex;
@@ -86,7 +87,9 @@ mod slot_gate;
 mod storage;
 mod storage_cleanup;
 mod strategy_context;
+mod synthesis_letter;
 mod updater;
+mod user_memory;
 #[cfg(test)]
 mod test_http;
 
@@ -725,36 +728,45 @@ fn js_log_local(message: String) {
 
 #[tauri::command]
 async fn chat_wizard_send_local(
-    context: String,
+    scope: chat_context::ChatScope,
     history: Vec<serde_json::Value>,
     user_message: String,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        chat_wizard::chat_wizard_send_impl(context, history, user_message)
+        chat_wizard::chat_wizard_send_impl(scope, history, user_message)
     })
     .await
     .map_err(|e| format!("chat_wizard_send_failed:join:{e}"))?
     .map_err(|e| e.to_string())
 }
 
+/// What to keep of a discussion, proposed in the « Enregistrer dans la
+/// mémoire » panel.
 #[tauri::command]
-async fn update_line_memory_local(
-    ticker: String,
-    memory_narrative: Option<String>,
+async fn summarize_discussion_local(
+    subject: String,
+    history: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || chat_wizard::summarize_discussion(&subject, &history))
+        .await
+        .map_err(|e| format!("summarize_discussion_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// Save what the user kept of a discussion (line or account memory).
+#[tauri::command]
+async fn save_discussion_memory_local(
+    scope: chat_context::ChatScope,
+    reasoning: Option<String>,
     user_note: Option<String>,
     news_themes: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        native_mcp_analysis::update_line_memory_fields(
-            &ticker,
-            memory_narrative.as_deref(),
-            user_note.as_deref(),
-            news_themes,
-        )?;
+        chat_wizard::save_discussion(&scope, user_note.as_deref(), reasoning.as_deref(), news_themes)?;
         Ok(serde_json::json!({"ok": true}))
     })
     .await
-    .map_err(|e| format!("update_line_memory_local_failed:join:{e}"))?
+    .map_err(|e| format!("save_discussion_memory_failed:join:{e}"))?
     .map_err(|e: anyhow::Error| e.to_string())
 }
 
@@ -1302,7 +1314,8 @@ fn run_tauri_app() -> anyhow::Result<()> {
             install_update_local,
             js_log_local,
             chat_wizard_send_local,
-            update_line_memory_local,
+            summarize_discussion_local,
+            save_discussion_memory_local,
             repair_line_memory_local,
             get_stale_positions_local,
             get_signal_scorecard_local,
@@ -1390,6 +1403,8 @@ fn main() {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod discussion_memory_tests;
 
 #[cfg(test)]
 mod deep_link_tests {

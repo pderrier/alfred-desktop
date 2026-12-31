@@ -244,3 +244,114 @@ pub(crate) fn persist_extracted_fundamentals_if_present(recommendation: &Value, 
         }
     }
 }
+
+/// The messages of one model turn, in order. A turn often says what it is
+/// doing (« je vérifie… », phase `commentary`) before it answers (phase
+/// `final_answer`); both engines mark them the same way, older models not at
+/// all.
+#[derive(Debug, Default)]
+pub(crate) struct TurnMessages(Vec<TurnMessage>);
+
+#[derive(Debug, Default)]
+struct TurnMessage {
+    id: String,
+    phase: String,
+    text: String,
+}
+
+impl TurnMessages {
+    fn message(&mut self, id: &str) -> &mut TurnMessage {
+        let index = self.0.iter().position(|m| m.id == id).unwrap_or_else(|| {
+            self.0.push(TurnMessage { id: id.to_string(), ..Default::default() });
+            self.0.len() - 1
+        });
+        &mut self.0[index]
+    }
+
+    /// Text streamed for message `id`.
+    pub(crate) fn push_delta(&mut self, id: &str, delta: &str) {
+        self.message(id).text.push_str(delta);
+    }
+
+    /// What the engine states of message `id`: its phase, and its whole text
+    /// once completed (`""` = not stated).
+    pub(crate) fn record(&mut self, id: &str, phase: &str, text: &str) {
+        let message = self.message(id);
+        if !phase.is_empty() {
+            message.phase = phase.to_string();
+        }
+        if !text.is_empty() {
+            message.text = text.to_string();
+        }
+    }
+
+    /// The last characters written, for the live preview.
+    pub(crate) fn tail(&self, chars: usize) -> String {
+        let text = self.0.last().map(|m| m.text.as_str()).unwrap_or_default();
+        let skip = text.chars().count().saturating_sub(chars);
+        text.chars().skip(skip).collect()
+    }
+
+    /// The answer itself: the `final_answer` messages; without that mark, the
+    /// last message that is not commentary; else the last one.
+    pub(crate) fn final_text(&self) -> String {
+        let said = || self.0.iter().filter(|m| !m.text.trim().is_empty());
+        let marked: Vec<&str> = said().filter(|m| m.phase == "final_answer").map(|m| m.text.trim()).collect();
+        if !marked.is_empty() {
+            return marked.join("\n\n");
+        }
+        said()
+            .filter(|m| m.phase != "commentary")
+            .last()
+            .or_else(|| said().last())
+            .map(|m| m.text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The JSON object of the turn: looked for in the answer first, then in
+    /// everything the model wrote.
+    pub(crate) fn json(&self, extract: impl Fn(&str) -> Option<Value>) -> Option<Value> {
+        extract(&self.final_text())
+            .or_else(|| extract(&self.0.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod turn_messages_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_final_answer_is_the_answer() {
+        let mut turn = TurnMessages::default();
+        turn.push_delta("m1", "Je verifie tes lignes.");
+        turn.record("m1", "commentary", "Je verifie tes lignes.");
+        turn.record("m2", "final_answer", "");
+        turn.push_delta("m2", "Tu as ");
+        turn.push_delta("m2", "raison.");
+        assert_eq!(turn.final_text(), "Tu as raison.");
+        assert_eq!(turn.tail(7), "raison.");
+    }
+
+    #[test]
+    fn without_a_phase_the_last_message_is_the_answer() {
+        let mut turn = TurnMessages::default();
+        turn.push_delta("m1", "Je regarde.");
+        turn.push_delta("m2", "Voici mon avis.");
+        assert_eq!(turn.final_text(), "Voici mon avis.");
+        // Commentary only: better than nothing.
+        let mut only = TurnMessages::default();
+        only.record("m1", "commentary", "Je regarde.");
+        assert_eq!(only.final_text(), "Je regarde.");
+        assert_eq!(TurnMessages::default().final_text(), "");
+    }
+
+    #[test]
+    fn json_is_found_in_the_answer_then_anywhere() {
+        let mut turn = TurnMessages::default();
+        turn.record("m1", "", "{\"a\": 1}");
+        turn.record("m2", "", "C'est fait.");
+        assert_eq!(turn.json(extract_json_object).unwrap()["a"], 1);
+        turn.record("m3", "final_answer", "{\"a\": 2}");
+        assert_eq!(turn.json(extract_json_object).unwrap()["a"], 2);
+    }
+}

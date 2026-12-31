@@ -11,7 +11,7 @@
  *   fireTrigger("alfred-welcome");
  */
 
-import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
+import { openChatWizard, chatErrorText, CHAT_NO_ANSWER } from "/desktop-shell/app-chat-wizard.js";
 
 // ── Internal state ──────────────────────────────────────────────
 
@@ -39,7 +39,8 @@ let panelVisible = false;
 // ── Chat mode state ────────────────────────────────────────────
 let chatMode = false;
 let chatHistory = [];
-let chatSystemContext = "";
+/** Where the discussion takes place (see openChatWizard). */
+let chatScope = null;
 let chatMessagesEl = null;
 let chatInputEl = null;
 let chatSendBtn = null;
@@ -76,23 +77,23 @@ function buildPanel() {
   panel.id = "alfred-overlay";
   panel.className = "alfred-panel hidden";
   panel.setAttribute("role", "complementary");
-  panel.setAttribute("aria-label", "Alfred assistant");
+  panel.setAttribute("aria-label", "Suggestions d'Alfred");
 
   panel.innerHTML = `
     <div class="alfred-header">
       <img src="/desktop-shell/alfred-icon.png" class="alfred-avatar" alt="" />
       <span class="alfred-persona">Alfred</span>
       <span class="alfred-trigger-label"></span>
-      <button class="alfred-close" type="button" aria-label="Dismiss">&times;</button>
+      <button class="alfred-close" type="button" aria-label="Fermer">&times;</button>
     </div>
     <div class="alfred-body"></div>
     <div class="alfred-actions"></div>
     <div class="alfred-messages"></div>
     <div class="alfred-input-row">
-      <input type="text" class="alfred-chat-input" placeholder="Ask Alfred..." />
-      <button class="alfred-send-btn" type="button">Send</button>
+      <input type="text" class="alfred-chat-input" placeholder="Écris à Alfred…" />
+      <button class="alfred-send-btn" type="button">Envoyer</button>
     </div>
-    <a class="alfred-expand-link">Open full chat</a>
+    <a class="alfred-expand-link">Ouvrir en grand</a>
     <div class="alfred-countdown-bar"></div>
   `;
 
@@ -141,12 +142,12 @@ function buildPanel() {
     e.preventDefault();
     const triggerDef = currentTriggerId ? triggers.get(currentTriggerId) : null;
     const title = triggerDef?.label || "Alfred";
-    const context = chatSystemContext;
+    const scope = chatScope;
     const history = [...chatHistory];
     markHandled(currentTriggerId);
     exitChatMode();
     dismissPanel();
-    openChatWizard({ title, systemContext: context, initialMessage: history.length > 0 ? history[0].content : "" });
+    openChatWizard({ title, chatScope: scope, initialMessage: history.length > 0 ? history[0].content : "" });
   });
 
   return panel;
@@ -253,9 +254,10 @@ function showPanel(triggerId, context, triggerDef) {
           btn.className = "alfred-btn alfred-btn-primary";
           btn.addEventListener("click", () => {
             // Enter inline chat mode instead of opening full modal
-            const sysCtx = buildFullSystemContext(context.systemContext || "", triggerId);
-            const firstMsg = context.chatMessage || initialMessage || "";
-            enterChatMode(sysCtx, firstMsg, triggerId);
+            // The action may carry its own subject (e.g. strategy-refine).
+            const topic = buildChatTopic(action.chatTopic || context.chatTopic || initialMessage || "");
+            const firstMsg = action.chatMessage || context.chatMessage || initialMessage || "";
+            enterChatMode({ ...(window.__chatScope?.() || { kind: "global" }), topic }, firstMsg, triggerId);
           });
         } else if (action.callback && typeof action.callback === "function") {
           btn.className = "alfred-btn alfred-btn-secondary";
@@ -348,29 +350,24 @@ export function getSessionContext() {
     const chatted = actions.includes("chatted");
     const dismissed = actions.includes("dismissed");
     if (chatted) {
-      lines.push(`Earlier this session, I showed "${label}" and you chatted with me about it.`);
+      lines.push(`Tu lui as montré « ${label} » et vous en avez parlé.`);
     } else if (dismissed) {
-      lines.push(`Earlier this session, I showed "${label}" but you dismissed it.`);
+      lines.push(`Tu lui as montré « ${label} », il l'a écarté.`);
     } else {
-      lines.push(`Earlier this session, I showed "${label}".`);
+      lines.push(`Tu lui as montré « ${label} ».`);
     }
   }
   return lines.join(" ");
 }
 
 /**
- * Combine the trigger-specific system context with session memory.
- * @param {string} triggerContext — the trigger's systemContext
- * @param {string} triggerId
+ * The subject of a suggestion's discussion, with what was already shown.
+ * @param {string} topic — the trigger's `chatTopic`
  * @returns {string}
  */
-function buildFullSystemContext(triggerContext, triggerId) {
+function buildChatTopic(topic) {
   const session = getSessionContext();
-  let ctx = triggerContext || "";
-  if (session) {
-    ctx += "\n\n[Session context] " + session;
-  }
-  return ctx;
+  return session ? `${topic}\n\nPlus tôt aujourd'hui : ${session}` : topic;
 }
 
 // ── Chat mode engine ───────────────────────────────────────────
@@ -378,16 +375,16 @@ function buildFullSystemContext(triggerContext, triggerId) {
 /**
  * Enter inline chat mode in the Alfred panel.
  * Hides the static body/actions and shows the message area + input.
- * @param {string} systemContext — system prompt for LLM
+ * @param {object} scope — where the discussion takes place (see openChatWizard `chatScope`)
  * @param {string} firstMessage — initial assistant message
  * @param {string} [triggerId] — the trigger that opened chat mode
  */
-export function enterChatMode(systemContext, firstMessage, triggerId) {
+export function enterChatMode(scope, firstMessage, triggerId) {
   if (!panelEl) return;
 
   chatMode = true;
   chatHistory = [];
-  chatSystemContext = systemContext || "";
+  chatScope = scope;
   chatSending = false;
 
   // Stop auto-dismiss — chat mode stays open
@@ -434,7 +431,7 @@ function exitChatMode() {
   if (!chatMode) return;
   chatMode = false;
   chatHistory = [];
-  chatSystemContext = "";
+  chatScope = null;
   chatSending = false;
 
   if (!panelEl) return;
@@ -506,10 +503,10 @@ async function sendChatMessage() {
 
   try {
     const tauriInvoke = window?.__TAURI__?.core?.invoke;
-    if (!tauriInvoke) throw new Error("Tauri not available");
+    if (!tauriInvoke) throw new Error("application indisponible");
 
     const result = await tauriInvoke("chat_wizard_send_local", {
-      context: chatSystemContext,
+      scope: chatScope,
       history: chatHistory.slice(0, -1), // prior messages (user msg sent separately)
       userMessage: text,
     });
@@ -517,13 +514,13 @@ async function sendChatMessage() {
     // Remove typing indicator
     if (typing && typing.parentElement) typing.remove();
 
-    const response = result?.response || "(no response)";
+    const response = result?.response || CHAT_NO_ANSWER;
     addChatBubble("assistant", response);
     chatHistory.push({ role: "assistant", content: response });
   } catch (err) {
     // Remove typing indicator
     if (typing && typing.parentElement) typing.remove();
-    addChatBubble("assistant", `Error: ${err?.message || err}`);
+    addChatBubble("assistant", chatErrorText(err));
   }
 
   chatSending = false;
@@ -600,9 +597,8 @@ export function initAlfredOverlay() {
     fire: (id, extra) => fireTrigger(id, extra),
     chat: (ctx) => {
       if (panelEl) {
-        const sysCtx = ctx?.systemContext || "You are Alfred, a helpful portfolio assistant.";
-        const msg = ctx?.initialMessage || "How can I help?";
-        showPanel("__debug_chat__", { initialMessage: msg, actions: [{ label: "Talk to Alfred", chat: true }], systemContext: sysCtx, chatMessage: msg }, { priority: 1, label: "Debug Chat" });
+        const msg = ctx?.initialMessage || "De quoi veux-tu parler ?";
+        showPanel("__debug_chat__", { initialMessage: msg, actions: [{ label: "En parler avec Alfred", chat: true }], chatTopic: ctx?.chatTopic, chatMessage: msg }, { priority: 1, label: "Debug Chat" });
       }
     },
     sessionContext: () => getSessionContext(),
@@ -628,7 +624,7 @@ export function initAlfredOverlay() {
  * @param {string} def.id
  * @param {number} def.priority — 1-10
  * @param {number} def.cooldown — ms
- * @param {Function} def.contextBuilder — (extra) => { initialMessage, actions[], systemContext?, chatMessage? }
+ * @param {Function} def.contextBuilder — (extra) => { initialMessage, actions[], chatTopic?, chatMessage? }
  *                                         May be async (return a Promise).
  * @param {string} def.label — human-readable label for the panel header
  * @param {number} [def.snoozeDuration] — ms to snooze on "Not now" (default 1h)

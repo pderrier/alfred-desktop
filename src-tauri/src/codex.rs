@@ -11,6 +11,7 @@
 //! - `ensure_codex_available()` — checks binary + app-server capability
 //! - `stop_app_server()` — clean shutdown on app exit
 
+use crate::llm_parsing::TurnMessages;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -610,6 +611,10 @@ struct AppServerPool {
     /// Single-consumer (only the narrator thread), so a plain `Mutex<Option>`
     /// is sufficient.
     narration_slot: Mutex<Option<AppServerClient>>,
+    /// Dedicated slot of the discussions with the user (`CHAT_PROFILE`: one
+    /// read-only alfred-mcp tool). Outside `slots`, so a chat neither waits
+    /// behind an analysis nor gets its tools. Started on the first message.
+    chat_slot: Mutex<Option<AppServerClient>>,
     /// Ordered model candidates for this session (see
     /// `llm_models::order_candidates`), resolved lazily from the first client
     /// that runs a turn and shared by every client (analysis slots, narration
@@ -635,6 +640,7 @@ fn app_server_pool() -> &'static AppServerPool {
             slots,
             gate: crate::slot_gate::SlotGate::new(n),
             narration_slot: Mutex::new(None),
+            chat_slot: Mutex::new(None),
             model_candidates: Mutex::new(None),
         }
     })
@@ -681,6 +687,41 @@ const NARRATION_PROFILE: SpawnProfile = SpawnProfile {
     config: &[
         "web_search=\"disabled\"",
         "model_reasoning_effort=\"low\"",
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "features.view_image=false",
+        "features.image_generation=false",
+        "features.apps=false",
+        "features.plugins=false",
+        "features.multi_agent=false",
+        "features.memories=false",
+        "features.goals=false",
+        "features.js_repl=false",
+    ],
+};
+
+/// Tools of the synthesis turn.
+const SYNTHESIS_TOOLS: &[&str] = &["get_run_context", "check_coverage", "validate_synthesis", "finalize_report"];
+
+/// Portfolio synthesis: its own tools only, no web search and no shell — it
+/// puts the per-line conclusions in perspective, it does not research.
+/// (`features.*` keys: see `NARRATION_PROFILE`.)
+const SYNTHESIS_PROFILE: SpawnProfile = SpawnProfile {
+    mcp: McpTools::Only(SYNTHESIS_TOOLS),
+    interruptible: true,
+    run_credential: true,
+    config: &["web_search=\"disabled\"", "features.shell_tool=false", "features.unified_exec=false"],
+};
+
+/// Discussions with the user: the facts are in the prompt; the only Alfred
+/// tool is the read-only dossier (enforced by the MCP server, which refuses
+/// any other), no shell or app. Web search stays available for a question
+/// about the news of the day.
+const CHAT_PROFILE: SpawnProfile = SpawnProfile {
+    mcp: McpTools::Only(&[crate::chat_context::DOSSIER_TOOL]),
+    interruptible: false,
+    run_credential: true,
+    config: &[
         "features.shell_tool=false",
         "features.unified_exec=false",
         "features.view_image=false",
@@ -1084,13 +1125,15 @@ pub fn stop_app_server() {
             *guard = None;
         }
     }
-    // Tear down the dedicated narration slot too — it lives outside `slots`.
-    if let Ok(mut guard) = pool.narration_slot.lock() {
-        if let Some(ref mut client) = *guard {
-            crate::debug_log("codex app-server[narration]: stopping");
-            client.stop();
+    // The dedicated slots live outside `slots`: tear them down too.
+    for (label, slot) in [("narration", &pool.narration_slot), ("chat", &pool.chat_slot)] {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(ref mut client) = *guard {
+                crate::debug_log(&format!("codex app-server[{label}]: stopping"));
+                client.stop();
+            }
+            *guard = None;
         }
-        *guard = None;
     }
     // A restart usually means an auth/account change: the catalog and the
     // set of models the provider refuses may differ for the new account.
@@ -1127,30 +1170,25 @@ where
     client.run_call(Some(token), f)
 }
 
-/// Execute a closure with the dedicated narration app-server client.
+/// Execute a closure with a dedicated app-server client (narration, chat).
 ///
-/// Uses ONLY the reserved `narration_slot` — it never iterates or blocks on
-/// the analysis `slots`, so narration can never contend with line analysis
-/// for a process (and analysis can never contend with narration). The slot's
-/// codex process is started lazily on first use, so a session with narration
-/// disabled never pays the extra-process cost.
-///
-/// Single-consumer (only the narrator thread calls this), so locking the slot
-/// is contention-free in practice; the `Mutex` is just for `Send`/`Sync` and
-/// for safe teardown from `stop_app_server`.
-fn with_narration_app_server<F, R>(f: F) -> Result<R>
+/// Uses ONLY that reserved slot — it never iterates or blocks on the analysis
+/// `slots`, so neither side can contend with the other for a process. The
+/// slot's codex process is started lazily on first use.
+fn with_dedicated_app_server<F, R>(
+    slot: &Mutex<Option<AppServerClient>>,
+    label: &str,
+    profile: SpawnProfile,
+    f: F,
+) -> Result<R>
 where
     F: FnOnce(&mut AppServerClient) -> Result<R>,
 {
-    let pool = app_server_pool();
-    let mut guard = pool
-        .narration_slot
-        .lock()
-        .map_err(|e| anyhow!("codex_narration_slot_lock_poisoned:{e}"))?;
-    ensure_client(&mut guard, "narration", NARRATION_PROFILE)?;
+    let mut guard = slot.lock().map_err(|e| anyhow!("codex_{label}_slot_lock_poisoned:{e}"))?;
+    ensure_client(&mut guard, label, profile)?;
     let client = guard
         .as_mut()
-        .ok_or_else(|| anyhow!("codex_narration_app_server_not_running"))?;
+        .ok_or_else(|| anyhow!("codex_{label}_app_server_not_running"))?;
     f(client)
 }
 
@@ -1443,7 +1481,7 @@ pub fn run_codex_prompt_with_progress(
 
 /// Run a prompt via the dedicated narration app-server slot.
 ///
-/// Routes through `with_narration_app_server` (reserved slot spawned with
+/// Routes through `with_dedicated_app_server` (reserved slot spawned with
 /// `NARRATION_PROFILE`: no MCP server, no tools, low effort) so it never
 /// blocks behind in-flight line analysis, picks the light model family first
 /// (same refusal fallback as analysis) and starts an ephemeral thread with a
@@ -1462,7 +1500,7 @@ pub fn run_codex_prompt_narration(
             }
         }
     }
-    with_narration_app_server(|client| {
+    with_dedicated_app_server(&app_server_pool().narration_slot, "narration", NARRATION_PROFILE, |client| {
         crate::llm_models::run_with_model_fallback(
             client,
             crate::llm_models::unusable_models(),
@@ -1470,6 +1508,63 @@ pub fn run_codex_prompt_narration(
             |client, model| run_turn_with_model(client, model, prompt, &on_progress, NARRATION_THREAD),
         )
     })
+}
+
+/// One message of a discussion with the user, on the dedicated chat slot
+/// (`CHAT_PROFILE`). Returns the model's answer as text, without the working
+/// commentary that may precede it.
+pub fn run_chat_prompt(prompt: &str) -> Result<String> {
+    if let Some(slot) = CODEX_MOCK.get() {
+        if let Ok(guard) = slot.lock() {
+            if let Some(mock_fn) = *guard {
+                let reply = mock_fn(prompt)?;
+                return Ok(reply.get("agent_text").unwrap_or(&reply).as_str().unwrap_or_default().to_string());
+            }
+        }
+    }
+    with_dedicated_app_server(&app_server_pool().chat_slot, "chat", CHAT_PROFILE, |client| {
+        run_with_codex_model(client, |client, model| {
+            run_turn_messages(client, model, prompt, &None, ThreadOptions::default())
+        })
+    })
+    .map(|messages| messages.final_text())
+}
+
+/// The value of a completed turn: the JSON the model wrote, else a success
+/// marker (an MCP turn answers through its tool calls) with its answer.
+fn turn_value(messages: &TurnMessages) -> Value {
+    match messages.json(extract_json_from_output) {
+        Some(json) => json,
+        None => match messages.final_text() {
+            text if text.is_empty() => json!({"ok": true, "mcp_turn": true}),
+            text => json!({"ok": true, "mcp_turn": true, "agent_text": text}),
+        },
+    }
+}
+
+/// Feed an `item/agentMessage/delta` or an agent-message item (started or
+/// completed) to `messages`. Returns the size of a delta.
+fn record_agent_message(messages: &mut TurnMessages, params: &Value) -> usize {
+    let str_at = |pointer: &str| params.pointer(pointer).and_then(|v| v.as_str()).unwrap_or_default();
+    if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+        messages.push_delta(str_at("/itemId"), delta);
+        return delta.len();
+    }
+    if str_at("/item/type") == "agentMessage" {
+        messages.record(str_at("/item/id"), str_at("/item/phase"), str_at("/item/text"));
+    }
+    0
+}
+
+/// « calling X… » for a started tool-call item, else `None`. The app-server
+/// names the tool in `tool` (`name` / `toolName` on older item shapes).
+fn tool_call_label(params: &Value) -> Option<String> {
+    let item = params.get("item")?;
+    if !matches!(item.get("type")?.as_str()?, "mcpToolCall" | "functionCall" | "tool_use") {
+        return None;
+    }
+    let tool = ["tool", "name", "toolName"].iter().find_map(|key| item.get(*key)?.as_str()).unwrap_or("tool");
+    Some(format!("calling {tool}\u{2026}"))
 }
 
 /// Drive one full Codex turn on an already-acquired client: start a thread,
@@ -1493,6 +1588,17 @@ fn run_turn_with_model(
     on_progress: &Option<CodexProgressFn>,
     options: ThreadOptions,
 ) -> Result<Value> {
+    run_turn_messages(client, model, prompt, on_progress, options).map(|messages| turn_value(&messages))
+}
+
+/// The turn itself: what the model said, message by message.
+fn run_turn_messages(
+    client: &mut AppServerClient,
+    model: Option<&str>,
+    prompt: &str,
+    on_progress: &Option<CodexProgressFn>,
+    options: ThreadOptions,
+) -> Result<TurnMessages> {
     {
         // 1. Start a new thread
         let thread = start_thread(client, model, options)?;
@@ -1509,7 +1615,7 @@ fn run_turn_with_model(
         )?;
 
         // 3. Stream notifications until turn/completed
-        let mut agent_text = String::new();
+        let mut messages = TurnMessages::default();
         let mut bytes_received = 0usize;
         let mut phase = "thinking";
         let mut reasoning_count = 0u32;
@@ -1536,21 +1642,18 @@ fn run_turn_with_model(
                 JsonRpcMessage::Notification { ref method, ref params } => {
                     match method.as_str() {
                         "item/agentMessage/delta" => {
-                            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                                agent_text.push_str(delta);
-                                bytes_received += delta.len();
+                            let delta_len = record_agent_message(&mut messages, params);
+                            if delta_len > 0 {
+                                bytes_received += delta_len;
                                 if phase != "writing" {
                                     phase = "writing";
                                     if let Some(ref cb) = on_progress {
                                         cb(bytes_received, 0, "writing recommendation\u{2026}");
                                     }
-                                } else if bytes_received % 800 < delta.len() {
+                                } else if bytes_received % 800 < delta_len {
                                     if let Some(ref cb) = on_progress {
-                                        // Show a preview of the last ~50 chars being generated
-                                        let preview: String = agent_text.chars().rev().take(60).collect::<String>().chars().rev().collect();
-                                        let clean = preview.trim().replace('\n', " ");
-                                        // Take last 50 chars safely (chars, not bytes)
-                                        let display: String = clean.chars().rev().take(50).collect::<String>().chars().rev().collect();
+                                        // Preview of the last characters being generated
+                                        let display = messages.tail(50).trim().replace('\n', " ");
                                         if display.chars().count() > 10 {
                                             cb(bytes_received, 0, &format!("\u{2026}{display}"));
                                         } else {
@@ -1590,17 +1693,11 @@ fn run_turn_with_model(
                                         format!("searching: {}\u{2026}", { let mut e = 40.min(query.len()); while !query.is_char_boundary(e) { e -= 1; } &query[..e] })
                                     }
                                 }
-                                // MCP tool calls — Codex calling our alfred-mcp tools
-                                "mcpToolCall" | "functionCall" | "tool_use" => {
-                                    let tool_name = params
-                                        .get("item")
-                                        .and_then(|i| i.get("name").or_else(|| i.get("toolName")))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("tool");
-                                    format!("calling {tool_name}\u{2026}")
+                                "agentMessage" => {
+                                    record_agent_message(&mut messages, params);
+                                    String::new()
                                 }
-                                "agentMessage" => String::new(), // handled by delta
-                                _ => String::new(),
+                                _ => tool_call_label(params).unwrap_or_default(),
                             };
                             if !label.is_empty() {
                                 phase = "active";
@@ -1646,18 +1743,7 @@ fn run_turn_with_model(
                             if let (Some(cb), Some(label)) = (on_progress, crate::line_provenance::codex_web_search_label(params)) {
                                 cb(bytes_received, 0, &label);
                             }
-                            if let Some("agentMessage") =
-                                params.get("item").and_then(|i| i.get("type")).and_then(|v| v.as_str())
-                            {
-                                if let Some(text) =
-                                    params.get("item").and_then(|i| i.get("text")).and_then(|v| v.as_str())
-                                {
-                                    // Keep the last (longest) agent message — the final answer
-                                    if text.len() > agent_text.len() {
-                                        agent_text = text.to_string();
-                                    }
-                                }
-                            }
+                            record_agent_message(&mut messages, params);
                         }
                         "turn/plan/updated" => {
                             if let Some(explanation) = params.get("explanation").and_then(|v| v.as_str()) {
@@ -1690,14 +1776,7 @@ fn run_turn_with_model(
             }
         }
 
-        // 4. Extract JSON from accumulated agent text.
-        // In MCP mode, Codex produces commentary text + tool calls, not JSON.
-        // If no JSON found but the turn completed, return a success marker.
-        match extract_json_from_output(&agent_text) {
-            Some(json) => Ok(json),
-            None if agent_text.is_empty() => Ok(json!({"ok": true, "mcp_turn": true})),
-            None => Ok(json!({"ok": true, "mcp_turn": true, "agent_text": agent_text})),
-        }
+        Ok(messages)
     }
 }
 
@@ -1719,16 +1798,8 @@ pub fn run_synthesis_prompt(
             }
         }
     }
-    const SYNTHESIS_TOOLS: &[&str] = &[
-        "get_run_context", "check_coverage", "validate_synthesis", "finalize_report",
-    ];
     let token = InterruptToken::capture();
-    let mut client = AppServerClient::spawn(SpawnProfile {
-        mcp: McpTools::Only(SYNTHESIS_TOOLS),
-        config: &[],
-        interruptible: true,
-        run_credential: true,
-    })?;
+    let mut client = AppServerClient::spawn(SYNTHESIS_PROFILE)?;
     client.initialize()?;
     client.run_call(Some(token), |client| {
         run_with_codex_model(client, |client, model| {
@@ -1753,7 +1824,7 @@ fn run_synthesis_turn_with_model(
         "input": [{"type": "text", "text": prompt}],
     }))?;
 
-    let mut agent_text = String::new();
+    let mut messages = TurnMessages::default();
     let mut bytes_received = 0usize;
     loop {
         let msg = client.recv_turn_message()?;
@@ -1770,31 +1841,24 @@ fn run_synthesis_turn_with_model(
             JsonRpcMessage::Notification { ref method, ref params } => {
                 match method.as_str() {
                     "item/agentMessage/delta" => {
-                        if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                            agent_text.push_str(delta);
-                            bytes_received += delta.len();
+                        let delta_len = record_agent_message(&mut messages, params);
+                        if delta_len > 0 {
+                            bytes_received += delta_len;
                             if let Some(ref cb) = on_progress {
                                 cb(bytes_received, 0, "writing recommendation\u{2026}");
                             }
                         }
                     }
                     "item/completed" => {
-                        if let Some("agentMessage") = params.get("item").and_then(|i| i.get("type")).and_then(|v| v.as_str()) {
-                            if let Some(text) = params.get("item").and_then(|i| i.get("text")).and_then(|v| v.as_str()) {
-                                if text.len() > agent_text.len() { agent_text = text.to_string(); }
-                            }
-                        }
+                        record_agent_message(&mut messages, params);
                     }
                     "item/started" => {
+                        record_agent_message(&mut messages, params);
                         let item_type = params.get("item").and_then(|i| i.get("type")).and_then(|v| v.as_str()).unwrap_or("");
                         if let Some(ref cb) = on_progress {
                             let label = match item_type {
                                 "reasoning" => "analyzing data\u{2026}".to_string(),
-                                "mcpToolCall" => {
-                                    let tool = params.get("item").and_then(|i| i.get("tool")).and_then(|v| v.as_str()).unwrap_or("tool");
-                                    format!("calling {tool}\u{2026}")
-                                }
-                                _ => String::new(),
+                                _ => tool_call_label(params).unwrap_or_default(),
                             };
                             if !label.is_empty() { cb(bytes_received, 0, &label); }
                         }
@@ -1827,11 +1891,7 @@ fn run_synthesis_turn_with_model(
         }
     }
 
-    match extract_json_from_output(&agent_text) {
-        Some(json) => Ok(json),
-        None if agent_text.is_empty() => Ok(json!({"ok": true, "mcp_turn": true})),
-        None => Ok(json!({"ok": true, "mcp_turn": true, "agent_text": agent_text})),
-    }
+    Ok(turn_value(&messages))
 }
 
 // ── Session management (OpenAI auth) ──────────────────────────────
@@ -2899,18 +2959,49 @@ mod tests {
         assert!(analysis.contains("'--mcp-server', '--data-dir', 'C:/data'"));
         assert!(analysis.contains(ALFRED_MCP_APPROVAL_OVERRIDE));
         assert!(!analysis.contains("web_search"));
-        let synthesis = app_server_args(
-            SpawnProfile {
-                mcp: McpTools::Only(&["check_coverage", "finalize_report"]),
-                config: &[],
-                interruptible: true,
-                run_credential: true,
-            },
-            "alfred",
-            "d",
-        )
-        .join(" ");
-        assert!(synthesis.contains("'--tools', 'check_coverage,finalize_report'"));
+        let synthesis = app_server_args(SYNTHESIS_PROFILE, "alfred", "d").join(" ");
+        assert!(synthesis.contains("'--tools', 'get_run_context,check_coverage,validate_synthesis,finalize_report'"));
+        for off in ["web_search=\"disabled\"", "features.shell_tool=false", "features.unified_exec=false"] {
+            assert!(synthesis.contains(off), "the synthesis does no research: {off}");
+        }
+    }
+
+    #[test]
+    fn the_chat_app_server_exposes_only_the_read_only_dossier() {
+        let args = app_server_args(CHAT_PROFILE, "alfred", "d").join(" ");
+        assert!(args.contains("'--tools', 'get_line_dossier'"), "{args}");
+        assert!(args.contains("features.shell_tool=false") && args.contains("features.unified_exec=false"), "{args}");
+        assert!(!args.contains("web_search"), "{args}");
+    }
+
+    #[test]
+    fn tool_calls_are_named_whatever_the_item_shape() {
+        let label = |item: Value| tool_call_label(&json!({ "item": item }));
+        for key in ["tool", "name", "toolName"] {
+            let mut item = json!({ "type": "mcpToolCall", "server": "alfred-mcp" });
+            item[key] = json!("get_line_data");
+            assert_eq!(label(item).as_deref(), Some("calling get_line_data\u{2026}"), "{key}");
+        }
+        assert_eq!(label(json!({ "type": "mcpToolCall" })).as_deref(), Some("calling tool\u{2026}"));
+        assert_eq!(label(json!({ "type": "reasoning" })), None);
+    }
+
+    /// The app-server's own notifications: commentary, then the answer.
+    #[test]
+    fn a_turn_keeps_the_final_answer_apart_from_the_commentary() {
+        let mut messages = TurnMessages::default();
+        for params in [
+            json!({ "item": { "type": "agentMessage", "id": "m1", "text": "", "phase": "commentary" } }),
+            json!({ "itemId": "m1", "delta": "Je vais verifier, longuement, chaque ligne." }),
+            json!({ "item": { "type": "agentMessage", "id": "m1", "text": "Je vais verifier, longuement, chaque ligne.", "phase": "commentary" } }),
+            json!({ "itemId": "m2", "delta": "Tu as raison." }),
+            json!({ "item": { "type": "agentMessage", "id": "m2", "text": "Tu as raison.", "phase": "final_answer" } }),
+        ] {
+            record_agent_message(&mut messages, &params);
+        }
+        assert_eq!(messages.final_text(), "Tu as raison.");
+        assert_eq!(turn_value(&messages)["agent_text"], "Tu as raison.");
+        assert_eq!(turn_value(&TurnMessages::default()), json!({ "ok": true, "mcp_turn": true }));
     }
 
     #[test]
@@ -2932,6 +3023,7 @@ mod tests {
             pool.narration_slot.lock().unwrap().is_none(),
             "narration slot must be None after stop_app_server"
         );
+        assert!(pool.chat_slot.lock().unwrap().is_none(), "chat slot must be None after stop_app_server");
     }
 
     // ── Stop reaches running turns (2026-12) ─────────────────────────

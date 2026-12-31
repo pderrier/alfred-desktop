@@ -18,6 +18,7 @@
 //! Prompts, tools, parsing and validation are identical for both credentials
 //! (`docs/llm-mode-parity-contract.md`).
 
+use crate::llm_parsing::TurnMessages;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::hash::{Hash, Hasher};
@@ -339,22 +340,20 @@ fn data_dir() -> PathBuf {
 
 // ── Tool definitions (Responses API format) ───────────────────────
 
-/// Tools offered to the model: the alfred-mcp function tools only for
-/// `ToolScope::McpTools`; the hosted web search whenever it is allowed.
+/// Tools offered to the model: the alfred-mcp functions and the hosted web
+/// search `scope` allows (`web_search`: the account supports it).
 pub(crate) fn build_tools(scope: ToolScope, web_search: bool) -> Vec<Value> {
-    let mut tools: Vec<Value> = match scope {
-        ToolScope::McpTools => crate::mcp_server::tool_definitions_openai()
-            .into_iter()
-            .map(|t| json!({
-                "type": "function",
-                "name": t.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
-                "description": t.get("description").and_then(|v| v.as_str()).unwrap_or_default(),
-                "parameters": t.get("parameters").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
-            }))
-            .collect(),
-        ToolScope::WebSearchOnly => Vec::new(),
-    };
-    if web_search {
+    let mut offered = crate::mcp_server::tool_definitions_openai();
+    offered.push(crate::mcp_server::openai_definition(&crate::chat_context::dossier_tool_definition()));
+    let mut tools: Vec<Value> = offered
+        .into_iter()
+        .filter(|t| scope.allows_function(t.get("name").and_then(|v| v.as_str()).unwrap_or_default()))
+        .map(|mut t| {
+            t["type"] = json!("function");
+            t
+        })
+        .collect();
+    if web_search && scope.allows_web_search() {
         // Native web search — model decides when to search
         tools.push(json!({"type": "web_search_preview"}));
     }
@@ -571,6 +570,21 @@ pub fn run_prompt(
     artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
     scope: ToolScope,
 ) -> Result<Value> {
+    run_messages(prompt, timeout_ms, on_progress, artifacts, scope).map(|messages| final_value(&messages, artifacts))
+}
+
+/// `run_prompt` for a text answer: the model's final message, as is.
+pub fn run_text_prompt(prompt: &str, timeout_ms: u64, scope: ToolScope) -> Result<String> {
+    run_messages(prompt, timeout_ms, None, None, scope).map(|messages| messages.final_text())
+}
+
+fn run_messages(
+    prompt: &str,
+    timeout_ms: u64,
+    on_progress: Option<ProgressFn>,
+    artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+    scope: ToolScope,
+) -> Result<TurnMessages> {
     // Issued now: a Stop from here on interrupts the call (see
     // `llm_backend::interrupt_in_flight`).
     let interrupt = InterruptToken::capture();
@@ -583,7 +597,7 @@ pub fn run_prompt(
         |_| select_model(&auth),
         |_, model| {
             let model = model.unwrap_or(crate::llm_models::LAST_RESORT_API_MODEL);
-            run_prompt_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth, scope, interrupt)
+            run_messages_with_model(prompt, timeout_ms, &on_progress, artifacts, model, &auth, scope, interrupt)
         },
     )
 }
@@ -640,16 +654,16 @@ pub fn run_narration_prompt(prompt: &str, timeout_ms: u64, on_progress: Option<P
                     RoundError::Failed(err) => err,
                     RoundError::WebSearchRejected(msg) => anyhow!(msg),
                 })?;
-            let (_, text) = collect_output(&streamed.output_items, 1, &None);
-            Ok(json!({ "text": text.trim() }))
+            let (_, messages) = collect_output(&streamed.output_items, 1, &None);
+            Ok(json!({ "text": messages.final_text() }))
         },
     )
 }
 
 /// Final answer of a completed tool loop.
-fn final_value(final_text: &str, artifacts: Option<&crate::agentos_artifacts::ArtifactContext>) -> Value {
+fn final_value(messages: &TurnMessages, artifacts: Option<&crate::agentos_artifacts::ArtifactContext>) -> Value {
     // Same behavior as Codex: try JSON extraction, fall back to success marker
-    let extracted = extract_json_result(final_text).ok();
+    let extracted = messages.json(|text| extract_json_result(text).ok());
     if let Some(ctx) = artifacts {
         crate::agentos_artifacts::record_decision(
             ctx,
@@ -660,11 +674,13 @@ fn final_value(final_text: &str, artifacts: Option<&crate::agentos_artifacts::Ar
             None,
         );
     }
-    extracted.unwrap_or_else(|| json!({"ok": true, "mcp_turn": true, "agent_text_chars": final_text.len()}))
+    extracted.unwrap_or_else(|| json!({"ok": true, "mcp_turn": true, "agent_text_chars": messages.final_text().len()}))
 }
 
-/// Execute one round's function calls; returns their `function_call_output` items.
+/// Execute one round's function calls; returns their `function_call_output`
+/// items. A function outside `scope` is refused, never run.
 fn execute_tool_calls(
+    scope: ToolScope,
     function_calls: &[(String, String, String)],
     round: usize,
     on_progress: &Option<ProgressFn>,
@@ -695,7 +711,11 @@ fn execute_tool_calls(
         }
 
         let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
-        let tool_result = crate::mcp_server::dispatch_tool_direct(&dd, name, &args);
+        let tool_result = if scope.allows_function(name) {
+            crate::mcp_server::dispatch_tool_direct(&dd, name, &args)
+        } else {
+            json!({ "error": format!("tool_not_available:{name}") })
+        };
         let result_str = if let Some(s) = tool_result.as_str() {
             s.to_string()
         } else {
@@ -711,17 +731,17 @@ fn execute_tool_calls(
     outputs
 }
 
-/// Split a round's output items into function calls and final text.
-fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<ProgressFn>) -> (Vec<(String, String, String)>, String) {
+/// Split a round's output items into function calls and messages.
+fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<ProgressFn>) -> (Vec<(String, String, String)>, TurnMessages) {
     let mut function_calls: Vec<(String, String, String)> = Vec::new(); // (call_id, name, arguments)
-    let mut final_text = String::new();
+    let mut messages = TurnMessages::default();
     if let Some(ref cb) = on_progress {
         crate::line_provenance::native_web_search_labels(output_items).iter().for_each(|label| cb(0, round, label));
     }
     let str_of = |item: &Value, key: &str, default: &str| -> String {
         item.get(key).and_then(|v| v.as_str()).unwrap_or(default).to_string()
     };
-    for item in output_items {
+    for (index, item) in output_items.iter().enumerate() {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or_default();
         match item_type {
             "function_call" => function_calls.push((
@@ -730,12 +750,14 @@ fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<Pro
                 str_of(item, "arguments", "{}"),
             )),
             "message" => {
+                let id = index.to_string();
+                messages.record(&id, &str_of(item, "phase", ""), "");
                 // Extract text from content array
                 if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
                     for part in content {
                         if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
                             if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                final_text.push_str(text);
+                                messages.push_delta(&id, text);
                             }
                         }
                     }
@@ -755,13 +777,13 @@ fn collect_output(output_items: &[Value], round: usize, on_progress: &Option<Pro
             }
         }
     }
-    (function_calls, final_text)
+    (function_calls, messages)
 }
 
 /// One full Responses-API tool loop with an explicit model. `interrupt`
 /// stops it between rounds and mid-request (`call_responses_streamed`).
 #[allow(clippy::too_many_arguments)]
-fn run_prompt_with_model(
+fn run_messages_with_model(
     prompt: &str,
     timeout_ms: u64,
     on_progress: &Option<ProgressFn>,
@@ -770,7 +792,7 @@ fn run_prompt_with_model(
     auth: &NativeAuth,
     scope: ToolScope,
     interrupt: InterruptToken,
-) -> Result<Value> {
+) -> Result<TurnMessages> {
     let kind = auth.kind();
     if let Some(ctx) = artifacts {
         crate::agentos_artifacts::merge_runtime_data(ctx, json!({ "model": model, "auth_source": kind.label() }));
@@ -824,15 +846,15 @@ fn run_prompt_with_model(
             }
         }
 
-        let (function_calls, final_text) = collect_output(&streamed.output_items, round, on_progress);
+        let (function_calls, messages) = collect_output(&streamed.output_items, round, on_progress);
 
         // If no function calls, we have the final response
         if function_calls.is_empty() {
             crate::debug_log(&format!(
                 "openai_client: completed in {round} rounds, {} chars",
-                final_text.len()
+                messages.final_text().len()
             ));
-            return Ok(final_value(&final_text, artifacts));
+            return Ok(messages);
         }
 
         // Another round would resend the whole conversation (under the
@@ -845,7 +867,7 @@ fn run_prompt_with_model(
                 names.join(",")
             ));
         }
-        let tool_outputs = execute_tool_calls(&function_calls, round, on_progress, artifacts);
+        let tool_outputs = execute_tool_calls(scope, &function_calls, round, on_progress, artifacts);
         conversation.record_round(streamed.response_id, &streamed.output_items, tool_outputs);
     }
 }
@@ -1684,6 +1706,22 @@ mod tests {
 
     // ── Line-call tool scope, Retry-After, retry telemetry ──────────────
 
+    /// One call with an explicit model, as `run_prompt` returns it.
+    #[allow(clippy::too_many_arguments)]
+    fn run_prompt_with_model(
+        prompt: &str,
+        timeout_ms: u64,
+        on_progress: &Option<ProgressFn>,
+        artifacts: Option<&crate::agentos_artifacts::ArtifactContext>,
+        model: &str,
+        auth: &NativeAuth,
+        scope: ToolScope,
+        interrupt: InterruptToken,
+    ) -> Result<Value> {
+        run_messages_with_model(prompt, timeout_ms, on_progress, artifacts, model, auth, scope, interrupt)
+            .map(|messages| final_value(&messages, artifacts))
+    }
+
     /// Collects the labels a call reports through its progress callback.
     fn label_sink() -> (Option<ProgressFn>, std::sync::Arc<Mutex<Vec<String>>>) {
         let labels = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1699,6 +1737,26 @@ mod tests {
         let mcp = build_tools(ToolScope::McpTools, true);
         assert!(mcp.iter().filter(|t| t["type"] == "function").count() > 5, "MCP scope keeps the function tools");
         assert_eq!(ToolScope::WebSearchOnly.max_rounds(), 1);
+    }
+
+    #[test]
+    fn a_chat_offers_and_runs_only_the_read_only_dossier() {
+        let names = |scope| -> Vec<String> {
+            build_tools(scope, true).iter().filter_map(|t| Some(t.get("name")?.as_str()?.to_string())).collect()
+        };
+        assert_eq!(names(ToolScope::Chat), vec![crate::chat_context::DOSSIER_TOOL]);
+        assert!(!names(ToolScope::McpTools).contains(&crate::chat_context::DOSSIER_TOOL.to_string()));
+        assert!(build_tools(ToolScope::NoTools, true).is_empty(), "no web search either");
+        let calls = vec![("c1".to_string(), "finalize_report".to_string(), "{}".to_string())];
+        let out = execute_tool_calls(ToolScope::Chat, &calls, 1, &None, None);
+        assert!(out[0]["output"].as_str().unwrap().contains("tool_not_available:finalize_report"), "{out:?}");
+    }
+
+    #[test]
+    fn a_text_answer_leaves_the_commentary_out() {
+        let items = [("commentary", "Je verifie."), ("final_answer", "Tu as raison.")]
+            .map(|(phase, text)| json!({ "type": "message", "phase": phase, "content": [{ "type": "output_text", "text": text }] }));
+        assert_eq!(collect_output(&items, 1, &None).1.final_text(), "Tu as raison.");
     }
 
     fn scripted_native_auth(base: &str) -> NativeAuth {

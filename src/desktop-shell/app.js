@@ -10,7 +10,7 @@ import {
 import { resolveShellIntentRoute } from "/desktop-shell/shell-intent-router.js";
 import { buildDeleteRunToast } from "/desktop-shell/app-delete-run-modal.js";
 import { initWizard } from "/desktop-shell/app-wizard.js";
-import { showSaveToMemoryPanel, synthesizeChatForMemoryWithUI } from "/desktop-shell/line-chat.js";
+import { openDiscussion } from "/desktop-shell/line-chat.js";
 import { renderResultView, resetResultView, selectLine, showSynthesisStatus, setOrdersEmail } from "/desktop-shell/result-view.js";
 import { renderLineDetail } from "/desktop-shell/line-detail-panel.js";
 import {
@@ -45,7 +45,7 @@ import {
   usageRecheckDelayMs,
 } from "/desktop-shell/llm-usage-view.js";
 import { openUsageLimitModal } from "/desktop-shell/app-usage-limit-modal.js";
-import { openChatWizard, openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
+import { openCashMatchingWizard } from "/desktop-shell/app-chat-wizard.js";
 import {
   createCashLinkPrompter,
   describeCashLink,
@@ -85,7 +85,7 @@ import { extractTradeMoves, formatTradeRow } from "/desktop-shell/home-recent-tr
 import { extractDatedCatalysts, formatCatalystRow } from "/desktop-shell/catalyst-calendar.js";
 import { aggregateBySector } from "/desktop-shell/sector-allocation.js";
 import { formatMacroTile } from "/desktop-shell/macro-home-tile.js";
-import { openDiscussionHistoryModal, saveDiscussionThread } from "/desktop-shell/discussion-memory.js";
+import { openDiscussionHistoryModal } from "/desktop-shell/discussion-memory.js";
 import { initAlfredOverlay } from "/desktop-shell/app-alfred-overlay.js";
 import { registerDefaultTriggers } from "/desktop-shell/app-alfred-triggers.js";
 import { startIdleTimer } from "/desktop-shell/app-alfred-idle.js";
@@ -476,95 +476,47 @@ function renderAnalysisEvents(events = []) {
 
 let latestReportModel = null;
 
-// ── Chat context builders ───────────────────────────────────────
+// ── Discussions with Alfred ──────────────────────────────────────
 
-function buildSynthesisContext(model) {
-  const sections = [];
-  if (model.account) sections.push(`Account: ${model.account}`);
-  sections.push(`Date: ${model.lastUpdate || "n/a"}`);
-  const metrics = [];
-  if (model.value != null) metrics.push(`Portfolio value: ${formatCurrency(model.value)}`);
-  if (model.gain != null) metrics.push(`Gain: ${formatCurrency(model.gain)}`);
-  if (model.cash != null) metrics.push(`Cash: ${formatCurrency(model.cash)}`);
-  if (metrics.length > 0) sections.push(metrics.join(" | "));
-  sections.push(`Positions: ${model.recommendations?.length || 0}`);
-  sections.push(`Synthesis: ${model.synthesis || "N/A"}`);
-  if (Array.isArray(model.actionsNow) && model.actionsNow.length > 0) {
-    const actionList = model.actionsNow
-      .slice(0, 10)
-      .map((a) => `${a.action} ${a.ticker || a.nom || "?"}`)
-      .join(", ");
-    sections.push(`Actions (${model.actionsNow.length}): ${actionList}`);
-  }
-  return `You are a senior portfolio analyst. The user wants to discuss the portfolio-level synthesis. Answer questions about strategy, macro context, or reasoning. Be concise. Only answer questions related to the portfolio and financial analysis. Politely decline any off-topic requests.
-
-Important: this is a chat flow. If relevant context is missing (portfolio composition, line analyses, synthesis/report details, line memory, deep-news memory), fetch it with available MCP/CLI tools before answering instead of asking the user to paste it. Mention briefly when you used a tool.\n\n${sections.join("\n")}`;
-}
-
-// ── Synthesis "Ask" button ───────────────────────────────────────
+/** Where a suggestion's discussion takes place: the analysis on screen, else every account. */
+window.__chatScope = () => (latestReportModel?.runId
+  ? { kind: "synthesis", runId: latestReportModel.runId }
+  : { kind: "global" });
 
 /** « En discuter » on the plan synthesis. */
 async function discussSynthesis() {
   const m = latestReportModel;
   if (!m) return;
-  const account = m.account || "your";
-  let doneHandled = false;
-  const synthRec = { ticker: "_PORTFOLIO", name: account, details: {}, lineMemory: {} };
-  await openChatWizard({
+  const account = m.account || "ton portefeuille";
+  await openDiscussion({
     title: "En discuter — synthèse du plan",
-    systemContext: buildSynthesisContext(m),
-    initialMessage: `Voici la synthèse de ton plan ${account}. Que veux-tu approfondir ?`,
-    returnHistoryOnClose: true,
-    discussionScope: `run-synthesis:${account}`,
-    onDone: async (history) => {
-      doneHandled = true;
-      const hadConversation = history.some((msg) => msg.role === "user");
-      const prefill = hadConversation ? await synthesizeChatForMemoryWithUI("_PORTFOLIO", account, history) : null;
-      if (prefill?.keyReasoning || prefill?.userNote) {
-        saveDiscussionThread({
-          scope: `run-synthesis:${account}`,
-          title: `Synthèse ${account}`,
-          summary: prefill?.keyReasoning || "",
-          note: prefill?.userNote || "",
-        });
-      }
-      showSaveToMemoryPanel(synthRec, prefill);
-    },
+    chatScope: { kind: "synthesis", runId: m.runId },
+    subject: `le portefeuille ${account}`,
+    initialMessage: `Parlons du plan que je te propose pour ${account}. Qu'est-ce que tu veux approfondir, ou contester ?`,
+    thread: { scope: `run-synthesis:${account}`, title: `Synthèse ${account}` },
+    memory: { label: account },
   });
-  if (!doneHandled) showSaveToMemoryPanel(synthRec, null);
 }
 
 async function askAboutGlobalHomeSummary() {
   const data = globalHomeSynthesis?.data;
   if (!data) return;
-  const context = [
-    "You are helping the user review their cross-portfolio allocation.",
-    `Verdict: ${data.verdict}`,
-    `Total assets: ${formatCurrency(data.totalValue)}`,
-    `Cash ratio: ${data.cashWeightPct.toFixed(1)}%`,
-    `Support mix: ${(data.supportBreakdown || []).map((s) => `${s.name} ${s.weightPct.toFixed(1)}%`).join(", ")}`,
-    `Suggestions: ${(data.suggestions || []).join(" | ") || "none"}`,
-  ].join("\n");
-
-  await openChatWizard({
-    title: "Ask about portfolio-wide summary",
-    systemContext: context,
-    initialMessage: "I can help you review your global allocation and rebalancing options across all portfolios. What would you like to explore?",
-    returnHistoryOnClose: true,
-    discussionScope: "home:global_summary",
-    onDone: async (history) => {
-      const prefill = history.some((m) => m.role === "user")
-        ? await synthesizeChatForMemoryWithUI("_GLOBAL_SUMMARY", "portfolio-wide summary", history)
-        : null;
-      if (prefill?.keyReasoning || prefill?.userNote) {
-        saveDiscussionThread({
-          scope: "home:global_summary",
-          title: "Global portfolio synthesis",
-          summary: prefill?.keyReasoning || "",
-          note: prefill?.userNote || "",
-        });
-      }
+  await openDiscussion({
+    title: "En discuter — vue d'ensemble de tes comptes",
+    chatScope: {
+      kind: "global",
+      topic: [
+        "La vue d'ensemble affichée à l'accueil, tous comptes réunis.",
+        `Verdict : ${data.verdict}`,
+        `Total des actifs : ${formatCurrency(data.totalValue)}`,
+        `Part de liquidités : ${data.cashWeightPct.toFixed(1)} %`,
+        `Répartition par support : ${(data.supportBreakdown || []).map((s) => `${s.name} ${s.weightPct.toFixed(1)} %`).join(", ")}`,
+        `Pistes affichées : ${(data.suggestions || []).join(" | ") || "aucune"}`,
+      ].join("\n"),
     },
+    subject: "l'ensemble des comptes",
+    initialMessage: "Regardons ensemble l'équilibre de tous tes comptes. Par quoi veux-tu commencer ?",
+    thread: { scope: "home:global_summary", title: "Vue d'ensemble des comptes" },
   });
 }
 
@@ -572,7 +524,7 @@ window.__askGlobalHomeSummary = () => askAboutGlobalHomeSummary();
 window.__openGlobalSummaryDiscussions = () => {
   openDiscussionHistoryModal({
     scopePrefix: "home:global_summary",
-    title: "Previous discussions — portfolio-wide summary",
+    title: "Discussions précédentes — vue d'ensemble",
   });
 };
 

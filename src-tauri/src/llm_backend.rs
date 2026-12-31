@@ -166,10 +166,16 @@ pub enum ToolScope {
     McpTools,
     /// Web search only (hosted, runs inside the response), one model
     /// response: prompts that ask for a JSON answer the caller validates and
-    /// persists in Rust (native line analysis, native synthesis). Under the
+    /// persists in Rust (native line analysis). Under the
     /// ChatGPT plan (store:false) every extra round would resend the whole
     /// conversation, so none is allowed.
     WebSearchOnly,
+    /// No tool at all, one model response: the prompt carries everything
+    /// (native synthesis, discussion summary).
+    NoTools,
+    /// A discussion with the user: the read-only line dossier and the web
+    /// search, a short tool loop.
+    Chat,
 }
 
 impl ToolScope {
@@ -177,7 +183,22 @@ impl ToolScope {
     pub fn max_rounds(self) -> usize {
         match self {
             Self::McpTools => 30,
-            Self::WebSearchOnly => 1,
+            Self::WebSearchOnly | Self::NoTools => 1,
+            Self::Chat => 4,
+        }
+    }
+
+    /// Whether the hosted web search may be offered.
+    pub fn allows_web_search(self) -> bool {
+        self != Self::NoTools
+    }
+
+    /// Whether an alfred-mcp function tool may be offered and executed.
+    pub fn allows_function(self, name: &str) -> bool {
+        match self {
+            Self::McpTools => name != crate::chat_context::DOSSIER_TOOL,
+            Self::Chat => name == crate::chat_context::DOSSIER_TOOL,
+            Self::WebSearchOnly | Self::NoTools => false,
         }
     }
 }
@@ -289,6 +310,17 @@ pub fn run_prompt_narration(
         return crate::openai_client::run_narration_prompt(prompt, timeout_ms, on_progress);
     }
     crate::codex::run_codex_prompt_narration(prompt, timeout_ms, on_progress)
+}
+
+/// One prompt whose answer is TEXT for the user (discussion, its summary):
+/// the model's final answer only, in either mode. `scope` is what the native
+/// call may use; codex discussions run on their own app-server, limited to the
+/// same read-only tool (`codex::CHAT_PROFILE`).
+pub fn run_text_prompt(prompt: &str, timeout_ms: u64, scope: ToolScope) -> Result<String> {
+    if resolve_backend() == "native" {
+        return crate::openai_client::run_text_prompt(prompt, timeout_ms, scope);
+    }
+    crate::codex::run_chat_prompt(prompt)
 }
 
 /// Execute a prompt through the active backend.

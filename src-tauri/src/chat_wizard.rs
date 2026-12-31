@@ -1,171 +1,119 @@
-//! Chat wizard — lightweight LLM chat for user-facing decision flows.
-//!
-//! Provides a simple multi-turn conversation interface. The frontend sends
-//! a system context (describing the decision to make) plus the user's message,
-//! and receives the LLM's text response. No streaming — just a quick text
-//! exchange suitable for short wizard interactions, while keeping the same
-//! backend/tool behavior as the main analysis runtime.
+//! Discussions with Alfred: one message, what is kept of a discussion, and
+//! where it is stored. The UI names the place of the discussion
+//! ([`ChatScope`]); persona and facts come from `chat_context`, the tool limits
+//! from `llm_backend::run_text_prompt`. Same behaviour in every LLM mode.
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-/// Tauri command: send a message to the LLM in a chat wizard context.
-///
-/// `context` — system prompt describing the decision (e.g., cash account matching)
-/// `history` — array of `{ role, content }` objects (prior messages in this conversation)
-/// `user_message` — the latest user input
-///
-/// Returns `{ "response": "..." }` with the assistant's reply.
-pub fn chat_wizard_send_impl(
-    context: String,
-    history: Vec<Value>,
-    user_message: String,
-) -> Result<Value> {
-    // Route through the regular backend pipeline for all backends.
-    let backend = crate::llm_backend::current_backend_name();
+use crate::chat_context::{self, ChatScope};
+use crate::llm_backend::{run_text_prompt, ToolScope};
+
+/// Time allowed to one answer (native; a codex turn has no deadline).
+const CHAT_TIMEOUT_MS: u64 = 120_000;
+
+/// The user's message to Alfred. `history`: the prior `{ role, content }`
+/// messages. Returns `{ "response": "…" }`.
+pub fn chat_wizard_send_impl(scope: ChatScope, history: Vec<Value>, user_message: String) -> Result<Value> {
+    let context = chat_context::build(&scope)?;
     crate::debug_log(&format!(
-        "chat_wizard: sending via {backend}, {} history messages",
-        history.len()
+        "chat: scope={} via {}, {} history messages, context {} chars",
+        scope.kind,
+        crate::llm_backend::current_backend_name(),
+        history.len(),
+        context.chars().count()
     ));
-
-    let response_text = call_via_backend(&context, &history, &user_message)?;
-
-    Ok(json!({ "response": response_text }))
+    let prompt = build_chat_prompt(&context, &history, &user_message);
+    let response = run_text_prompt(&prompt, CHAT_TIMEOUT_MS, ToolScope::Chat)?;
+    Ok(json!({ "response": response }))
 }
 
-fn build_backend_prompt(context: &str, history: &[Value], user_message: &str) -> String {
-    let mut prompt = format!("System: {context}\n\n");
-    for msg in history {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-        let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        prompt.push_str(&format!("{role}: {content}\n\n"));
-    }
-    prompt.push_str(&format!("user: {user_message}\n\nassistant:"));
-    prompt
+/// The messages as a transcript, one paragraph each.
+fn transcript(history: &[Value]) -> String {
+    history
+        .iter()
+        .map(|message| {
+            let field = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or("").trim();
+            let who = if field("role") == "assistant" { "Alfred" } else { "Utilisateur" };
+            format!("{who} : {}", field("content"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-fn extract_chat_text(result: &Value) -> Result<String> {
-    // 1. OpenAI format: choices[0].message.content
-    if let Some(text) = result
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|msg| msg.get("content"))
-        .and_then(|c| c.as_str())
-    {
-        return Ok(text.to_string());
-    }
-    // 2. Codex MCP turn wraps natural language in agent_text
-    if let Some(text) = result.get("agent_text").and_then(|v| v.as_str()) {
-        return Ok(text.to_string());
-    }
-    // 3. Plain string result
-    if let Some(text) = result.as_str() {
-        return Ok(text.to_string());
-    }
-    // 4. Fallback — should not happen, but better than raw JSON
-    Err(anyhow!("chat_wizard_unexpected_response_shape"))
+fn build_chat_prompt(context: &str, history: &[Value], user_message: &str) -> String {
+    let mut messages = history.to_vec();
+    messages.push(json!({ "role": "user", "content": user_message }));
+    format!(
+        "{context}\n\nCONVERSATION\n{}\n\nReponds a son dernier message, directement, sans annoncer ce que tu vas faire.",
+        transcript(&messages)
+    )
 }
 
-fn call_via_backend_with_runner<F>(
-    context: &str,
-    history: &[Value],
-    user_message: &str,
-    run_prompt: F,
-) -> Result<String>
-where
-    F: Fn(&str, u64) -> Result<Value>,
-{
-    let prompt = build_backend_prompt(context, history, user_message);
+/// What to keep of a discussion, in the user's memory.
+const SUMMARY_BRIEF: &str = "Voici une discussion entre Alfred, conseiller financier, et la personne qu'il conseille, a propos de {subject}.
+Releve ce qu'il faut en retenir pour les prochaines analyses. Reponds uniquement par ce JSON :
+{\"note\": \"…\", \"raisonnement\": \"…\"}
+- note : ce que l'UTILISATEUR pense, veut ou a decide (conviction, objectif de prix, fait qu'il a appris a Alfred, limite, decision), a la premiere personne, avec ses chiffres exacts, en une ou deux phrases. Chaine vide s'il n'a rien affirme.
+- raisonnement : la conclusion a laquelle la discussion est arrivee et pourquoi, en 2 a 4 phrases. Chaine vide s'il n'y en a pas.
+N'y mets ni les questions restees sans reponse, ni une difficulte technique d'Alfred (donnee inaccessible, outil, erreur), ni une proposition d'Alfred que l'utilisateur n'a pas reprise. N'invente rien. Ecris en francais accentue.";
 
-    let timeout_ms: u64 = std::env::var("CODEX_PROXY_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30_000);
-
-    let result = run_prompt(&prompt, timeout_ms)?;
-    extract_chat_text(&result)
+/// What the user said and what was concluded: `{ "note", "reasoning" }`,
+/// proposed to him before anything is saved.
+pub fn summarize_discussion(subject: &str, history: &[Value]) -> Result<Value> {
+    let prompt = format!("{}\n\nDISCUSSION\n{}", SUMMARY_BRIEF.replace("{subject}", subject.trim()), transcript(history));
+    parse_summary(&run_text_prompt(&prompt, CHAT_TIMEOUT_MS, ToolScope::NoTools)?)
 }
 
-/// Route chat wizard turns through the same backend abstraction as analysis.
-fn call_via_backend(context: &str, history: &[Value], user_message: &str) -> Result<String> {
-    call_via_backend_with_runner(context, history, user_message, |prompt, timeout_ms| {
-        crate::llm_backend::run_prompt(prompt, timeout_ms, None)
-    })
+fn parse_summary(answer: &str) -> Result<Value> {
+    let kept = crate::llm_parsing::extract_json_object(answer).ok_or_else(|| anyhow!("discussion_summary_invalid"))?;
+    let field = |key: &str| kept.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    Ok(json!({ "note": field("note"), "reasoning": field("raisonnement") }))
+}
+
+/// Store what the user kept of a discussion where its scope says: the line's
+/// memory, or that of the analysed account.
+pub fn save_discussion(
+    scope: &ChatScope,
+    note: Option<&str>,
+    reasoning: Option<&str>,
+    news_themes: Option<Vec<String>>,
+) -> Result<()> {
+    let run_id = scope.run_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let run_state = crate::run_state::load_run_for_view(run_id.ok_or_else(|| anyhow!("discussion_run_id_required"))?)?;
+    match scope.kind.as_str() {
+        "line" => {
+            let ticker = scope.ticker.as_deref().unwrap_or_default();
+            let resolved = crate::native_mcp_analysis::lookup_resolved_symbol_from_state_value(&run_state, ticker);
+            crate::native_mcp_analysis::save_line_statement(ticker, resolved.as_deref(), note, reasoning, news_themes)
+        }
+        "synthesis" => {
+            let account = run_state.get("account").and_then(Value::as_str).unwrap_or_default();
+            crate::native_mcp_analysis::save_account_statement(account, note, reasoning)
+        }
+        other => Err(anyhow!("discussion_scope_not_saved:{other}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_backend_prompt, call_via_backend_with_runner, extract_chat_text};
-    use serde_json::json;
+    use super::*;
 
     #[test]
-    fn build_backend_prompt_preserves_roles_and_order() {
-        let prompt = build_backend_prompt(
-            "You are a helper.",
-            &[
-                json!({"role":"assistant","content":"Hello"}),
-                json!({"role":"user","content":"Need context"}),
-            ],
-            "What changed?",
-        );
-
-        assert!(prompt.starts_with("System: You are a helper."));
-        assert!(prompt.contains("assistant: Hello"));
-        assert!(prompt.contains("user: Need context"));
-        assert!(prompt.ends_with("user: What changed?\n\nassistant:"));
+    fn the_prompt_is_the_context_then_the_conversation_in_order() {
+        let history = [
+            json!({ "role": "assistant", "content": "Parlons d'Acme." }),
+            json!({ "role": "user", "content": "Je vise 45 EUR." }),
+        ];
+        let prompt = build_chat_prompt("CONTEXTE", &history, "Tu en penses quoi ?");
+        assert!(prompt.starts_with("CONTEXTE\n\nCONVERSATION\nAlfred : Parlons d'Acme.\n\nUtilisateur : Je vise 45 EUR.\n\nUtilisateur : Tu en penses quoi ?"), "{prompt}");
     }
 
     #[test]
-    fn extract_chat_text_handles_openai_shape() {
-        let v = json!({"choices":[{"message":{"content":"ok"}}]});
-        assert_eq!(extract_chat_text(&v).expect("text"), "ok");
-    }
-
-    #[test]
-    fn extract_chat_text_handles_agent_text_shape() {
-        let v = json!({"ok":true,"mcp_turn":true,"agent_text":"tool answer"});
-        assert_eq!(extract_chat_text(&v).expect("text"), "tool answer");
-    }
-
-    #[test]
-    fn extract_chat_text_handles_plain_string_shape() {
-        let v = json!("plain");
-        assert_eq!(extract_chat_text(&v).expect("text"), "plain");
-    }
-
-    #[test]
-    fn call_via_backend_with_runner_handles_openai_protocol_shape() {
-        let history = vec![json!({"role":"assistant","content":"Hi"})];
-        let result =
-            call_via_backend_with_runner("ctx", &history, "question", |prompt, _timeout| {
-                assert!(prompt.contains("System: ctx"));
-                assert!(prompt.contains("assistant: Hi"));
-                Ok(json!({"choices":[{"message":{"content":"openai-like"}}]}))
-            })
-            .expect("response");
-
-        assert_eq!(result, "openai-like");
-    }
-
-    #[test]
-    fn call_via_backend_with_runner_handles_codex_protocol_shape() {
-        let result = call_via_backend_with_runner("ctx", &[], "question", |_prompt, _timeout| {
-            Ok(json!({"ok":true,"mcp_turn":true,"agent_text":"codex-like"}))
-        })
-        .expect("response");
-
-        assert_eq!(result, "codex-like");
-    }
-
-    #[test]
-    fn call_via_backend_with_runner_handles_app_server_plain_text_shape() {
-        let result = call_via_backend_with_runner("ctx", &[], "question", |_prompt, _timeout| {
-            Ok(json!("appserver-like"))
-        })
-        .expect("response");
-
-        assert_eq!(result, "appserver-like");
+    fn a_summary_keeps_the_user_apart_from_the_conclusion() {
+        let kept = parse_summary("```json\n{\"note\": \" Je vise 45 EUR. \", \"raisonnement\": \"\"}\n```").unwrap();
+        assert_eq!(kept, json!({ "note": "Je vise 45 EUR.", "reasoning": "" }));
+        assert!(parse_summary("Desole, je ne peux pas.").is_err());
+        assert!(SUMMARY_BRIEF.contains("{subject}"));
     }
 }

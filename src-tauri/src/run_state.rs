@@ -235,8 +235,9 @@ fn overlay_live_results(run: &mut serde_json::Value, run_id: &str) {
 pub fn load_run_for_view(run_id: &str) -> Result<serde_json::Value> {
     let mut run = load_run_by_id(run_id)?;
     overlay_live_results(&mut run, run_id);
-    if let Some(actions) = run.get_mut("composed_payload").and_then(|p| p.get_mut("actions_immediates")) {
-        crate::llm_post_processing::backfill_actions_immediates(actions);
+    if let Some(mut actions) = run.pointer_mut("/composed_payload/actions_immediates").map(serde_json::Value::take) {
+        crate::llm_post_processing::backfill_actions_immediates(&mut actions, &run);
+        run["composed_payload"]["actions_immediates"] = actions;
     }
     Ok(run)
 }
@@ -307,23 +308,36 @@ pub fn cleanup_orphaned_runs() {
     }
 }
 
-/// The account's most recent run that has recommendations (`current_run_id`
-/// excepted): the cards a run may keep, and the run `retry_failed` completes.
-pub fn load_previous_run(current_run_id: &str, current_account: &str) -> Option<serde_json::Value> {
-    for run_summary in load_run_history(20).unwrap_or_default() {
-        let rid = run_summary.get("run_id").and_then(|v| v.as_str()).unwrap_or_default();
-        if rid == current_run_id || rid.is_empty() { continue; }
-        let summary_account = run_summary.get("account").and_then(|v| v.as_str()).unwrap_or("");
-        if !current_account.is_empty() && summary_account != current_account { continue; }
-        let Ok(run) = load_run_by_id(rid) else { continue };
-        let recs = run.get("pending_recommandations").and_then(|v| v.as_array()).map_or(0, |a| a.len());
-        if recs > 0 {
-            crate::debug_log(&format!("[load_previous] {recs} recs from run {rid}"));
-            return Some(run);
-        }
-    }
-    crate::debug_log(&format!("[load_previous] no previous run with recs for {current_run_id}"));
-    None
+/// The account's most recent run accepted by `wanted`, `current_run_id`
+/// excepted.
+fn latest_run_where(current_run_id: &str, account: &str, wanted: impl Fn(&serde_json::Value) -> bool) -> Option<serde_json::Value> {
+    load_run_history(20)
+        .unwrap_or_default()
+        .iter()
+        .filter(|summary| account.is_empty() || summary.get("account").and_then(|v| v.as_str()).unwrap_or("") == account)
+        .filter_map(|summary| summary.get("run_id").and_then(|v| v.as_str()))
+        .filter(|run_id| !run_id.is_empty() && *run_id != current_run_id)
+        .filter_map(|run_id| load_run_by_id(run_id).ok())
+        .find(|run| wanted(run))
+}
+
+/// The account's most recent run that has recommendations: the cards a run may
+/// keep, and the run `retry_failed` completes.
+pub fn load_previous_run(current_run_id: &str, account: &str) -> Option<serde_json::Value> {
+    let found = latest_run_where(current_run_id, account, |run| {
+        run.get("pending_recommandations").and_then(|v| v.as_array()).is_some_and(|recs| !recs.is_empty())
+    });
+    let source = found.as_ref().and_then(|run| run.get("run_id")).and_then(|v| v.as_str()).unwrap_or("none");
+    crate::debug_log(&format!("[load_previous] {current_run_id}: cards of run {source}"));
+    found
+}
+
+/// The watchlist of the account's most recent run that settled one. A run
+/// stopped before that step says nothing about the watchlist, whatever cards
+/// it has.
+pub(crate) fn latest_watchlist(current_run_id: &str, account: &str) -> Vec<serde_json::Value> {
+    let items = |run: &serde_json::Value| run.pointer("/watchlist/items").and_then(|v| v.as_array()).cloned();
+    latest_run_where(current_run_id, account, |run| items(run).is_some()).as_ref().and_then(items).unwrap_or_default()
 }
 
 pub fn load_run_history(limit: usize) -> Result<Vec<serde_json::Value>> {

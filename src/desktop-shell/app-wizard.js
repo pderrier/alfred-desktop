@@ -75,8 +75,8 @@ wizardAccountSelect?.addEventListener("change", () => {
 // ── Analysis mode help ───────────────────────────────────────────
 
 const ANALYSIS_MODE_HELP = {
-  full_run: "Données et nouvelles à jour pour chaque ligne, analyse de celles qui ont bougé, puis synthèse.",
-  refresh_synthesis: "La même analyse, avec la watchlist de la dernière fois : Alfred ne te propose pas de nouveaux titres.",
+  full_run: "Cours et nouvelles à jour pour chaque ligne, nouvelle analyse de celles qui en ont besoin, puis synthèse.",
+  refresh_synthesis: "Comme une analyse du portefeuille, avec la watchlist de la dernière fois : Alfred ne te propose pas de nouveaux titres. La durée dépend du nombre de lignes à refaire.",
   retry_failed: "Analyse seulement les lignes en échec de la dernière fois, garde les autres, puis refait la synthèse."
 };
 
@@ -179,6 +179,10 @@ export function initWizard(deps) {
     return options.find((opt) => opt.value === value) || options[0] || null;
   }
 
+  function showAnalysisModeHelp() {
+    if (wizardAnalysisModeHelpNode) wizardAnalysisModeHelpNode.textContent = ANALYSIS_MODE_HELP[wizardAnalysisModeNode?.value || "full_run"] || "";
+  }
+
   function refreshWizardAnalysisModes() {
     if (!wizardAnalysisModeNode) return;
     const snapshot = getLatestDashboardPayload()?.snapshot || {};
@@ -200,6 +204,7 @@ export function initWizard(deps) {
         opt.disabled = !hasAnyRun;
       }
     }
+    showAnalysisModeHelp();
   }
 
   async function loadGuidelinesForAccount(account) {
@@ -361,6 +366,8 @@ export function initWizard(deps) {
     }
     loadGuidelinesForAccount(targetAccount || getSelectedWizardAccount());
     refreshWizardAnalysisModes();
+    // Costly: asked for one run, never carried over to the next.
+    if (wizardForceFullNode) wizardForceFullNode.checked = false;
     setWizardVisible(true);
     // Notify Alfred — strategy refinement trigger checks if guidelines are empty
     window.__alfredOverlay?.notify?.("run-wizard-opened", { account: targetAccount || getSelectedWizardAccount() });
@@ -411,10 +418,7 @@ ${insight}` : insight;
 
   wizardCloseBtn?.addEventListener("click", close);
   wizardRunModeNode?.addEventListener("change", setWizardStep);
-  wizardAnalysisModeNode?.addEventListener("change", () => {
-    const mode = wizardAnalysisModeNode.value || "full_run";
-    if (wizardAnalysisModeHelpNode) wizardAnalysisModeHelpNode.textContent = ANALYSIS_MODE_HELP[mode] || "";
-  });
+  wizardAnalysisModeNode?.addEventListener("change", showAnalysisModeHelp);
   wizardAccountSelect?.addEventListener("change", (e) => {
     loadGuidelinesForAccount(e.target.value);
   });

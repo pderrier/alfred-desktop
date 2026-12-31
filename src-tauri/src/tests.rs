@@ -1583,7 +1583,10 @@ use crate::storage::read_json_file;
                 "action_recommandee": format!("Vendre {} titres a cours limite a 1{i},50 EUR.", i + 1),
             }))
             .collect();
-        let actions = crate::report::enrich_actions_from_recommendations(&[], &recs);
+        let quotes: serde_json::Map<String, serde_json::Value> =
+            (0..7).map(|i| (format!("T{i}"), json!({ "prix_actuel": 13.0, "currency": "EUR" }))).collect();
+        let run_state = json!({ "market": quotes });
+        let actions = crate::report::enrich_actions_from_recommendations(&[], &recs, &run_state);
         assert_eq!(actions.len(), crate::report::MAX_IMMEDIATE_ACTIONS);
         assert_eq!(actions[0]["ticker"], "T6", "strongest conviction fills the first slot");
         for a in &actions {
@@ -2117,6 +2120,7 @@ use crate::storage::read_json_file;
     }
 
     static NEWS_EDITION: AtomicUsize = AtomicUsize::new(0);
+    static QUOTES_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// [`native_parallelism_test_request`] with an article of its own per run.
     fn stable_lines_request(
@@ -2130,7 +2134,13 @@ use crate::storage::read_json_file;
                 json!({ "ok": true, "news": { "items": [{ "title": "Consensus", "source": "X", "url": "https://example.test/wlx" }] } })
             });
         }
+        if path.starts_with("/market") && QUOTES_FAIL.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("provider unavailable"));
+        }
         let mut answer = native_parallelism_test_request(method, host, port, path, body, timeout_ms)?;
+        if let Some(market) = answer.get_mut("market") {
+            market["currency"] = json!("EUR");
+        }
         if let Some(url) = answer.pointer_mut("/news/items/0/url") {
             *url = json!(format!("{}-{}", url.as_str().unwrap(), NEWS_EDITION.load(Ordering::SeqCst)));
         }
@@ -2242,6 +2252,23 @@ use crate::storage::read_json_file;
         assert_eq!(analysed(), Vec::<String>::new());
         assert_eq!(card(&refreshed, "WLX")["verification"]["run_id"], refreshed["run_id"]);
         assert_eq!(crate::run_progress::count_lines(&refreshed).checked, 3);
+
+        // A later run stopped before its watchlist has cards but no list: the
+        // list comes from the run that had one.
+        crate::patch_run_state_direct_with(refreshed["run_id"].as_str().unwrap(), |state| {
+            state.as_object_mut().unwrap().remove("watchlist");
+        })
+        .unwrap();
+        crate::run_state_cache::flush_to_disk();
+        let again = run_stable_lines(&state_dir, json!({ "run_mode": "refresh_synthesis" }));
+        assert_eq!(again["watchlist"]["items"][0]["ticker"], "WLX");
+
+        // No provider quotes the lines: the broker's price, unchanged, is not a
+        // stable price.
+        QUOTES_FAIL.store(true, Ordering::SeqCst);
+        run_stable_lines(&state_dir, json!({}));
+        QUOTES_FAIL.store(false, Ordering::SeqCst);
+        assert_eq!(analysed(), ["MC", "SU"]);
 
         // The user asks for everything again.
         run_stable_lines(&state_dir, json!({ "force_full_analysis": true }));
@@ -6080,7 +6107,7 @@ use crate::storage::read_json_file;
         ];
 
         let actions =
-            crate::report::enrich_actions_from_recommendations(&[], &recommendations);
+            crate::report::enrich_actions_from_recommendations(&[], &recommendations, &json!({}));
 
         let tickers: std::collections::HashSet<String> = actions
             .iter()

@@ -50,6 +50,7 @@ Tu lui ecris a la premiere personne et tu le tutoies. Un seul raisonnement suivi
 - Parle de sa strategie et de ses souhaits seulement quand ils pesent sur une decision ; si tu t'opposes a un souhait, dis-le franchement. Termine par ce qui te ferait changer d'avis.
 CONTEXTE ECONOMIQUE : il sert a justifier une decision, jamais a decorer. Tu ne disposes que du CONTEXTE MACRO (s'il est fourni : une photo d'un jour, sans historique) et de ce que les conclusions par ligne etablissent. N'ecris jamais qu'un indicateur monte, baisse ou a change, et n'ajoute ni inflation, ni banque centrale, ni geopolitique absentes de ces donnees. Si les indicateurs ne changent aucune decision, n'en cite aucun et appuie-toi sur la situation des entreprises et des secteurs telle que les conclusions la decrivent.
 Au plus cinq chiffres. Pas d'inventaire ligne par ligne, pas de variations au centime, pas de mecanique d'ordre (limites, quantites, precautions de courtier), rien sur la facon dont la lettre est produite.
+Une ligne « verifiee le » n'a rien de neuf : ne presente pas les faits de son analyse comme des nouveautes.
 La lettre, `actions_immediates` et `allocation_enveloppe` ne se contredisent jamais.";
 
 /// The other fields of the synthesis, identical in both modes.

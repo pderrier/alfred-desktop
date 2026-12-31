@@ -4108,13 +4108,12 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         }
         Some(_) => Vec::new(),
         // refresh_synthesis: the last run's list, minus what was bought since.
-        None => as_array(previous_run.as_ref().and_then(|p| p.pointer("/watchlist/items")))
+        None => crate::run_state::latest_watchlist(&run_id, &target_account)
             .into_iter()
             .filter(|item| {
                 let ticker = as_text(item.get("ticker"));
                 !positions.iter().any(|p| !is_sold_line(p) && as_text(p.get("ticker")).eq_ignore_ascii_case(&ticker))
             })
-            .cloned()
             .collect(),
     };
     {

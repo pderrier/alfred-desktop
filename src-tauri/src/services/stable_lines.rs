@@ -94,11 +94,13 @@ pub(crate) fn full_analysis_record(
 }
 
 /// [`full_analysis_record`] of a line of the run in progress, read from its
-/// run state.
+/// run state. Its reference is the market quote, what the next run compares;
+/// `price` when there was none.
 pub(crate) fn full_analysis_of(state: &Value, run_id: &str, date: &str, line_id: &str, price: Option<&LinePrice>, served: &[Value]) -> Value {
     let (line_type, ticker) = line_id.split_once(':').unwrap_or(("position", line_id));
+    let quote = crate::native_mcp_analysis::market_quote(state, ticker);
     let context = state.get(USER_CONTEXTS_FIELD).and_then(|c| c.get(ticker)).and_then(Value::as_str);
-    full_analysis_record(run_id, date, price, held_quantity(state, line_type, ticker), context, served)
+    full_analysis_record(run_id, date, quote.as_ref().or(price), held_quantity(state, line_type, ticker), context, served)
 }
 
 /// Shares held (0 on a watchlist line; `None` = not stated).
@@ -116,9 +118,8 @@ fn held_quantity(state: &Value, line_type: &str, ticker: &str) -> Option<f64> {
 // ── Cards of the previous run ───────────────────────────────────────────────
 
 /// Cards that may be kept, by line id: those of `previous` whose line did not
-/// fail. A card older than `analyse_complete` gets the block when its run
-/// proves it ([`undocumented_full_analysis`]).
-fn previous_cards(previous: &Value, store: &Value, account: &str, guidelines: &str) -> HashMap<String, Value> {
+/// fail.
+fn previous_cards(previous: &Value) -> HashMap<String, Value> {
     let failed = |ticker: &str| {
         previous
             .get("line_status")
@@ -129,68 +130,10 @@ fn previous_cards(previous: &Value, store: &Value, account: &str, guidelines: &s
         .iter()
         .filter_map(|card| {
             let line_id = as_text(card.get("line_id"));
-            let ticker = line_id.split(':').next_back().unwrap_or_default().to_string();
-            if ticker.is_empty() || failed(&ticker) {
-                return None;
-            }
-            let mut card = card.clone();
-            if card.get(FULL_ANALYSIS_FIELD).is_none() {
-                if let Some(record) = undocumented_full_analysis(previous, &line_id, store, account, guidelines) {
-                    card[FULL_ANALYSIS_FIELD] = record;
-                }
-            }
-            Some((line_id.to_uppercase(), card))
+            let ticker = line_id.split(':').next_back().unwrap_or_default();
+            (!ticker.is_empty() && !failed(ticker)).then(|| (line_id.to_uppercase(), card.clone()))
         })
         .collect()
-}
-
-/// The `analyse_complete` block of a card written before v0.5.4. Its run
-/// analysed every line in full (`full_run`), so its date, price, quantity and
-/// stored news are the card's, when they are all there. What the user had said
-/// then was not recorded: it is the same as today only if the strategy is and
-/// no note is as recent as the run.
-fn undocumented_full_analysis(previous: &Value, line_id: &str, store: &Value, account: &str, guidelines: &str) -> Option<Value> {
-    if as_text(previous.get("run_mode")) != "full_run" {
-        return None;
-    }
-    let (line_type, ticker) = line_id.split_once(':')?;
-    let done = previous.get("line_status")?.get(ticker)?;
-    if crate::run_state_cache::line_status_rank(crate::run_state_cache::line_status_of(done)) != 2 {
-        return None;
-    }
-    let run_day = iso_day(previous.get("created_at"))?;
-    let news = previous.get("news")?.get(ticker)?;
-    news.get("articles")?.as_array()?;
-    let served = crate::mcp_server::served_news(news);
-    let served = as_array(served.get("articles"));
-    let resolved = crate::native_mcp_analysis::lookup_resolved_symbol_from_state_value(previous, ticker);
-    let position = as_array(previous.pointer("/portfolio/positions"))
-        .into_iter()
-        .find(|p| line_type != "watchlist" && as_text(p.get("ticker")).eq_ignore_ascii_case(ticker));
-    let price = crate::native_mcp_analysis::resolve_current_price(
-        position,
-        previous.get("market").and_then(|m| m.get(ticker)),
-        previous.get("technicals").and_then(|t| t.get(ticker)),
-        None,
-    );
-    let entry = read_line_memory_entry(store, ticker, resolved.as_deref());
-    let line_said = entry.get("user_action");
-    let account_said = crate::user_memory::account_action(store, account);
-    let said_since = [line_said, account_said].into_iter().flatten().any(|said| {
-        ["date", "reasoning_date", "saved_thesis_date"]
-            .iter()
-            .any(|key| said.get(*key).is_some_and(|d| !d.is_null() && as_text(Some(d)) != "" && iso_day(Some(d)).is_none_or(|d| d >= run_day)))
-    });
-    let same_strategy = as_text(previous.get("agent_guidelines")).trim() == guidelines.trim();
-    let context = (same_strategy && !said_since).then(|| user_context(guidelines, line_said, account_said));
-    Some(full_analysis_record(
-        &as_text(previous.get("run_id")),
-        &run_day.to_string(),
-        price.as_ref(),
-        held_quantity(previous, line_type, ticker),
-        context.as_deref(),
-        served,
-    ))
 }
 
 // ── Gate ────────────────────────────────────────────────────────────────────
@@ -249,7 +192,7 @@ impl StableLineGate {
     ) -> Result<Self> {
         let account = as_text(run_state.get("account"));
         let guidelines = as_text(run_state.get("agent_guidelines"));
-        let cards = previous.map(|p| previous_cards(p, &store, &account, &guidelines)).unwrap_or_default();
+        let cards = previous.map(previous_cards).unwrap_or_default();
         Ok(Self {
             run_id: as_text(run_state.get("run_id")),
             data_dir: PathBuf::from(data_dir),
@@ -277,9 +220,11 @@ impl StableLineGate {
         let _ = crate::run_state_cache::patch(&self.data_dir, &self.run_id, |state| {
             state[USER_CONTEXTS_FIELD][ticker.as_str()] = json!(context);
         });
-        let price = crate::native_mcp_analysis::resolve_current_price_from_state(
-            &self.data_dir, &self.run_id, &ticker, resolved_symbol.as_deref(),
-        );
+        // The quote itself, not the price of the position: without a quote that
+        // one is the broker's last known price, which looks unchanged.
+        let price = crate::run_state_cache::load(&self.data_dir, &self.run_id)
+            .ok()
+            .and_then(|state| crate::native_mcp_analysis::market_quote(&state, &ticker));
         let card = self.cards.get(&format!("{}:{ticker}", packet.line_type).to_uppercase());
         let requested =
             self.all_requested || entry.get(REQUESTS_FIELD).and_then(|r| r.get(self.account.as_str())).is_some();
@@ -449,10 +394,10 @@ fn kept_reason(price_change_pct: f64, articles: usize, web: bool) -> String {
         format!("Cours {rounded:+.1} % depuis l'analyse complète").replace('.', ",")
     };
     let news = match (web, articles) {
-        (true, _) => "recherche web sans nouvelle qui change la thèse",
+        (true, _) => "recherche web sans rien qui change ton analyse",
         (false, 0) => "aucun nouvel article",
-        (false, 1) => return format!("{price}, 1 nouvel article relu sans rien qui change la thèse."),
-        (false, n) => return format!("{price}, {n} nouveaux articles relus sans rien qui change la thèse."),
+        (false, 1) => return format!("{price}, 1 nouvel article relu, rien qui change l'analyse."),
+        (false, n) => return format!("{price}, {n} nouveaux articles relus, rien qui change l'analyse."),
     };
     format!("{price}, {news}.")
 }
@@ -813,9 +758,10 @@ mod tests {
 
     #[test]
     fn the_reason_reads_as_plain_french() {
-        assert_eq!(kept_reason(0.84, 3, false), "Cours +0,8 % depuis l'analyse complète, 3 nouveaux articles relus sans rien qui change la thèse.");
+        assert_eq!(kept_reason(0.84, 3, false), "Cours +0,8 % depuis l'analyse complète, 3 nouveaux articles relus, rien qui change l'analyse.");
+        assert_eq!(kept_reason(1.0, 1, false), "Cours +1,0 % depuis l'analyse complète, 1 nouvel article relu, rien qui change l'analyse.");
         assert_eq!(kept_reason(-0.04, 0, false), "Cours inchangé depuis l'analyse complète, aucun nouvel article.");
-        assert_eq!(kept_reason(-2.0, 0, true), "Cours -2,0 % depuis l'analyse complète, recherche web sans nouvelle qui change la thèse.");
+        assert_eq!(kept_reason(-2.0, 0, true), "Cours -2,0 % depuis l'analyse complète, recherche web sans rien qui change ton analyse.");
     }
 
     #[test]
@@ -834,41 +780,26 @@ mod tests {
         assert_eq!(store["by_ticker"]["AAA.PA"][REQUESTS_FIELD], json!({ "Compte B": "2026-06-05" }));
     }
 
-    fn legacy_run() -> Value {
-        json!({
-            "run_id": "r0", "run_mode": "full_run", "created_at": "2026-06-01T10:00:00Z", "agent_guidelines": "Prudence.",
-            "portfolio": { "positions": [{ "ticker": "AAA", "quantite": 4.0, "prix_actuel": 100.0 }] },
+    #[test]
+    fn only_a_line_that_succeeded_has_a_card_and_the_card_is_not_completed() {
+        let run = json!({
             "line_status": { "AAA": { "status": "done" }, "BBB": { "status": "failed" } },
-            "news": { "AAA": { "articles": [{ "url": "https://news.test/a", "title": "A" }] } },
             "pending_recommandations": [
                 { "line_id": "position:AAA", "ticker": "AAA" }, { "line_id": "position:BBB", "ticker": "BBB" }],
-        })
+        });
+        let cards = previous_cards(&run);
+        assert_eq!(cards.keys().collect::<Vec<_>>(), ["POSITION:AAA"]);
+        assert!(cards["POSITION:AAA"].get(FULL_ANALYSIS_FIELD).is_none(), "written before the record: analysed in full");
     }
 
     #[test]
-    fn a_card_older_than_the_record_is_documented_only_when_its_run_proves_it() {
-        let store = json!({ "by_ticker": {} });
-        let record = |run: &Value, store: &Value| {
-            previous_cards(run, store, "Compte A", "Prudence.")["POSITION:AAA"].get(FULL_ANALYSIS_FIELD).cloned()
-        };
-        let full = record(&legacy_run(), &store).expect("proved");
-        assert_eq!((&full["date"], &full["prix"], &full["devise"], &full["quantite"]), (&json!("2026-06-01"), &json!(100.0), &json!("EUR"), &json!(4.0)));
-        assert_eq!(full["contexte"], json!(user_context("Prudence.", None, None)));
-        assert_eq!(full["articles_vus"][0]["url"], "https://news.test/a");
-        assert!(!previous_cards(&legacy_run(), &store, "Compte A", "Prudence.").contains_key("POSITION:BBB"), "a failed line has no card");
-
-        let mut refresh = legacy_run();
-        refresh["run_mode"] = json!("refresh_synthesis");
-        assert!(record(&refresh, &store).is_none(), "its cards may be older than the run");
-        let mut no_news = legacy_run();
-        no_news["news"] = json!({});
-        assert!(record(&no_news, &store).is_none());
-        let mut other = legacy_run();
-        other["agent_guidelines"] = json!("Offensif.");
-        assert!(record(&other, &store).unwrap()["contexte"].is_null(), "strategy changed since");
-        let noted = json!({ "by_ticker": { "AAA": { "user_action": { "note": "Je garde.", "date": "2026-06-01" } } } });
-        assert!(record(&legacy_run(), &noted).unwrap()["contexte"].is_null(), "a note as recent as the run");
-        let older = json!({ "by_ticker": { "AAA": { "user_action": { "note": "Je garde.", "date": "2026-05-20" } } } });
-        assert!(record(&legacy_run(), &older).unwrap()["contexte"].is_string());
+    fn two_articles_of_the_same_page_address_are_two_articles() {
+        let card = json!({ "analyse_complete": { "articles_vus": [{ "url": "https://news.test/article.php?id=1", "titre": "A" }] } });
+        let articles = [
+            json!({ "title": "A", "url": "https://news.test/article.php?utm_source=x&id=1" }),
+            json!({ "title": "B", "url": "https://news.test/article.php?id=2" }),
+        ];
+        let titles: Vec<String> = unseen_articles(&card, &articles).iter().map(article_title).collect();
+        assert_eq!(titles, ["B"]);
     }
 }

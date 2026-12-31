@@ -1054,6 +1054,19 @@ pub(crate) fn resolve_current_price(
         .map(|(price, currency)| LinePrice { price, stale: true, currency })
 }
 
+/// What a provider quoted for `ticker` in this run, with the currency it
+/// states. `None` when no provider answered (the row then repeats the
+/// broker's price) or the currency is missing.
+pub(crate) fn market_quote(state: &Value, ticker: &str) -> Option<LinePrice> {
+    use crate::native_collection_helpers::{is_real_market_source, market_quote_currency, market_spot_price};
+    let market = state.get("market")?.get(ticker.to_uppercase())?;
+    if !is_real_market_source(market.get("source").and_then(Value::as_str).unwrap_or_default()) {
+        return None;
+    }
+    let currency = market_quote_currency(market)?.to_string();
+    Some(LinePrice { price: market_spot_price(market)?, stale: false, currency: Some(currency) })
+}
+
 /// Previous run's `price_tracking.current_price` (> 0) and its currency.
 fn previous_line_price(entry: &Value) -> Option<(f64, Option<String>)> {
     let pt = entry.get("price_tracking")?;

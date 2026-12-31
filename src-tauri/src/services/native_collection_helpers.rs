@@ -784,21 +784,25 @@ fn luhn_isin_checksum_matches(bytes: &[u8]) -> bool {
     sum % 10 == 0
 }
 
+/// Query parameters that say where a reader comes from, not which page it is.
+fn is_tracking_parameter(parameter: &str) -> bool {
+    const NAMES: [&str; 14] = [
+        "fbclid", "gclid", "gclsrc", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "igshid", "mc_cid", "mc_eid", "xtor", "ref_src",
+        "guccounter",
+    ];
+    let name = parameter.split('=').next().unwrap_or_default().to_lowercase();
+    name.is_empty() || name.starts_with("utm_") || name.starts_with("at_") || NAMES.contains(&name.as_str())
+}
+
+/// Address identifying a page: without fragment, tracking parameters nor
+/// trailing slash. The rest of the query stays: many sites tell their articles
+/// apart by it (`article.php?id=12`).
 pub(crate) fn normalize_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    trimmed
-        .split('#')
-        .next()
-        .unwrap_or_default()
-        .split('?')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_string()
+    let page = raw.trim().split('#').next().unwrap_or_default();
+    let (path, query) = page.split_once('?').unwrap_or((page, ""));
+    let path = path.trim().trim_end_matches('/');
+    let kept: Vec<&str> = query.split('&').filter(|p| !is_tracking_parameter(p)).collect();
+    if kept.is_empty() { path.to_string() } else { format!("{path}?{}", kept.join("&")) }
 }
 
 pub(crate) fn as_string_list(value: Option<&Value>, max_items: usize, max_len: usize) -> Vec<Value> {

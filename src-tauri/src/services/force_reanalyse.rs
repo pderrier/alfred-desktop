@@ -141,60 +141,113 @@ const MONTHS: [(&str, u32); 12] = [
 
 /// Whether an event the card was waiting for (`catalyseurs`,
 /// `reanalyse_reason`) may have taken place from the day of the analysis to
-/// `today`.
+/// `today`. A period counts from its first day; a date we cannot read counts.
 fn publication_passed(card: &Value, analysed: NaiveDate, today: NaiveDate) -> bool {
     if today <= analysed {
         return false;
     }
     let expected = card.get("catalyseurs").and_then(Value::as_array).into_iter().flatten();
-    expected
-        .chain(card.get("reanalyse_reason"))
-        .flat_map(|v| event_dates(&v.as_str().map_or_else(|| v.to_string(), str::to_string), analysed))
-        .any(|(first, last)| first <= today && last >= analysed)
+    expected.chain(card.get("reanalyse_reason")).any(|v| {
+        let text = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        match expected_periods(&text, analysed) {
+            Some(periods) => periods.iter().any(|p| p.first <= today && p.last >= analysed),
+            None => true,
+        }
+    })
 }
 
-/// Dates written in `text`, as periods: a day (« 27 mai 2026 », « 27 mai »,
-/// ISO, `27/05/2026`) or a whole month (« mai 2026 »). A day without a year is
-/// the first one from the analysis on.
-fn event_dates(text: &str, analysed: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+/// When an event may take place, both days included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Period {
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+/// `months` months from the first of `month` of `year`.
+fn months_from(year: i32, month: u32, months: u32) -> Option<Period> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    Some(Period { first, last: first.checked_add_months(chrono::Months::new(months))? - Duration::days(1) })
+}
+
+/// The first `period(year)` not over at the analysis; `year` when it is
+/// written.
+fn next_period(year: Option<i32>, analysed: NaiveDate, period: impl Fn(i32) -> Option<Period>) -> Option<Period> {
     use chrono::Datelike;
-    static DATES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = DATES.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"(?P<iso>\d{4}-\d{2}-\d{2})",
-            r"|(?P<d>\d{1,2})/(?P<m>\d{1,2})/(?P<y>\d{4})",
-            r"|(?:(?P<day>\d{1,2})(?:er)?\s+)?\b(?P<month>janv(?:ier)?|fevr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|aout|sept(?:embre)?|oct(?:obre)?|nov(?:embre)?|dec(?:embre)?)\b\.?(?:\s+(?P<year>\d{4}))?",
-        ))
-        .expect("event date regex")
+    match year {
+        Some(year) => period(year),
+        None => (-1..=1).filter_map(|n| period(analysed.year() + n)).find(|p| p.last >= analysed),
+    }
+}
+
+/// Periods written in `text`: a day (« 27 mai 2026 », « 27 mai », ISO,
+/// `27/05/2026`), a month, a quarter or a half-year, with or without a year.
+/// Figures OF a quarter (« résultats du T2 ») come out in the three months
+/// after it; those of a month, during it or the month after. An exact day
+/// still to come settles the vaguer words around it (« résultats semestriels
+/// le 28 juillet »).
+///
+/// `None`: the text speaks of a moment we cannot place.
+fn expected_periods(text: &str, analysed: NaiveDate) -> Option<Vec<Period>> {
+    static PATTERNS: std::sync::OnceLock<[regex::Regex; 4]> = std::sync::OnceLock::new();
+    let [dates, undated, inside, figures] = PATTERNS.get_or_init(|| {
+        [
+            concat!(
+                r"(?P<iso>\d{4}-\d{2}-\d{2})",
+                r"|(?P<d>\d{1,2})/(?P<m>\d{1,2})/(?P<y>\d{4})",
+                r"|(?:(?P<day>\d{1,2})(?:er)?\s+)?\b(?P<month>janv(?:ier)?|fevr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|aout|sept(?:embre)?|oct(?:obre)?|nov(?:embre)?|dec(?:embre)?)\b\.?(?:\s+(?P<year>\d{4}))?",
+                r"|\b(?:(?P<short>[tqsh])\s?(?P<rank>\d)|(?P<ordinal>premier|1er|deuxieme|second|2e|2eme|2nd|troisieme|3e|3eme|quatrieme|4e|4eme)\s+(?P<long>trimestre|semestre))\b(?:\s+(?:de\s+)?(?P<of>\d{4}))?",
+            ),
+            r"\b(?:trimestre|semestre|trimestriel(?:le)?s?|semestriel(?:le)?s?|demain|cette semaine|ce mois|fin (?:de|du) mois|(?:semaine|mois) prochaine?|prochaine?s? (?:jour|semaine|mois|publication|resultat|chiffre)s?)\b",
+            r"\b(?:au|en|courant|debut|fin|d'ici|pour le|cours du)\s*$",
+            r"\b(?:resultats?|ventes?|chiffres?|publications?|comptes?|trafics?|activite)\b",
+        ]
+        .map(|p| regex::Regex::new(p).expect("expected period pattern"))
     });
-    let folded = text.to_lowercase().replace(['é', 'è'], "e").replace('û', "u");
+    let folded = text.to_lowercase().replace(['é', 'è', 'ê'], "e").replace('û', "u").replace('’', "'");
     let number = |c: &regex::Captures, name: &str| c.name(name).and_then(|m| m.as_str().parse::<u32>().ok());
-    let one = |day: Option<NaiveDate>| day.map(|d| (d, d));
-    re.captures_iter(&folded)
-        .filter_map(|c| {
-            if let Some(iso) = c.name("iso") {
-                return one(NaiveDate::parse_from_str(iso.as_str(), "%Y-%m-%d").ok());
+    let day = |date: Option<NaiveDate>| date.map(|d| Period { first: d, last: d });
+    let (mut days, mut spans) = (Vec::new(), Vec::new());
+    for c in dates.captures_iter(&folded) {
+        let before = &folded[..c.get(0)?.start()];
+        let of_figures = figures.is_match(&folded) && !inside.is_match(before);
+        if let Some(iso) = c.name("iso") {
+            days.push(day(NaiveDate::parse_from_str(iso.as_str(), "%Y-%m-%d").ok())?);
+        } else if let (Some(d), Some(m), Some(y)) = (number(&c, "d"), number(&c, "m"), number(&c, "y")) {
+            days.push(day(NaiveDate::from_ymd_opt(y as i32, m, d))?);
+        } else if let Some(name) = c.name("month") {
+            let month = MONTHS.iter().find(|(m, _)| name.as_str().starts_with(m))?.1;
+            let year = number(&c, "year").map(|y| y as i32);
+            match number(&c, "day") {
+                Some(d) => days.push(next_period(year, analysed, |y| day(NaiveDate::from_ymd_opt(y, month, d)))?),
+                None => spans.push(next_period(year, analysed, |y| months_from(y, month, if of_figures { 2 } else { 1 }))?),
             }
-            if let (Some(d), Some(m), Some(y)) = (number(&c, "d"), number(&c, "m"), number(&c, "y")) {
-                return one(NaiveDate::from_ymd_opt(y as i32, m, d));
+        } else {
+            let half = c.name("short").or(c.name("long"))?.as_str().starts_with(['s', 'h']);
+            let rank = number(&c, "rank").or_else(|| Some(match c.name("ordinal")?.as_str() {
+                "premier" | "1er" => 1,
+                "troisieme" | "3e" | "3eme" => 3,
+                "quatrieme" | "4e" | "4eme" => 4,
+                _ => 2,
+            }))?;
+            let (length, count) = if half { (6, 2) } else { (3, 4) };
+            if !(1..=count).contains(&rank) {
+                return None;
             }
-            let name = c.name("month")?.as_str();
-            let month = MONTHS.iter().find(|(m, _)| name.starts_with(m))?.1;
-            match (number(&c, "day"), number(&c, "year")) {
-                (Some(day), Some(year)) => one(NaiveDate::from_ymd_opt(year as i32, month, day)),
-                (Some(day), None) => {
-                    let this_year = NaiveDate::from_ymd_opt(analysed.year(), month, day)?;
-                    one(if this_year < analysed { NaiveDate::from_ymd_opt(analysed.year() + 1, month, day) } else { Some(this_year) })
+            spans.push(next_period(number(&c, "of").map(|y| y as i32), analysed, |year| {
+                let span = months_from(year, (rank - 1) * length + 1, length)?;
+                if !of_figures {
+                    return Some(span);
                 }
-                (None, Some(year)) => {
-                    let first = NaiveDate::from_ymd_opt(year as i32, month, 1)?;
-                    let next = if month == 12 { NaiveDate::from_ymd_opt(year as i32 + 1, 1, 1) } else { NaiveDate::from_ymd_opt(year as i32, month + 1, 1) }?;
-                    Some((first, next - Duration::days(1)))
-                }
-                (None, None) => None,
-            }
-        })
-        .collect()
+                let first = span.last + Duration::days(1);
+                Some(Period { first, last: first.checked_add_months(chrono::Months::new(3))? - Duration::days(1) })
+            })?);
+        }
+    }
+    if days.iter().any(|p| p.last >= analysed) {
+        return Some(days);
+    }
+    days.extend(spans);
+    (days.iter().any(|p| p.last >= analysed) || !undated.is_match(&folded)).then_some(days)
 }
 
 #[cfg(test)]
@@ -306,26 +359,42 @@ mod tests {
 
     #[test]
     fn a_publication_expected_since_the_analysis_means_a_full_analysis() {
-        let with = |text: &str| {
+        let passed_on = |text: &str, today: &str| {
             let mut c = card();
             c["catalyseurs"] = json!([text]);
-            reason(&c, |_| {}) == Some(FullReason::PublicationPassed)
+            publication_passed(&c, day("2026-06-01"), day(today))
         };
         for passed in [
             "Résultats le 3 juin 2026", "Assemblée générale du 4 juin", "Publication 2026-06-05",
             "Point d'activité le 02/06/2026", "Décision attendue en juin 2026", "Le 1er juin 2026",
+            // Without a day, from the first possible one.
+            "Décision en juin", "Ventes de mai", "Résultats du T1", "Résultats du premier trimestre 2026", "Contrats au T2",
+            "Décision au deuxième trimestre", "Lancement au S1 2026",
+            // A moment we cannot place.
+            "Prochains résultats", "Résultats semestriels", "Croissance au prochain trimestre", "Décision la semaine prochaine",
+            "Résultats le 31 juin 2026", "Résultats du T7",
         ] {
-            assert!(with(passed), "{passed}");
+            assert!(passed_on(passed, "2026-06-05"), "{passed}");
+            assert!(!passed_on(passed, "2026-06-01"), "same day as the analysis: {passed}");
         }
         for not_passed in [
             "Résultats le 28 juillet 2026", "Résultats du 12 mai 2026 solides", "AG le 12 mai",
-            "Déploiement en août 2026", "Commandes au second semestre", "Marge en hausse de 3 points", "Une décision 2026 du régulateur",
+            "Déploiement en août 2026", "Résultats en février", "Commandes au second semestre", "Résultats du T2 2026",
+            "Résultats semestriels le 28 juillet 2026", "Résultats du T2 le 28 juillet", "Prévisions au T4",
+            "Marge en hausse de 3 points", "Redressement sur plusieurs trimestres", "Une décision 2026 du régulateur",
         ] {
-            assert!(!with(not_passed), "{not_passed}");
+            assert!(!passed_on(not_passed, "2026-06-05"), "{not_passed}");
+        }
+        // The first possible day.
+        for (text, first) in [
+            ("Déploiement en août 2026", "2026-08-01"), ("Résultats en février", "2027-02-01"),
+            ("Résultats du T2 2026", "2026-07-01"), ("Prévisions au T4", "2026-10-01"), ("Commandes au second semestre", "2026-07-01"),
+        ] {
+            assert!(passed_on(text, first), "{text}");
+            assert!(!passed_on(text, &(day(first) - Duration::days(1)).to_string()), "{text}");
         }
         let mut c = card();
         c["reanalyse_reason"] = json!("Après les ventes du 4 juin 2026");
         assert_eq!(reason(&c, |_| {}), Some(FullReason::PublicationPassed));
-        assert_eq!(reason(&c, |l| l.date = day("2026-06-01")), None, "same day as the analysis");
     }
 }

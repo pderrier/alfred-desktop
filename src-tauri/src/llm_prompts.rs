@@ -598,20 +598,20 @@ fn build_position_section(row: Option<&Value>, is_watchlist: bool) -> String {
         Some(v) if v.is_object() => v,
         _ => return "POSITION ACTUELLE: n/a".to_string(),
     };
-    let name = as_text(r.get("nom").or(r.get("name")));
-    let qty = r.get("quantite").or(r.get("quantity")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let pru = r.get("pru").or(r.get("avg_price")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let val = r.get("valeur").or(r.get("value")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let pv = r.get("plus_value").or(r.get("gain")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let pv_pct = r.get("plus_value_pct").or(r.get("gain_pct")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let name = as_text(r.get("nom"));
     let compte = as_text(r.get("compte"));
     let isin = as_text(r.get("isin"));
+    // An amount nobody stated is told as such: a 0 reads as a fact.
+    let stated = |key: &str, show: &dyn Fn(f64) -> String| {
+        r.get(key).and_then(Value::as_f64).map_or_else(|| "inconnu".to_string(), show)
+    };
+    let gain_pct = r.get("plus_moins_value_pct").and_then(Value::as_f64).map(|p| format!(" ({p:+.1}%)")).unwrap_or_default();
 
     let mut lines = vec![format!("POSITION ACTUELLE: {name} ({isin})")];
-    lines.push(format!("- Quantite: {qty:.0} titres"));
-    lines.push(format!("- Prix de revient: {pru:.2}€"));
-    lines.push(format!("- Valeur actuelle: {val:.0}€"));
-    lines.push(format!("- Plus/moins-value: {pv:+.0}€ ({pv_pct:+.1}%)"));
+    lines.push(format!("- Quantite: {}", stated("quantite", &|q| format!("{q} titres"))));
+    lines.push(format!("- Prix de revient: {}", stated("prix_revient", &|v| format!("{v:.2}€"))));
+    lines.push(format!("- Valeur actuelle: {}", stated("valeur_actuelle", &|v| format!("{v:.0}€"))));
+    lines.push(format!("- Plus/moins-value: {}", stated("plus_moins_value", &|v| format!("{v:+.0}€{gain_pct}"))));
     if !compte.is_empty() {
         lines.push(format!("- Compte: {compte}"));
     }
@@ -1773,6 +1773,23 @@ mod tests {
         f(&dir);
         std::env::remove_var("ALFRED_REPORT_HISTORY_DIR");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_position_section_states_the_row_figures_and_says_what_is_unknown() {
+        let known = build_position_section(Some(&json!({
+            "nom": "Acme", "isin": "X", "quantite": 2.5, "prix_revient": 80.0, "valeur_actuelle": 250.0,
+            "plus_moins_value": 50.0, "plus_moins_value_pct": 25.0,
+        })), false);
+        for line in ["Quantite: 2.5 titres", "Prix de revient: 80.00€", "Valeur actuelle: 250€", "Plus/moins-value: +50€ (+25.0%)"] {
+            assert!(known.contains(line), "{line}\n{known}");
+        }
+        let unknown = build_position_section(Some(&json!({
+            "nom": "Acme", "isin": "X", "quantite": null, "prix_revient": null, "valeur_actuelle": 250.0,
+        })), false);
+        for line in ["Quantite: inconnu", "Prix de revient: inconnu", "Plus/moins-value: inconnu"] {
+            assert!(unknown.contains(line), "{line}\n{unknown}");
+        }
     }
 
     #[test]

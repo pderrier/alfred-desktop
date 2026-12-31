@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.5.4 (unreleased)
+
+### The plan synthesis
+
+- **A letter from your adviser.** The synthesis now opens with Alfred's opinion: what to do (or not do) now, and why. It explains what links your lines, develops at most three decisions, says when it disagrees with one of your wishes, and ends with what would change its mind. No more line-by-line inventory.
+- **Orders you can place.** Alfred can no longer propose to sell more shares than you hold, and selling all of a fractional holding is accepted.
+- **« Relancer la synthèse » follows the same rules as a normal analysis**, with the same checks.
+
+### Talking with Alfred
+
+- **Alfred knows your portfolio.** In « En discuter », he answers from your holdings, his last analysis and what you told him, without saying he cannot access them. From the home page, he sees the latest analysis of every account you have not hidden.
+- **What you tell him is kept.** At the end of a discussion you can save your note and the conclusion. Alfred takes them into account in the next analyses, and says so when he disagrees. A new note replaces the current one and appears at once in the line's detail.
+- **Notes from earlier versions that were reworded by the AI** are shown as such, not as your own words.
+- **A discussion no longer stays stuck.** If no answer comes within three minutes, Alfred says so and you can send your message again.
+- **Earlier notes saved on a portfolio's global summary are no longer used.** They were stored together for all accounts, so Alfred cannot tell which account they were about. Tell him again from the summary of the account concerned. Notes on individual lines are kept.
+
+### Analysis view
+
+- **Clearer activity.** « Alfred appelle l'outil… » is replaced by what he is doing (« vérifie qu'aucune ligne ne manque », « retient ce qu'il a appris »).
+
 ## v0.5.3
 
 **Required update.** Correct values for stocks quoted in another currency, a global synthesis that follows your strategy, and a calmer analysis view.

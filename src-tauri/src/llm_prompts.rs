@@ -947,6 +947,15 @@ fn build_sector_cot_section(sector_cot: Option<&Value>) -> String {
 /// Style note: French, lower-case interpretation hints, consistent with
 /// `build_memory_section` and `build_data_quality_section`.
 pub(crate) fn build_technical_section(snapshot: Option<&Value>) -> String {
+    technical_section(snapshot, true)
+}
+
+/// The same facts without where they come from (chat).
+pub(crate) fn technical_facts(snapshot: Option<&Value>) -> String {
+    technical_section(snapshot, false)
+}
+
+fn technical_section(snapshot: Option<&Value>, provenance: bool) -> String {
     let snap = match snapshot {
         Some(v) if v.is_object() => v,
         _ => return "TECHNIQUE : non disponible (provider sans data pour ce ticker)".to_string(),
@@ -966,6 +975,7 @@ pub(crate) fn build_technical_section(snapshot: Option<&Value>) -> String {
         .map(|c| format!(", niveaux en {}", quote_currency_label(c)))
         .unwrap_or_default();
     let header = match samples {
+        _ if !provenance => format!("TECHNIQUE (au {as_of}{levels}) :"),
         Some(n) => format!("TECHNIQUE (au {as_of}, source {source}, samples {n}{levels}) :"),
         None => format!("TECHNIQUE (au {as_of}, source {source}{levels}) :"),
     };

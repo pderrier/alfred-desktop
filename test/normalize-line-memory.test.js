@@ -6,11 +6,9 @@ import assert from "node:assert/strict";
 
 import { normalizeLineMemory } from "../src/desktop-shell/report-view-model.js";
 
-test("normalizeLineMemory: the user's note is read from user_action, with its date", () => {
+test("normalizeLineMemory: the user's note is not taken from the run (it may be older than the saved one)", () => {
   const result = normalizeLineMemory({ user_action: { note: "Je vise 45 EUR.", date: "2026-05-04" } });
-  assert.equal(result.user_note, "Je vise 45 EUR.");
-  assert.equal(result.user_note_date, "2026-05-04");
-  assert.equal(normalizeLineMemory({}).user_note, "");
+  assert.ok(!("user_note" in result) && !("user_action" in result));
 });
 
 // ── Tests: deep news fields ─────────────────────────────────────

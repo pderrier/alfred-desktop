@@ -753,6 +753,15 @@ async fn summarize_discussion_local(
         .map_err(|e| e.to_string())
 }
 
+/// What the user already saved about a line or an account.
+#[tauri::command]
+async fn get_discussion_memory_local(scope: chat_context::ChatScope) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || chat_wizard::saved_memory(&scope))
+        .await
+        .map_err(|e| format!("get_discussion_memory_failed:join:{e}"))?
+        .map_err(|e| e.to_string())
+}
+
 /// Save what the user kept of a discussion (line or account memory).
 #[tauri::command]
 async fn save_discussion_memory_local(
@@ -1315,6 +1324,7 @@ fn run_tauri_app() -> anyhow::Result<()> {
             js_log_local,
             chat_wizard_send_local,
             summarize_discussion_local,
+            get_discussion_memory_local,
             save_discussion_memory_local,
             repair_line_memory_local,
             get_stale_positions_local,

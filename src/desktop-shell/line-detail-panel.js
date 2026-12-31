@@ -15,7 +15,7 @@ import { longDate } from "/desktop-shell/orders-model.js";
 import { renderVenueHint, renderSectorChip, renderWeightDeltaChip, renderSignalScorecardHtml } from "/desktop-shell/line-detail-helpers.js";
 import { renderDiscussionThreadsList } from "/desktop-shell/line-modal-helpers.js";
 import { openDiscussionHistoryModal, getDiscussionThreads } from "/desktop-shell/discussion-memory.js";
-import { openLineDiscussion } from "/desktop-shell/line-chat.js";
+import { lineChatScope, openLineDiscussion, readSavedMemory } from "/desktop-shell/line-chat.js";
 
 const TABS = [
   ["synth", "Synthèse"],
@@ -92,7 +92,7 @@ function histPane(rec) {
   if (memory.deep_news_memory_summary) parts.push(dataBlock("Ce qu'Alfred retient de l'actualité", para(memory.deep_news_memory_summary)));
   parts.push('<div class="blk hidden" data-scorecard><h4>Justesse des signaux</h4><div data-scorecard-body></div></div>');
   parts.push(`<div class="blk"><h4>Notes et discussions</h4>
-    ${memory.user_note ? `<div class="data-txt"><p>${memory.user_note_date ? `<b>${escapeHtml(longDate(memory.user_note_date) || memory.user_note_date)}</b> · ` : ""}${escapeHtml(memory.user_note)}</p></div>` : '<p class="hint">Pas encore de note personnelle sur cette ligne.</p>'}
+    <div data-user-note="${escapeHtml(rec.ticker || "")}"></div>
     <ul class="discussions" data-discussions></ul>
     <div class="ctrl"><button class="btn" type="button" data-act="discuss">En discuter</button><button class="btn" type="button" data-act="history">Discussions précédentes</button></div>
   </div>`);
@@ -101,6 +101,22 @@ function histPane(rec) {
 }
 
 const PANES = { synth: synthPane, analysis: analysisPane, facts: factsPane, hist: histPane };
+
+/** The user's current note on the line, from the live memory. */
+export function userNoteHtml(saved) {
+  if (!saved?.note) return '<p class="hint">Pas encore de note personnelle sur cette ligne.</p>';
+  const date = saved.date ? `<b>${escapeHtml(longDate(saved.date) || saved.date)}</b> · ` : "";
+  const label = saved.reworded ? "Ce que tu avais dit (reformulé) : " : "";
+  return `<div class="data-txt"><p>${date}${label}${escapeHtml(saved.note)}</p></div>`;
+}
+
+async function fillUserNote(host, rec) {
+  const saved = await readSavedMemory(lineChatScope(rec));
+  const block = host.querySelector("[data-user-note]");
+  // The panel may have moved to another line or tab meanwhile.
+  if (!block || block.dataset.userNote !== (rec.ticker || "")) return;
+  block.innerHTML = saved ? userNoteHtml(saved) : '<p class="hint">Ta note n\'a pas pu être relue.</p>';
+}
 
 async function fillScorecard(host, ticker) {
   const block = host.querySelector("[data-scorecard]");
@@ -170,7 +186,7 @@ export function renderLineDetail(host, rec, ctx) {
     const act = event.target.closest("[data-act]")?.dataset.act;
     if (act === "back") ctx.onBack?.();
     else if (act === "order") ctx.onToggleOrder?.();
-    else if (act === "discuss") openLineDiscussion(rec);
+    else if (act === "discuss") openLineDiscussion(rec, { onSaved: () => fillUserNote(host, rec) });
     else if (act === "history") openDiscussionHistoryModal({ scopePrefix: `line:${ticker}`, title: `Discussions précédentes — ${ticker}` });
   };
 
@@ -180,6 +196,7 @@ export function renderLineDetail(host, rec, ctx) {
       openHistoryModal: openDiscussionHistoryModal,
       limit: 5,
     });
+    fillUserNote(host, rec);
     fillScorecard(host, ticker);
   }
 }

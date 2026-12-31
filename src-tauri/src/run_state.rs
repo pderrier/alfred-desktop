@@ -578,6 +578,11 @@ fn load_latest_finary_snapshot_meta() -> serde_json::Value {
     meta
 }
 
+/// Accounts the user hides, by name (empty without a Finary snapshot).
+pub(crate) fn hidden_account_names() -> std::collections::HashSet<String> {
+    crate::finary_account_visibility::hidden_account_names(&load_latest_finary_snapshot_meta())
+}
+
 /// Snapshot fields the account list needs to hide / restore Finary accounts.
 /// Whitelist — pinned by `finary_meta_forwards_account_visibility_fields`.
 const FINARY_META_ACCOUNT_VISIBILITY_FIELDS: [&str; 2] = ["hidden_accounts", "account_keys"];

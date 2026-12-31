@@ -65,10 +65,6 @@ export function normalizeLineMemory(raw = {}, fallback = {}) {
         ? base.signal_history
         : [],
     memory_narrative: asText(nested?.memory_narrative || nested?.key_reasoning || base?.memory_narrative || base?.key_reasoning),
-    // What the user saved from a discussion (user_memory.rs `user_action`),
-    // with the day he said it.
-    user_note: asText(nested?.user_action?.note || base?.user_action?.note),
-    user_note_date: asText(nested?.user_action?.date || base?.user_action?.date),
     price_tracking: (nested?.price_tracking && typeof nested.price_tracking === "object")
       ? nested.price_tracking
       : (base?.price_tracking && typeof base.price_tracking === "object")

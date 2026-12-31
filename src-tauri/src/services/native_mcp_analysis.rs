@@ -1277,7 +1277,7 @@ fn sync_line_memory(
     let news_themes = merge_string_list(
         json_str_array(rec.get("badges_keywords"))
             .chain(json_str_array(current.get("news_themes"))),
-        15,
+        MAX_NEWS_THEMES,
     );
 
     // ── V2: trend (computed from last 3 signal_history entries) ─────
@@ -1548,7 +1548,7 @@ pub fn save_line_statement(
         }
         entry["user_action"] = action;
         if let Some(themes) = &news_themes {
-            entry["news_themes"] = json!(merge_string_list(themes.iter().map(String::as_str), 15));
+            entry["news_themes"] = json!(merge_string_list(themes.iter().map(String::as_str), MAX_NEWS_THEMES));
         }
         entry["updated_at"] = json!(now);
     });
@@ -2265,8 +2265,11 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// News themes kept per line.
+pub(crate) const MAX_NEWS_THEMES: usize = 15;
+
 /// Collect string items from a JSON array, deduplicating and capping at max_items.
-fn merge_string_list<'a>(items: impl Iterator<Item = &'a str>, max_items: usize) -> Vec<String> {
+pub(crate) fn merge_string_list<'a>(items: impl Iterator<Item = &'a str>, max_items: usize) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::with_capacity(max_items);
     for item in items {

@@ -71,6 +71,31 @@ fn parse_summary(answer: &str) -> Result<Value> {
     Ok(json!({ "note": field("note"), "reasoning": field("raisonnement") }))
 }
 
+/// The run a discussion is about: it names the line's canonical symbol or the
+/// account its memory belongs to.
+fn discussed_run(scope: &ChatScope) -> Result<Value> {
+    let run_id = scope.run_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    crate::run_state::load_run_for_view(run_id.ok_or_else(|| anyhow!("discussion_run_id_required"))?)
+}
+
+/// What the user already saved about a line or an account, from the live
+/// memory: `{ "note", "date", "reworded", "themes" }`.
+pub fn saved_memory(scope: &ChatScope) -> Result<Value> {
+    let run_state = discussed_run(scope)?;
+    let store = crate::native_mcp_analysis::line_memory_read();
+    let entry = match scope.kind.as_str() {
+        "line" => chat_context::line_memory(&run_state, &store, scope.ticker.as_deref().unwrap_or_default()),
+        "synthesis" => {
+            let account = run_state.get("account").and_then(Value::as_str).unwrap_or_default();
+            json!({ "user_action": crate::user_memory::account_action(&store, account) })
+        }
+        other => return Err(anyhow!("discussion_scope_not_saved:{other}")),
+    };
+    let mut saved = crate::user_memory::current_note(entry.get("user_action"));
+    saved["themes"] = entry.get("news_themes").filter(|t| t.is_array()).cloned().unwrap_or_else(|| json!([]));
+    Ok(saved)
+}
+
 /// Store what the user kept of a discussion where its scope says: the line's
 /// memory, or that of the analysed account.
 pub fn save_discussion(
@@ -79,8 +104,7 @@ pub fn save_discussion(
     reasoning: Option<&str>,
     news_themes: Option<Vec<String>>,
 ) -> Result<()> {
-    let run_id = scope.run_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
-    let run_state = crate::run_state::load_run_for_view(run_id.ok_or_else(|| anyhow!("discussion_run_id_required"))?)?;
+    let run_state = discussed_run(scope)?;
     match scope.kind.as_str() {
         "line" => {
             let ticker = scope.ticker.as_deref().unwrap_or_default();

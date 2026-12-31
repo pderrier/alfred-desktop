@@ -14,6 +14,7 @@
 //! { "note": "…", "date": "YYYY-MM-DD",
 //!   "reasoning": "…", "reasoning_date": "YYYY-MM-DD",
 //!   "previous_notes": [{ "date": "…", "note": "…" }],
+//!   "saved_thesis": "…", "saved_thesis_date": "YYYY-MM-DD",
 //!   "followed": true }
 //! ```
 //!
@@ -22,6 +23,9 @@
 //! moves the one it replaces to `previous_notes`. Runs only carry the block
 //! forward (`sync_line_memory`); every renderer below is shared by both LLM
 //! modes. Free text is passed verbatim, never keyword-parsed.
+//!
+//! A note saved before v0.5.4 may be the AI's third-person account of what he
+//! said, not his words ([`is_reworded`]): it is labelled as such everywhere.
 
 use serde_json::{json, Map, Value};
 
@@ -133,6 +137,23 @@ pub(crate) fn speaks(action: Option<&Value>) -> bool {
     action.is_some_and(|a| !text(a.get("note")).is_empty() || !text(a.get("reasoning")).is_empty())
 }
 
+/// Openings of the notes the former discussion summary wrote ABOUT the user
+/// (« The user wants to hold… »). A note saved since is in the first person.
+const REWORDED_OPENINGS: [&str; 4] = ["the user ", "user ", "l'utilisateur ", "utilisateur "];
+
+/// Whether a note is the AI's wording of what the user said.
+fn is_reworded(note: &str) -> bool {
+    let note = note.trim().to_lowercase().replace('\u{2019}', "'");
+    REWORDED_OPENINGS.iter().any(|opening| note.starts_with(opening))
+}
+
+/// The current note for the UI: `{ "note", "date", "reworded" }`.
+pub(crate) fn current_note(action: Option<&Value>) -> Value {
+    let field = |key: &str| text(action.and_then(|a| a.get(key))).to_string();
+    let note = field("note");
+    json!({ "reworded": is_reworded(&note), "note": note, "date": field("date") })
+}
+
 // ── Rendering (shared by every prompt) ──────────────────────────────────────
 
 fn cut(s: &str, max: usize) -> String {
@@ -162,7 +183,11 @@ pub(crate) fn render(action: Option<&Value>, max_chars: usize, previous: usize) 
     let notes = notes_of(action);
     let has_current = !text(action.get("note")).is_empty();
     for (i, (date, note)) in notes.iter().take(previous + usize::from(has_current)).enumerate() {
-        let label = if i == 0 && has_current { "Note de l'utilisateur" } else { "Note precedente de l'utilisateur" };
+        let label = match (is_reworded(note), i == 0 && has_current) {
+            (true, _) => "Ce qu'il avait dit (reformulé)",
+            (false, true) => "Note de l'utilisateur",
+            (false, false) => "Note precedente de l'utilisateur",
+        };
         lines.push(format!("- {label} ({}): {}", dated(date), cut(note, max_chars)));
     }
     let reasoning = text(action.get("reasoning"));
@@ -171,6 +196,14 @@ pub(crate) fn render(action: Option<&Value>, max_chars: usize, previous: usize) 
             "- Conclusion de votre derniere discussion ({}): {}",
             dated(text(action.get("reasoning_date"))),
             cut(reasoning, max_chars)
+        ));
+    }
+    let thesis = text(action.get("saved_thesis"));
+    if !thesis.is_empty() {
+        lines.push(format!(
+            "- These gardee en memoire apres une discussion ({}): {}",
+            dated(text(action.get("saved_thesis_date"))),
+            cut(thesis, max_chars)
         ));
     }
     lines
@@ -209,8 +242,9 @@ pub(crate) fn record_account(
 /// under the bare broker ticker (`CAP`) next to the line's canonical entry
 /// (`CAP.PA`) into the canonical one. Such a stub was never written by a run
 /// (no `signal_history`). Its `memory_narrative` becomes the block's
-/// `reasoning` only when a note was saved with it: the panel pre-filled that
-/// field with the RUN's narrative, so alone it says nothing of the user.
+/// `reasoning` when a note was saved with it. Alone, it may be the RUN's own
+/// narrative (the panel pre-filled that field): it is kept as `saved_thesis`,
+/// which is never taken for the user's words. Its themes join the line's.
 /// A bare ticker shared by several canonical entries is left alone. Returns
 /// whether the store changed.
 pub(crate) fn fold_bare_ticker_stubs(store: &mut Value) -> bool {
@@ -239,9 +273,26 @@ pub(crate) fn fold_bare_ticker_stubs(store: &mut Value) -> bool {
         let saved_on: String = text(stub.get("updated_at")).chars().take(10).collect();
         let action = stub.get("user_action").unwrap_or(&Value::Null);
         let noted = !text(action.get("note")).is_empty();
-        let said = record(action, None, noted.then(|| text(stub.get("memory_narrative"))), &saved_on);
-        let merged = merge([target.get("user_action").unwrap_or(&Value::Null), &said]);
-        target["user_action"] = merged;
+        let narrative = text(stub.get("memory_narrative"));
+        let mut said = record(action, None, noted.then_some(narrative), &saved_on);
+        if !noted && !narrative.is_empty() && narrative != text(target.get("memory_narrative")) {
+            said["saved_thesis"] = json!(narrative);
+            said["saved_thesis_date"] = json!(saved_on);
+        }
+        if said.as_object().is_some_and(|block| !block.is_empty()) {
+            let merged = merge([target.get("user_action").unwrap_or(&Value::Null), &said]);
+            target["user_action"] = merged;
+        }
+        let themes = |entry: &Value| -> Vec<String> {
+            let list = entry.get("news_themes").and_then(Value::as_array).into_iter().flatten();
+            list.filter_map(Value::as_str).map(String::from).collect()
+        };
+        let (known, followed) = (themes(target), themes(&stub));
+        if !followed.is_empty() {
+            let all = followed.iter().chain(&known).map(String::as_str);
+            target["news_themes"] =
+                json!(crate::native_mcp_analysis::merge_string_list(all, crate::native_mcp_analysis::MAX_NEWS_THEMES));
+        }
         crate::debug_log(&format!("user_memory: folded {stub_key} into {target_key}"));
     }
     !folds.is_empty()
@@ -312,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn a_note_the_ai_worded_is_never_presented_as_his_own_words() {
+        let action = json!({ "note": "The user wants to hold.", "date": "2026-04-17",
+            "previous_notes": [{ "date": "2026-04-02", "note": "L\u{2019}utilisateur veut garder." }, { "date": "2026-04-01", "note": "Je garde." }] });
+        assert_eq!(render(Some(&action), 200, 2), [
+            "- Ce qu'il avait dit (reformulé) (2026-04-17): The user wants to hold.",
+            "- Ce qu'il avait dit (reformulé) (2026-04-02): L\u{2019}utilisateur veut garder.",
+            "- Note precedente de l'utilisateur (2026-04-01): Je garde.",
+        ]);
+        assert_eq!(current_note(Some(&action)), json!({ "note": "The user wants to hold.", "date": "2026-04-17", "reworded": true }));
+        assert_eq!(current_note(None), json!({ "note": "", "date": "", "reworded": false }));
+    }
+
+    #[test]
     fn account_memory_is_scoped_and_ignores_the_legacy_portfolio_entry() {
         let mut store = json!({ "by_ticker": { "_PORTFOLIO": {
             "memory_narrative": "Remarque melangee.", "user_action": { "note": "Ailleurs.", "date": "2026-04-17" } } } });
@@ -330,9 +394,9 @@ mod tests {
             "ACME": { "ticker": "ACME", "memory_narrative": "Je crois au rebond.", "updated_at": "2026-12-31T15:40:05Z",
                       "user_action": { "note": "Je garde.", "date": "2026-12-31" } },
             "ACME.PA": run_entry("ACME"),
-            // Saved without a note: the run's own text, pre-filled.
-            "ZED": { "ticker": "ZED", "memory_narrative": "Texte du run.", "updated_at": "2026-12-31T15:40:05Z" },
-            "ZED.PA": run_entry("ZED"),
+            // Saved without a note: maybe the run's own text, pre-filled.
+            "ZED": { "ticker": "ZED", "memory_narrative": "Texte du run.", "news_themes": ["Dividende", "energie"], "updated_at": "2026-12-31T15:40:05Z" },
+            "ZED.PA": { "ticker": "ZED", "signal_history": [{ "signal": "ACHAT" }], "memory_narrative": "Run.", "news_themes": ["Energie", "Dette"] },
             // A bare entry written by runs, and an ambiguous stub: untouched.
             "FOO": run_entry("FOO"), "FOO.PA": run_entry("FOO"),
             "BAR": { "ticker": "BAR", "memory_narrative": "x" }, "BAR.PA": run_entry("BAR"), "BAR.DE": run_entry("BAR"),
@@ -344,7 +408,12 @@ mod tests {
         assert_eq!(by_ticker["ACME.PA"]["user_action"]["reasoning"], "Je crois au rebond.");
         assert_eq!(by_ticker["ACME.PA"]["user_action"]["reasoning_date"], "2026-12-31");
         assert_eq!(by_ticker["ACME.PA"]["user_action"]["note"], "Je garde.");
-        assert!(!by_ticker.contains_key("ZED") && !speaks(by_ticker["ZED.PA"].get("user_action")));
+        // Nothing of the stub is lost, and a text that may be the run's own is
+        // never taken for the user's words.
+        let zed = &by_ticker["ZED.PA"];
+        assert!(!by_ticker.contains_key("ZED") && !speaks(zed.get("user_action")));
+        assert_eq!(zed["news_themes"], json!(["Dividende", "energie", "Dette"]));
+        assert_eq!(render(zed.get("user_action"), 200, 1), ["- These gardee en memoire apres une discussion (2026-12-31): Texte du run."]);
         assert!(by_ticker.contains_key("FOO") && by_ticker.contains_key("BAR"));
         assert!(!fold_bare_ticker_stubs(&mut store), "idempotent");
     }

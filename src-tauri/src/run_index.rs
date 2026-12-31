@@ -46,13 +46,30 @@ pub fn load_index() -> Vec<Value> {
     get_index().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Update or insert a run summary. Deduplicates by run_id, caps at MAX_ENTRIES.
+/// Keep the MAX_ENTRIES newest summaries and, beyond them, the latest finished
+/// run of each account that has none among them: analysing one account often
+/// must not make Alfred forget another.
+fn cap(entries: &mut Vec<Value>) {
+    let finished_account = |e: &Value| {
+        let field = |key: &str| e.get(key).and_then(Value::as_str).unwrap_or_default();
+        field("status").starts_with("completed").then(|| field("account").to_string())
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut index = 0;
+    entries.retain(|e| {
+        let first_of_account = finished_account(e).is_some_and(|account| seen.insert(account));
+        index += 1;
+        index <= MAX_ENTRIES || first_of_account
+    });
+}
+
+/// Update or insert a run summary. Deduplicates by run_id, capped by [`cap`].
 /// Updates in memory immediately, flushes to disk.
 pub fn upsert(run_id: &str, summary: &Value) {
     let mut entries = get_index().lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|e| e.get("run_id").and_then(|v| v.as_str()) != Some(run_id));
     entries.insert(0, summary.clone());
-    entries.truncate(MAX_ENTRIES);
+    cap(&mut entries);
     flush_to_disk(&entries);
 }
 
@@ -138,7 +155,8 @@ pub fn rebuild_from_disk() -> Result<()> {
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let summaries: Vec<Value> = candidates.into_iter().take(MAX_ENTRIES).map(|(_, s)| s).collect();
+    let mut summaries: Vec<Value> = candidates.into_iter().map(|(_, s)| s).collect();
+    cap(&mut summaries);
 
     // Update both in-memory and disk
     {
@@ -188,6 +206,18 @@ mod tests {
 
     fn run(updated_at: &str) -> Value {
         json!({ "run_id": "x", "updated_at": updated_at })
+    }
+
+    #[test]
+    fn the_cap_never_forgets_an_account() {
+        let entry = |id: usize, account: &str, status: &str| json!({ "run_id": id, "account": account, "status": status });
+        let mut entries: Vec<Value> = (0..MAX_ENTRIES + 5).map(|i| entry(i, "A", "completed")).collect();
+        entries.push(entry(100, "B", "failed"));
+        entries.push(entry(101, "B", "completed_degraded"));
+        entries.push(entry(102, "B", "completed"));
+        cap(&mut entries);
+        assert_eq!(entries.len(), MAX_ENTRIES + 1);
+        assert_eq!(entries.last().unwrap()["run_id"], 101, "the latest finished run of B");
     }
 
     #[test]

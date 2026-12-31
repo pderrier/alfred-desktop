@@ -210,6 +210,23 @@ impl AccountPartition {
     }
 }
 
+/// Names of the accounts the user does not see, from the snapshot's
+/// `hidden_accounts` / `account_keys` — same rule as the account list
+/// (account-visibility-model.js): a name also carried by a visible account is
+/// shown.
+pub(crate) fn hidden_account_names(snapshot: &Value) -> HashSet<String> {
+    let shown = snapshot.get("account_keys").and_then(Value::as_object);
+    snapshot
+        .get("hidden_accounts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|account| str_field(account, "name"))
+        .filter(|name| !name.is_empty() && !shown.is_some_and(|s| s.contains_key(*name)))
+        .map(String::from)
+        .collect()
+}
+
 /// Finary "Position supprimée <n>" line: deleted asset, nothing held.
 /// Evaluated on a mapped `Position` (`nom`/`isin`/`quantite`/`valeur_actuelle`).
 /// The name marker alone never drops a row — it must also be empty.
@@ -356,6 +373,12 @@ mod tests {
         let holdings = vec![live("CTO", "cto-1"), live("CTO", "cto-2"), archived("01.01.2025", "u")];
         let p = partition_holdings_accounts(&holdings, &HashMap::new());
         assert_eq!(p.visible_account_keys(), json!({ "CTO": ["cto-1", "cto-2"] }));
+        // The same decision by name, for a run (it only carries its account's name).
+        let prefs = json!({ "account_visibility": { "cto-2": "hidden" } });
+        let p = partition_holdings_accounts(&holdings, &visibility_overrides(&prefs));
+        let snapshot = json!({ "hidden_accounts": p.hidden, "account_keys": p.visible_account_keys() });
+        assert_eq!(hidden_account_names(&snapshot), HashSet::from(["Compte historique archivé 01.01.2025".to_string()]));
+        assert!(hidden_account_names(&json!({})).is_empty());
     }
 
     #[test]

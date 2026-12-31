@@ -11,6 +11,35 @@
 import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import { openChatWizard } from "/desktop-shell/app-chat-wizard.js";
 import { saveDiscussionThread } from "/desktop-shell/discussion-memory.js";
+import { convictionLabel, isKnownSignal, signalLabel } from "/desktop-shell/signal-view.js";
+
+/** Where a discussion about a line takes place. */
+export function lineChatScope(rec) {
+  return { kind: "line", runId: rec.runId, ticker: rec.ticker || "N/A" };
+}
+
+/** Alfred's first words about a line. */
+export function lineOpening(rec, label) {
+  const signal = isKnownSignal(rec.signal) ? signalLabel(rec.signal) : "pas d'avis arrêté";
+  const conviction = convictionLabel(rec.conviction) || "non précisée";
+  return `Parlons de ${label}. À ma dernière analyse, mon avis était : ${signal} (conviction ${conviction}). Qu'est-ce que tu veux creuser ?`;
+}
+
+/**
+ * What the user already saved about this scope, from the live memory (a run
+ * only carries a copy of it). `null` when it could not be read.
+ * @returns {Promise<{note: string, date: string, reworded: boolean, themes: string[]}|null>}
+ */
+export async function readSavedMemory(scope) {
+  const invoke = window?.__TAURI__?.core?.invoke;
+  if (!invoke) return null;
+  try {
+    return await invoke("get_discussion_memory_local", { scope });
+  } catch (err) {
+    console.error("read_discussion_memory_failed", err);
+    return null;
+  }
+}
 
 /**
  * Open a discussion; on « Terminer », keep the thread under « Discussions »
@@ -22,10 +51,14 @@ import { saveDiscussionThread } from "/desktop-shell/discussion-memory.js";
  * @param {string} config.subject — what is discussed, for the summary (« Acme (ACME) »)
  * @param {string} config.initialMessage
  * @param {{scope: string, title: string, metadata?: object}} config.thread
- * @param {{label: string, currentNote?: string, themes?: {name: string, checked: boolean}[]}} [config.memory]
+ * @param {{label: string, themes?: string[]}} [config.memory] — `themes`: news themes proposed besides the followed ones
+ * @param {() => void} [config.onSaved] — the memory of this scope changed
  */
-export async function openDiscussion({ title, chatScope, subject, initialMessage, thread, memory }) {
+export async function openDiscussion({ title, chatScope, subject, initialMessage, thread, memory, onSaved }) {
   let doneHandled = false;
+  const offerToSave = async (kept) => {
+    if (memory) showSaveToMemoryPanel(chatScope, memory, kept, await readSavedMemory(chatScope), onSaved);
+  };
   await openChatWizard({
     title,
     chatScope,
@@ -37,31 +70,27 @@ export async function openDiscussion({ title, chatScope, subject, initialMessage
       if (kept?.reasoning || kept?.note) {
         saveDiscussionThread({ ...thread, summary: kept.reasoning || "", note: kept.note || "" });
       }
-      if (memory) showSaveToMemoryPanel(chatScope, memory, kept);
+      await offerToSave(kept);
     },
   });
-  if (!doneHandled && memory) showSaveToMemoryPanel(chatScope, memory, null);
+  if (!doneHandled) await offerToSave(null);
 }
 
 /** « En discuter » on one line. */
-export async function openLineDiscussion(rec) {
+export async function openLineDiscussion(rec, { onSaved } = {}) {
   if (!rec) return;
   const ticker = rec.ticker || "N/A";
   const name = rec.name || "";
   const label = name ? `${name} (${ticker})` : ticker;
-  const known = Array.isArray(rec.lineMemory?.news_themes) ? rec.lineMemory.news_themes : [];
   const badges = Array.isArray(rec.details?.analysis?.badges_keywords) ? rec.details.analysis.badges_keywords : [];
   await openDiscussion({
     title: `En discuter — ${ticker}`,
-    chatScope: { kind: "line", runId: rec.runId, ticker },
+    chatScope: lineChatScope(rec),
     subject: label,
-    initialMessage: `Parlons de ${label}. Aujourd'hui, je te recommande : ${rec.signal || "aucun signal"} (conviction ${rec.conviction || "non précisée"}). Qu'est-ce que tu veux creuser ?`,
+    initialMessage: lineOpening(rec, label),
     thread: { scope: `line:${ticker}`, title: `Ligne ${ticker}`, metadata: { ticker, name } },
-    memory: {
-      label: ticker,
-      currentNote: rec.lineMemory?.user_note || "",
-      themes: [...new Set([...known, ...badges])].filter(Boolean).map((theme) => ({ name: theme, checked: known.includes(theme) })),
-    },
+    memory: { label: ticker, themes: badges },
+    onSaved,
   });
 }
 
@@ -104,9 +133,15 @@ const LABEL_STYLE = "display:block;font-size:0.8rem;color:var(--sea-muted,#8a9bb
  * @param {object} scope — the discussion's `chatScope`
  * @param {object} memory — see `openDiscussion`
  * @param {{reasoning: string, note: string}|null} kept — pre-fill
+ * @param {object|null} saved — see `readSavedMemory`
+ * @param {() => void} [onSaved]
  */
-function showSaveToMemoryPanel(scope, memory, kept) {
-  const themes = memory.themes || [];
+function showSaveToMemoryPanel(scope, memory, kept, saved, onSaved) {
+  const followed = saved?.themes || [];
+  const themes = [...new Set([...followed, ...(memory.themes || [])])]
+    .filter(Boolean)
+    .map((name) => ({ name, checked: followed.includes(name) }));
+  const usedWhen = scope.kind === "synthesis" ? "à chaque synthèse de ce compte" : "à chaque analyse";
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   overlay.style.zIndex = "10001"; // above chat wizard
@@ -129,8 +164,8 @@ function showSaveToMemoryPanel(scope, memory, kept) {
       <div style="flex:1;overflow-y:auto;padding:1rem 1.2rem;display:flex;flex-direction:column;gap:1rem">
         <div>
           <label style="${LABEL_STYLE}">Ta note : ce que tu penses, veux ou as décidé</label>
-          <textarea class="stm-user-note" rows="3" placeholder="Alfred en tiendra compte à chaque analyse\u2026" style="${FIELD_STYLE}">${escapeHtml(kept?.note || "")}</textarea>
-          ${memory.currentNote ? `<p style="margin:0.3rem 0 0;font-size:0.75rem;color:var(--sea-muted,#8a9bb0)">Note actuelle : ${escapeHtml(memory.currentNote)}</p>` : ""}
+          <textarea class="stm-user-note" rows="3" placeholder="Alfred en tiendra compte ${usedWhen}\u2026" style="${FIELD_STYLE}">${escapeHtml(kept?.note || "")}</textarea>
+          ${saved?.note ? `<p style="margin:0.3rem 0 0;font-size:0.75rem;color:var(--sea-muted,#8a9bb0)">Une nouvelle note remplace l'actuelle : « ${escapeHtml(saved.note)} »</p>` : ""}
         </div>
         <div>
           <label style="${LABEL_STYLE}">Conclusion de la discussion</label>
@@ -179,6 +214,7 @@ function showSaveToMemoryPanel(scope, memory, kept) {
       if (!invoke) throw new Error("tauri_unavailable");
       await invoke("save_discussion_memory_local", { scope, reasoning, userNote, newsThemes });
       close();
+      onSaved?.();
     } catch (err) {
       confirmBtn.textContent = "Échec \u2014 réessayer";
       confirmBtn.disabled = false;

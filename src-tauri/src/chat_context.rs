@@ -39,9 +39,10 @@ const NOTE_CHARS: usize = 600;
 const LETTER_CHARS: usize = 2600;
 const HEADLINES: usize = 6;
 
-/// Where the discussion takes place.
+/// Where the discussion takes place. The UI's `chatScope`; its keys are pinned
+/// by `test/discussion.test.js`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ChatScope {
     /// `synthesis` (a run's portfolio), `line` (one line of it), `global`
     /// (every account), `topic` (setup, CSV import: no portfolio fact).
@@ -68,6 +69,12 @@ fn number(value: f64) -> String {
     trimmed.replace('.', ",")
 }
 
+/// A number of shares: every decimal that counts, so that « tout vendre » is
+/// the same quantity here, in the orders and in the holding.
+fn shares(value: f64) -> String {
+    crate::strategy_context::quantity_text(value).replace('.', ",")
+}
+
 fn eur(value: f64) -> String {
     format!("{} EUR", number(value))
 }
@@ -86,7 +93,7 @@ fn recommendation<'a>(run_state: &'a Value, ticker: &str, watchlist: bool) -> Op
         .find(|r| text(r.get("ticker")).eq_ignore_ascii_case(ticker) && (text(r.get("type")) == "watchlist") == watchlist)
 }
 
-fn line_memory(run_state: &Value, store: &Value, ticker: &str) -> Value {
+pub(crate) fn line_memory(run_state: &Value, store: &Value, ticker: &str) -> Value {
     let resolved = crate::native_mcp_analysis::lookup_resolved_symbol_from_state_value(run_state, ticker);
     let entry = crate::native_mcp_analysis::read_line_memory_entry(store, ticker, resolved.as_deref());
     crate::native_mcp_analysis::sanitize_entry_for_banned_runs(&entry, &crate::run_deletion::load_banned_run_ids())
@@ -97,7 +104,7 @@ fn line_memory(run_state: &Value, store: &Value, ticker: &str) -> Value {
 fn holding(run_state: &Value, position: &Value, total: f64) -> String {
     use crate::native_collection_helpers::{compute_weight_pct, market_quote_currency, unconverted_quote_currency};
     let facts = held_facts(position);
-    let quantity = facts.quantity.map(|q| format!("{} titres", number(q))).unwrap_or_else(|| "quantite inconnue".into());
+    let quantity = facts.quantity.map(|q| format!("{} titres", shares(q))).unwrap_or_else(|| "quantite inconnue".into());
     let mut out = match (unconverted_quote_currency(position), facts.price_eur, facts.value_eur) {
         (Some(currency), _, _) => format!("{quantity}, cours en {currency} non converti en EUR (valeur inconnue)"),
         (None, Some(price), Some(value)) => format!(
@@ -159,6 +166,18 @@ fn portfolio_header(run_state: &Value) -> Vec<String> {
     ]
 }
 
+/// Every ticker of the run, held lines first, each once.
+fn tickers(run_state: &Value) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    positions(run_state)
+        .iter()
+        .chain(array(run_state.get("pending_recommandations")))
+        .map(|p| text(p.get("ticker")).to_uppercase())
+        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+        .collect()
+}
+
+/// What he said about the account and about `tickers`.
 fn user_words_section(run_state: &Value, store: &Value, tickers: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let account = user_memory::account_action(store, text(run_state.get("account")));
@@ -175,7 +194,7 @@ fn user_words_section(run_state: &Value, store: &Value, tickers: &[String]) -> V
         }
     }
     if !out.is_empty() {
-        out.insert(0, format!("\nCE QU'IL T'A DIT\n{}", user_memory::USER_WORDS_RULE));
+        out.insert(0, "\nCE QU'IL T'A DIT".to_string());
     }
     out
 }
@@ -195,7 +214,7 @@ fn letter_section(run_state: &Value) -> Vec<String> {
                 "- {} {} : {} titres, limite {}, environ {} — {}",
                 text(action.get("action")),
                 text(action.get("ticker")),
-                field("quantity").map(number).unwrap_or_else(|| "?".into()),
+                field("quantity").map(shares).unwrap_or_else(|| "?".into()),
                 field("limit_price").map(eur).unwrap_or_else(|| "au marche".into()),
                 field("estimated_amount_eur").map(eur).unwrap_or_else(|| "?".into()),
                 text(action.get("rationale")),
@@ -323,7 +342,7 @@ pub(crate) fn line_dossier(run_state: &Value, store: &Value, ticker: &str) -> Re
         out.push(format!("- Titres recents : {}", headlines.join(" ; ")));
     }
     if let Some(snapshot) = run_state.get("technicals").and_then(|t| t.get(&ticker)).filter(|t| t.is_object()) {
-        out.push(crate::llm_prompts::build_technical_section(Some(snapshot)));
+        out.push(crate::llm_prompts::technical_facts(Some(snapshot)));
     }
     let memory = line_memory(run_state, store, &ticker);
     out.push(crate::llm_prompts::render_line_memory(Some(&memory)));
@@ -344,28 +363,20 @@ fn dossier_tool_rule(run_id: &str) -> String {
 pub(crate) fn run_facts(run_state: &Value, store: &Value, ticker: Option<&str>) -> Result<String> {
     let mut out = vec!["SON PORTEFEUILLE".to_string()];
     out.extend(portfolio_header(run_state));
+    let macro_section = crate::macro_briefing::build_macro_briefing_section(run_state);
+    if !macro_section.trim().is_empty() {
+        out.push(macro_section);
+    }
     match ticker {
         Some(ticker) => {
             out.push(format!("\n{}", line_dossier(run_state, store, ticker)?));
-            out.push(format!("({})", user_memory::USER_WORDS_RULE));
             out.extend(user_words_section(run_state, store, &[]));
             out.extend(letter_section(run_state));
             out.extend(lines_section(run_state, store, false));
         }
         None => {
-            let macro_section = crate::macro_briefing::build_macro_briefing_section(run_state);
-            if !macro_section.trim().is_empty() {
-                out.push(macro_section);
-            }
             out.extend(letter_section(run_state));
-            let mut tickers: Vec<String> = positions(run_state)
-                .iter()
-                .chain(array(run_state.get("pending_recommandations")))
-                .map(|p| text(p.get("ticker")).to_uppercase())
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            tickers.retain(|t| !t.is_empty() && seen.insert(t.clone()));
-            out.extend(user_words_section(run_state, store, &tickers));
+            out.extend(user_words_section(run_state, store, &tickers(run_state)));
             out.extend(lines_section(run_state, store, true));
         }
     }
@@ -377,29 +388,56 @@ pub(crate) fn run_facts(run_state: &Value, store: &Value, ticker: Option<&str>) 
     Ok(out.join("\n"))
 }
 
-/// The latest run of every account, one block each.
+/// What Alfred knows of the accounts when none was analysed to the end.
+const NO_FINISHED_RUN: &str = "Aucune analyse terminee pour l'instant : tu ne connais encore ni ses comptes, ni ses lignes. Dis-le-lui simplement et propose-lui de lancer une premiere analyse.";
+
+/// One block per run: its account, what Alfred advised there, every line in
+/// short, and what the user said about them.
 fn accounts_facts(runs: &[Value], store: &Value) -> String {
-    let mut seen = std::collections::HashSet::new();
     let mut out = vec!["SES COMPTES".to_string()];
-    for run_state in runs.iter().filter(|r| seen.insert(text(r.get("account")).to_string())) {
+    if runs.is_empty() {
+        out.push(NO_FINISHED_RUN.to_string());
+    }
+    for run_state in runs {
         out.push(String::new());
         out.extend(portfolio_header(run_state));
         out.extend(letter_section(run_state));
-        out.extend(user_words_section(run_state, store, &[]));
+        out.extend(user_words_section(run_state, store, &tickers(run_state)));
+        out.extend(lines_section(run_state, store, false));
     }
     out.join("\n")
 }
 
-/// Runs looked at to find the latest one of each account.
-const RECENT_RUNS: usize = 12;
+/// The latest finished run of every account the user shows, from the run
+/// summaries (newest first). An account is found however old its last run is;
+/// one full run is loaded per account.
+fn latest_run_per_account(
+    summaries: &[Value],
+    hidden: &std::collections::HashSet<String>,
+    load: impl Fn(&str) -> Option<Value>,
+) -> Vec<Value> {
+    let mut found = std::collections::HashSet::new();
+    summaries
+        .iter()
+        .filter(|summary| text(summary.get("status")).starts_with("completed"))
+        .filter_map(|summary| {
+            let account = text(summary.get("account"));
+            if hidden.contains(account) || found.contains(account) {
+                return None;
+            }
+            let run = load(text(summary.get("run_id"))).filter(|r| r.get("composed_payload").is_some_and(Value::is_object))?;
+            found.insert(account.to_string());
+            Some(run)
+        })
+        .collect()
+}
 
 fn latest_runs() -> Vec<Value> {
-    crate::run_state::load_run_history(RECENT_RUNS)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|summary| crate::run_state::load_run_by_id(text(summary.get("run_id"))).ok())
-        .filter(|run| run.get("composed_payload").is_some_and(Value::is_object))
-        .collect()
+    latest_run_per_account(
+        &crate::run_state::load_run_history(usize::MAX).unwrap_or_default(),
+        &crate::run_state::hidden_account_names(),
+        |run_id| crate::run_state::load_run_for_view(run_id).ok(),
+    )
 }
 
 /// The system context of a chat: persona, facts of its scope, subject.
@@ -425,7 +463,7 @@ pub(crate) fn build(scope: &ChatScope) -> Result<String> {
     };
     let mut out = vec![ALFRED_VOICE.to_string()];
     if let Some(facts) = facts {
-        out.push(ALFRED_FACTS_RULES.to_string());
+        out.push(format!("{ALFRED_FACTS_RULES}\n- {}", user_memory::USER_WORDS_RULE));
         out.push(facts);
     }
     if let Some(topic) = named(&scope.topic) {
@@ -535,6 +573,54 @@ mod tests {
         }
         assert!(line_dossier(&run_state(), &store(), "position:BOLT").is_ok(), "accepts a line id");
         assert!(line_dossier(&run_state(), &store(), "NOPE").is_err());
+    }
+
+    #[test]
+    fn every_scope_knows_the_lines_and_the_line_scope_the_macro_context() {
+        let mut run = run_state();
+        run["macro_briefing"] = json!({ "vix": { "value": 16.2, "as_of": "2026-05-10" } });
+        run["technicals"] = json!({ "ACME": { "as_of": "2026-05-10", "source": "yahoo", "samples": 252, "indicators": { "rsi_14": 55.0 } } });
+        let expected_macro = crate::macro_briefing::build_macro_briefing_section(&run);
+        assert!(!expected_macro.trim().is_empty(), "fixture");
+        let line = run_facts(&run, &store(), Some("ACME")).unwrap();
+        assert!(line.contains(expected_macro.trim()), "{line}");
+        assert!(line.contains("TECHNIQUE (au 2026-05-10) :"), "no source, no sample count: {line}");
+
+        let global = accounts_facts(&[run], &store());
+        for expected in [
+            "plus-value 33,33% | ALLEGEMENT (conviction forte)\n",
+            "- WWW (Watch) : a surveiller, non detenue",
+            "Je vise 45 EUR.",
+            "Je veux moins de risque ici.",
+        ] {
+            assert!(global.contains(expected), "missing `{expected}`:\n{global}");
+        }
+        assert!(!global.contains("pourquoi :"), "compact rows: {global}");
+        assert!(accounts_facts(&[], &store()).contains(NO_FINISHED_RUN));
+    }
+
+    #[test]
+    fn every_shown_account_is_found_however_old_its_last_run() {
+        let summary = |id: &str, account: &str, status: &str| json!({ "run_id": id, "account": account, "status": status });
+        let mut summaries = vec![summary("a-failed", "A", "failed")];
+        summaries.extend((0..40).map(|i| summary(&format!("a{i}"), "A", "completed")));
+        summaries.push(summary("hidden", "Masque", "completed"));
+        summaries.push(summary("b-empty", "B", "completed"));
+        summaries.push(summary("b-old", "B", "completed_degraded"));
+        let loads = std::cell::RefCell::new(Vec::new());
+        let runs = latest_run_per_account(&summaries, &["Masque".to_string()].into(), |id| {
+            loads.borrow_mut().push(id.to_string());
+            Some(if id == "b-empty" { json!({ "run_id": id }) } else { json!({ "run_id": id, "composed_payload": {} }) })
+        });
+        let found: Vec<&str> = runs.iter().map(|r| text(r.get("run_id"))).collect();
+        assert_eq!(found, ["a0", "b-old"]);
+        assert_eq!(*loads.borrow(), ["a0", "b-empty", "b-old"], "one run read per account, hidden ones never");
+    }
+
+    #[test]
+    fn fractional_shares_are_never_rounded() {
+        let position = json!({ "ticker": "FRAC", "quantite": 2.3456, "prix_actuel": 10.0, "valeur_actuelle": 23.456 });
+        assert!(holding(&json!({}), &position, 23.456).starts_with("2,3456 titres x cours 10 EUR"));
     }
 
     #[test]

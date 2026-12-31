@@ -30,7 +30,7 @@
 
 use serde_json::{json, Value};
 
-use crate::card_figures::{order_price, LineFigures};
+use crate::card_figures::{order_price, share_number, LineFigures, SHARE_COUNT};
 
 // ── P2-6: data-quality guard for acquisition-class signals ───────────────────
 
@@ -118,12 +118,13 @@ pub fn enforce_data_quality_guards(rec: &mut Value) -> bool {
 /// 8 titres », « Conserver 10 titres ») is never taken — the quantity ends up
 /// in an order e-mail, so a wrong number is worse than none.
 fn extract_quantity_from_rationale(rationale: &str) -> Option<u64> {
-    let re = regex::Regex::new(
-        r"(?i)\b(?:vendre|vente|c[ée]der|acheter|achat|renforcer|renforcement|all[ée]ger|all[ée]gement|buy|sell)\b[^\d.;]{0,24}?(\d{1,6})\s+(?:titres?|actions?|parts?|shares?)\b",
-    )
+    let re = regex::Regex::new(&format!(
+        r"(?i)\b(?:vendre|vente|c[ée]der|acheter|achat|renforcer|renforcement|renfort|all[ée]ger|all[ée]gement|buy|sell)\b[^\d.;]{{0,24}}?({SHARE_COUNT})\s+(?:titres?|actions?|parts?|shares?)\b",
+    ))
     .ok()?;
-    let qty: u64 = re.captures(rationale)?.get(1)?.as_str().parse().ok()?;
-    (qty > 0).then_some(qty)
+    // « Acheter 0 titre » says there is no such order.
+    let count = re.captures_iter(rationale).filter_map(|c| share_number(&c[1])).map(|n| n as u64).find(|n| *n > 0);
+    count
 }
 
 /// Returns the f64 value of a numeric field, accepting both JSON Number and
@@ -142,6 +143,13 @@ fn read_positive_number(v: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// `_source` of an order Alfred derived from a line's recommendation.
+pub(crate) const DERIVED_ORDER: &str = "auto_from_recommendation";
+
+fn is_derived(action: &Value) -> bool {
+    action.get("_source").and_then(Value::as_str) == Some(DERIVED_ORDER)
+}
+
 /// Apply the P2-7 backfill in place to a single action_immediate. `figures`
 /// are those of the action's line: an amount of the rationale becomes the
 /// limit price only when it is a price of that share (`order_price`).
@@ -150,42 +158,60 @@ fn read_positive_number(v: Option<&Value>) -> Option<f64> {
 ///   missing, never overwritten — except a `limit_price` the rationale gives as
 ///   something else (« un apport de 101,35 € ») while it names the order's own
 ///   price: earlier versions took the first euro amount they met.
+/// - `order_type`: a text that depends on a price is never a market order. The
+///   order becomes LIMIT, without `limit_price` when none can be read.
+/// - an order Alfred derived himself has no other source than its text: price
+///   and type are read again from it.
 ///
-/// Returns `true` when at least one field was filled (for audit logging).
+/// Returns `true` when at least one field changed (for audit logging).
 pub(crate) fn backfill_action_immediate(action: &mut Value, figures: &LineFigures) -> bool {
+    let derived = is_derived(action);
+    let before = action.clone();
     let Some(obj) = action.as_object_mut() else {
         return false;
     };
-    let mut mutated = false;
     let rationale = obj.get("rationale").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     // The order's share count, right after an order verb.
     if read_positive_number(obj.get("quantity")).is_none() {
         if let Some(qty) = extract_quantity_from_rationale(&rationale) {
             obj.insert("quantity".to_string(), json!(qty));
-            mutated = true;
         }
     }
     let quantity = read_positive_number(obj.get("quantity"));
     let named = order_price(&rationale, quantity, figures);
+    let limit = read_positive_number(obj.get("limit_price"));
+    let stated = obj.get("order_type").or_else(|| obj.get("orderType")).and_then(Value::as_str).unwrap_or("").trim().to_uppercase();
 
-    // An explicit MARKET order carries no limit price (the validator rejects
+    // A MARKET order carries no limit price (the validator rejects
     // `price_limit_forbidden_for_market`): a price in its rationale is the
     // expected execution price, used for the amount estimate only.
-    let is_market = obj
-        .get("order_type")
-        .and_then(|v| v.as_str())
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("MARKET"));
-    let limit = read_positive_number(obj.get("limit_price"));
+    let is_market = match named.price {
+        Some(_) => stated == "MARKET" && !derived && !named.limited,
+        None if derived => !named.conditional,
+        None => stated == "MARKET" && !named.conditional,
+    };
+    let order_type = if is_market {
+        Some("MARKET")
+    } else if derived || stated == "MARKET" || (stated != "LIMIT" && limit.is_none() && named.conditional) {
+        Some("LIMIT")
+    } else {
+        None
+    };
+    if let Some(order_type) = order_type.filter(|t| *t != stated) {
+        obj.remove("orderType");
+        obj.insert("order_type".to_string(), json!(order_type));
+    }
+
     let misread = named.of_the_order && limit.is_some_and(|l| named.other_amounts.contains(&l) && named.price != Some(l));
-    if !is_market && (obj.get("limit_price").is_none_or(Value::is_null) || misread) {
-        if let Some(price) = named.price {
+    if derived || (!is_market && (obj.get("limit_price").is_none_or(Value::is_null) || misread)) {
+        let price = if derived { named.price } else { named.price.or(limit) };
+        if price != limit {
             obj.insert("limit_price".to_string(), json!(price));
-            if misread {
+            if limit.is_some() {
                 // Computed from the wrong price.
                 obj.remove("estimated_amount_eur");
             }
-            mutated = true;
         }
     }
 
@@ -195,26 +221,37 @@ pub(crate) fn backfill_action_immediate(action: &mut Value, figures: &LineFigure
             // Round to 2 decimals to avoid float artefacts in the JSON.
             let amount = (p * q * 100.0).round() / 100.0;
             obj.insert("estimated_amount_eur".to_string(), json!(amount));
-            mutated = true;
         }
     }
 
-    mutated
+    *action != before
+}
+
+/// A derived order whose text depends on a price nobody can read: the line's
+/// card tells the advice, there is no order to propose.
+pub(crate) fn is_unpriced_derived_order(action: &Value) -> bool {
+    is_derived(action)
+        && action.get("order_type").and_then(Value::as_str) == Some("LIMIT")
+        && read_positive_number(action.get("limit_price")).is_none()
 }
 
 /// Apply `backfill_action_immediate` to every element of a JSON array, with
-/// the figures `run_state` has of each line. Non-object elements are skipped.
-/// Returns the number of actions that were mutated (for audit logging).
+/// the figures `run_state` has of each line, and drop the derived orders left
+/// without a price they need. Returns the number of actions that changed (for
+/// audit logging).
 pub(crate) fn backfill_actions_immediates(actions: &mut Value, run_state: &Value) -> usize {
     let Some(arr) = actions.as_array_mut() else {
         return 0;
     };
-    arr.iter_mut()
+    let changed = arr
+        .iter_mut()
         .filter_map(|action| {
             let ticker = action.get("ticker").and_then(Value::as_str).unwrap_or_default().to_string();
             backfill_action_immediate(action, &LineFigures::of(run_state, &ticker)).then_some(())
         })
-        .count()
+        .count();
+    arr.retain(|action| !is_unpriced_derived_order(action));
+    changed
 }
 
 #[cfg(test)]
@@ -228,7 +265,7 @@ mod tests {
         json!({ "market": {
             "AAA": quote(75.0), "OVH": quote(12.0), "MC": quote(142.0), "STMPA": quote(36.0), "ASML": quote(580.0),
             "ALDNX": quote(9.0), "ALHAF": quote(142.0), "BBB": quote(50.0), "CCC": quote(120.0), "DDD": quote(28.0),
-            "EEE": quote(48.70),
+            "EEE": quote(48.70), "TINY": quote(0.2463),
         } })
     }
 
@@ -269,6 +306,62 @@ mod tests {
         fill(&mut action);
         assert!(action["limit_price"].is_null(), "MARKET keeps no limit price: {action}");
         assert_eq!(action["estimated_amount_eur"], json!(375.0), "estimate from rationale price");
+    }
+
+    /// Selling « à cours limité » at the market price is another order.
+    #[test]
+    fn a_text_that_depends_on_a_price_is_never_a_market_order() {
+        let order = |order_type: Value, rationale: &str| {
+            let mut action = json!({ "ticker": "EEE", "action": "VENTE", "order_type": order_type, "limit_price": null, "quantity": 3, "rationale": rationale });
+            fill(&mut action);
+            assert!(!fill(&mut action), "idempotent: {action}");
+            (action["order_type"].clone(), action["limit_price"].clone())
+        };
+        let unpriced = (json!("LIMIT"), Value::Null);
+        for text in ["Vendre 3 titres à cours limité de 52 USD", "Vendre 3 titres à cours limité", "Vendre à 50 € ou à 55 €", "Vendre à cours limité de 120 €"] {
+            for order_type in [json!("MARKET"), json!("LIMIT"), Value::Null] {
+                assert_eq!(order(order_type, text), unpriced, "{text}");
+            }
+        }
+        // The text names its limit: that is the order.
+        assert_eq!(order(json!("MARKET"), "Vendre 3 titres à cours limité de 50 €"), (json!("LIMIT"), json!(50.0)));
+        assert_eq!(order(json!("LIMIT"), "Vendre 3 titres"), unpriced, "a limit order stays one");
+        assert_eq!(order(json!("MARKET"), "Vendre 3 titres : potentiel limité"), (json!("MARKET"), Value::Null));
+    }
+
+    /// Orders derived by earlier versions are read again from their text.
+    #[test]
+    fn a_saved_derived_order_is_read_again() {
+        let saved = |ticker: &str, limit: Value, text: &str| json!({ "ticker": ticker, "action": "VENTE", "order_type": "MARKET",
+            "limit_price": limit, "quantity": 3, "estimated_amount_eur": null, "rationale": text, "_source": DERIVED_ORDER });
+        let mut actions = json!([
+            saved("EEE", json!(101.35), "Dès un apport d'au moins 101,35 €, acheter 3 titres à 48,70 € maximum."),
+            saved("EEE", Value::Null, "Vendre 3 titres, limite à fixer"),
+            saved("EEE", json!(90.0), "Investir 90 € au marché"),
+        ]);
+        backfill_actions_immediates(&mut actions, &run());
+        let left: Vec<_> = actions.as_array().unwrap().iter().map(|a| (a["order_type"].clone(), a["limit_price"].clone())).collect();
+        assert_eq!(left, [(json!("LIMIT"), json!(48.70)), (json!("MARKET"), Value::Null)]);
+    }
+
+    #[test]
+    fn a_share_count_is_read_as_people_write_it() {
+        for (text, expected) in [
+            ("Vendre 7 000 titres", Some(7000)),
+            ("Acheter 0 titre. Placer un ordre limite de vente de 2 titres", Some(2)),
+            ("Placer un ordre limite de renfort de 2 titres", Some(2)),
+            ("Vendre 0,45 titre", None),
+            ("Acheter 0 titre", None),
+        ] {
+            assert_eq!(extract_quantity_from_rationale(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_amount_of_a_price_under_a_cent_is_exact() {
+        let mut action = json!({ "ticker": "TINY", "action": "VENTE", "limit_price": null, "rationale": "Vendre 400 titres à 0,2417 €" });
+        assert!(fill(&mut action));
+        assert_eq!((&action["limit_price"], &action["estimated_amount_eur"]), (&json!(0.2417), &json!(96.68)));
     }
 
     // ── P2-6 ─────────────────────────────────────────────────────────────

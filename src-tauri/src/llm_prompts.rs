@@ -609,13 +609,20 @@ fn build_position_section(row: Option<&Value>, is_watchlist: bool) -> String {
 
     let mut lines = vec![format!("POSITION ACTUELLE: {name} ({isin})")];
     lines.push(format!("- Quantite: {}", stated("quantite", &|q| format!("{q} titres"))));
-    lines.push(format!("- Prix de revient: {}", stated("prix_revient", &|v| format!("{v:.2}€"))));
+    lines.push(format!("- Prix de revient: {}", stated("prix_revient", &|v| format!("{}€", level_text(v)))));
     lines.push(format!("- Valeur actuelle: {}", stated("valeur_actuelle", &|v| format!("{v:.0}€"))));
     lines.push(format!("- Plus/moins-value: {}", stated("plus_moins_value", &|v| format!("{v:+.0}€{gain_pct}"))));
     if !compte.is_empty() {
         lines.push(format!("- Compte: {compte}"));
     }
     lines.join("\n")
+}
+
+/// A share price or a level of its chart: to the cent, four decimals under one
+/// unit, where a cent is a large part of the price.
+fn level_text(value: f64) -> String {
+    let decimals = if value.abs() < 1.0 { 4 } else { 2 };
+    format!("{value:.decimals$}")
 }
 
 /// Human label of a quote currency code; Yahoo minor units are spelled out so
@@ -637,7 +644,7 @@ fn market_price_line(m: &Value, label: &str) -> Option<String> {
     let currency = crate::native_collection_helpers::market_quote_currency(m)
         .map(quote_currency_label)
         .unwrap_or_else(|| "(devise de cotation non communiquee)".to_string());
-    Some(format!("- {label}: {p:.2} {currency}"))
+    Some(format!("- {label}: {} {currency}", level_text(p)))
 }
 
 /// One-line warning rendered next to the market data when the spot is quoted
@@ -979,7 +986,7 @@ fn technical_section(snapshot: Option<&Value>, provenance: bool) -> String {
         };
         lines.push(format!("- Prix vs SMA200 : {pct:+.1}% ({interp})"));
     } else if let Some(s) = sma_200 {
-        lines.push(format!("- SMA200 : {s:.2} (% delta indisponible)"));
+        lines.push(format!("- SMA200 : {} (% delta indisponible)", level_text(s)));
     }
 
     // RSI(14)
@@ -1027,7 +1034,7 @@ fn technical_section(snapshot: Option<&Value>, provenance: bool) -> String {
         } else {
             "volatilite (reference indisponible)"
         };
-        lines.push(format!("- ATR(14) : {atr:.2} — {interp}"));
+        lines.push(format!("- ATR(14) : {} — {interp}", level_text(atr)));
     }
 
     // 52w high/low — render together when at least one is known
@@ -1042,18 +1049,18 @@ fn technical_section(snapshot: Option<&Value>, provenance: bool) -> String {
         };
         // Prefer the server-provided distance-to-high when available.
         let high_part = match from_high {
-            Some(pct) => format!("haut {h:.2} ({pct:+.1}%)"),
-            None => format!("haut {h:.2}"),
+            Some(pct) => format!("haut {} ({pct:+.1}%)", level_text(h)),
+            None => format!("haut {}", level_text(h)),
         };
         let low_part = match from_low_pct {
-            Some(pct) => format!("bas {l:.2} (+{pct:.1}%)"),
-            None => format!("bas {l:.2}"),
+            Some(pct) => format!("bas {} (+{pct:.1}%)", level_text(l)),
+            None => format!("bas {}", level_text(l)),
         };
         lines.push(format!("- 52w : {high_part}, {low_part}"));
     } else if let Some(h) = high {
-        lines.push(format!("- 52w haut : {h:.2}"));
+        lines.push(format!("- 52w haut : {}", level_text(h)));
     } else if let Some(l) = low {
-        lines.push(format!("- 52w bas : {l:.2}"));
+        lines.push(format!("- 52w bas : {}", level_text(l)));
     }
 
     if lines.len() == 1 {
@@ -1072,7 +1079,7 @@ fn stack_hint(s20: Option<f64>, s50: Option<f64>, s200: Option<f64>, ascending: 
     match (s20, s50, s200) {
         (Some(a), Some(b), Some(c)) => {
             let cmp = if ascending { '>' } else { '<' };
-            format!("; SMA20 {a:.2} {cmp} SMA50 {b:.2} {cmp} SMA200 {c:.2}")
+            format!("; SMA20 {} {cmp} SMA50 {} {cmp} SMA200 {}", level_text(a), level_text(b), level_text(c))
         }
         _ => String::new(),
     }
@@ -1176,7 +1183,8 @@ pub(crate) fn render_line_memory(memory: Option<&Value>) -> String {
                 ));
             } else {
                 lines.push(format!(
-                    "- Signal: {signal} ({conviction}) depuis {date} | prix: {price:.2}{price_unit} | {return_part}{accuracy_mark}"
+                    "- Signal: {signal} ({conviction}) depuis {date} | prix: {}{price_unit} | {return_part}{accuracy_mark}",
+                    level_text(price)
                 ));
             }
         }

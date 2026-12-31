@@ -187,7 +187,7 @@ export function renderSignalScorecardHtml(data) {
       verdict = "non comparable";
       tip = "Cours au signal et cours actuel dans des devises différentes";
     }
-    const price = Number.isFinite(s.price_at_signal) ? s.price_at_signal.toLocaleString("fr-FR", { maximumFractionDigits: 2 }) : "?";
+    const price = Number.isFinite(s.price_at_signal) ? s.price_at_signal.toLocaleString("fr-FR", { maximumFractionDigits: Math.abs(s.price_at_signal) < 1 ? 4 : 2 }) : "?";
     const drift = Number.isFinite(s.return_pct) ? `${s.return_pct >= 0 ? "+" : "−"}${Math.abs(s.return_pct).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} %` : "—";
     const stale = s.stale === true ? ' <span title="Cours antérieur réutilisé : la mise à jour du cours a échoué">(ancien)</span>' : "";
     return `<tr${tip ? ` title="${escapeHtml(tip)}"` : ""}><td>${escapeHtml(longDate(s.date) || s.date || "")}</td><td>${escapeHtml(signalLabel(s.signal))}</td><td>${price}${stale}</td><td>${drift}</td><td>${escapeHtml(verdict)}</td></tr>`;

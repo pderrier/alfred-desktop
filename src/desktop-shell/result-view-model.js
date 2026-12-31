@@ -13,6 +13,7 @@ import { longDate } from "./orders-model.js";
 
 const nf0 = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const nf4 = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
 const plainSpaces = (s) => s.replace(/[  ]/g, " ");
 
@@ -20,6 +21,13 @@ const plainSpaces = (s) => s.replace(/[  ]/g, " ");
 export function eur(value, digits = 2) {
   if (!Number.isFinite(value)) return "—";
   return `${plainSpaces((digits === 0 ? nf0 : nf2).format(value))} €`;
+}
+
+/** A share price in its quote currency; four decimals under one unit. */
+export function sharePrice(value, currency) {
+  const code = String(currency || "").trim();
+  if (!Number.isFinite(value) || value === 0 || Math.abs(value) >= 1) return money(value, code);
+  return `${plainSpaces(nf4.format(value))} ${!code || code === "EUR" ? "€" : code}`;
 }
 
 /**
@@ -182,7 +190,7 @@ export const SPOT_DIVERGENCE_LABEL = "Écart de cours à vérifier";
 export function spotDivergenceText(position) {
   const gap = position?.[SPOT_DIVERGENCE_FIELD];
   if (!Number.isFinite(gap?.prix_finary_eur) || !Number.isFinite(gap?.prix_marche_eur)) return "";
-  return `Finary compte l'action à ${eur(gap.prix_finary_eur)}, mais le marché la cote ${eur(gap.prix_marche_eur)} une fois convertie en euros. La valeur et la plus-value de cette ligne viennent de Finary : vérifie-les avant de décider.`;
+  return `Finary compte l'action à ${sharePrice(gap.prix_finary_eur)}, mais le marché la cote ${sharePrice(gap.prix_marche_eur)} une fois convertie en euros. La valeur et la plus-value de cette ligne viennent de Finary : vérifie-les avant de décider.`;
 }
 
 /** « analyse du 5 déc. » on a card kept from an earlier run, else "". */
@@ -229,7 +237,7 @@ export function buildLineKpis(rec) {
   const pv = !unconverted && Number.isFinite(pos.plus_moins_value_pct) ? pos.plus_moins_value_pct : null;
   return [
     { label: "Titres", data: false, value: qty === null ? "—" : plainSpaces(new Intl.NumberFormat("fr-FR").format(qty)) },
-    { label: "Cours", data: true, value: money(price, priceCurrency) },
+    { label: "Cours", data: true, value: sharePrice(price, priceCurrency) },
     { label: "Valeur", data: false, value: eur(value, 0) },
     { label: "Plus-value", data: false, value: pct(pv), tone: toneOf(pv) },
   ];
@@ -270,7 +278,7 @@ export function buildLineFacts(rec, provenance) {
   const num = (v) => Number.isFinite(v);
   const fmt = (v, digits = 2) => plainSpaces(new Intl.NumberFormat("fr-FR", { maximumFractionDigits: digits }).format(v));
   const facts = [
-    { label: "Cours", value: num(market.prix_actuel) ? money(market.prix_actuel, market.currency) : "absent", source: sourceLine("price", blocks.price), missing: !num(market.prix_actuel) },
+    { label: "Cours", value: num(market.prix_actuel) ? sharePrice(market.prix_actuel, market.currency) : "absent", source: sourceLine("price", blocks.price), missing: !num(market.prix_actuel) },
     { label: "PER", value: num(market.pe_ratio) ? fmt(market.pe_ratio) : "absent", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.pe_ratio) },
     { label: "Croissance des ventes", value: num(market.revenue_growth) ? pct(market.revenue_growth) : "absente", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.revenue_growth) },
     { label: "Marge nette", value: num(market.profit_margin) ? pct(market.profit_margin) : "absente", source: sourceLine("fundamentals", blocks.fundamentals), missing: !num(market.profit_margin) },

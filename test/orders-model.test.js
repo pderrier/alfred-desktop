@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MAILTO_MAX_LENGTH,
   formatEuro,
+  formatPrice,
   detectCondition,
   buildOrderRows,
   defaultSelection,
@@ -65,6 +66,25 @@ test("rows: priority order, side, amount, condition, validity", () => {
   assert.equal(orderAmountLine(a), "limite · 91,50 € brut");
   assert.equal(orderHeadline(d), "Achat au marché");
   assert.equal(orderAmountLine(d), "au marché");
+});
+
+test("a price under a cent reaches the screen, the e-mail and the CSV", () => {
+  const [row] = buildOrderRows([{ priority: "1", action: "VENTE", ticker: "TINY", nom: "Tiny", orderType: "LIMIT", quantity: 400, priceLimit: 0.2417, rationale: "Vendre." }]);
+  assert.equal(formatPrice(30.5), "30,50 €");
+  assert.equal(orderHeadline(row), "Vente 400 × 0,2417 €");
+  assert.equal(row.amount, 96.68);
+  assert.match(orderSentence(row), /cours limité 0,2417 € minimum, soit 96,68 € brut/);
+  assert.match(buildOrdersCsv([row]), /;Limite;0,2417;96,68;/);
+});
+
+test("a limit order without a price is never shown as a market order", () => {
+  const [row] = buildOrderRows([{ priority: "1", action: "VENTE", ticker: "AAA", nom: "Alpha", orderType: "LIMIT", quantity: 3, priceLimit: null, rationale: "Vendre à cours limité." }]);
+  assert.equal(orderHeadline(row), "Vente 3");
+  assert.equal(orderAmountLine(row), "prix limite à préciser");
+  assert.match(orderSentence(row), /ordre à cours limité, prix limite à préciser/);
+  assert.match(buildOrdersCsv([row]), /;Limite \(prix à préciser\);;;/);
+  const all = [orderHeadline(row), orderAmountLine(row), orderSentence(row), buildOrdersCsv([row])].join();
+  assert.doesNotMatch(all, /au marché/i);
 });
 
 test("selection: unconditional rows ticked by default; ignored rows excluded", () => {

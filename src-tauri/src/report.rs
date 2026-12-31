@@ -207,7 +207,8 @@ fn rec_text<'a>(rec: &'a serde_json::Value, key: &str) -> &'a str {
 /// recommendation — valid by construction: the limit price and quantity come
 /// from the line's own `action_recommandee` (P2-7 extraction), and the order
 /// type follows the price (LIMIT when a limit price exists, else MARKET).
-fn action_from_recommendation(rec: &serde_json::Value, run_state: &serde_json::Value) -> serde_json::Value {
+/// `None` when the text depends on a price that cannot be read.
+fn action_from_recommendation(rec: &serde_json::Value, run_state: &serde_json::Value) -> Option<serde_json::Value> {
     let signal = rec_text(rec, "signal").to_uppercase();
     let conviction = rec_text(rec, "conviction");
     let action_rec = rec_text(rec, "action_recommandee");
@@ -223,15 +224,14 @@ fn action_from_recommendation(rec: &serde_json::Value, run_state: &serde_json::V
         } else {
             action_rec.to_string()
         },
-        "_source": "auto_from_recommendation",
+        "_source": crate::llm_post_processing::DERIVED_ORDER,
         "_conviction": conviction,
     });
     crate::llm_post_processing::backfill_action_immediate(
         &mut action,
         &crate::card_figures::LineFigures::of(run_state, rec_text(rec, "ticker")),
     );
-    normalize_action_order_type(&mut action);
-    action
+    (!crate::llm_post_processing::is_unpriced_derived_order(&action)).then_some(action)
 }
 
 fn action_sort_key(action: &serde_json::Value) -> (u8, u8) {
@@ -278,7 +278,7 @@ pub(crate) fn enrich_actions_from_recommendations(
                 && ACTIONABLE_SIGNALS.iter().any(|s| signal.contains(s))
                 && !existing_tickers.contains(&ticker)
         })
-        .map(|rec| action_from_recommendation(rec, run_state))
+        .filter_map(|rec| action_from_recommendation(rec, run_state))
         .collect();
     candidates.sort_by_key(action_sort_key);
     let free_slots = MAX_IMMEDIATE_ACTIONS.saturating_sub(actions.len());
@@ -608,7 +608,8 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
         }
         // Normalize `order_type` AFTER the limit_price backfill so an action
         // that just gained a limit_price is correctly inferred as LIMIT, and a
-        // missing/non-canonical order_type defaults to MARKET. This is what
+        // missing/non-canonical order_type defaults to MARKET (the backfill
+        // has already made LIMIT of a text that depends on a price). This is what
         // keeps a perfectly valid LLM action (e.g. RENFORCEMENT with a price but
         // no order_type) from tripping `order_type_invalid`.
         let normalized_count = normalize_actions_order_type(&mut actions_value);

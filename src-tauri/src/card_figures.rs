@@ -52,8 +52,8 @@ pub(crate) struct LineFigures {
     quote_currency: String,
     cost: Option<f64>,
     quantity: Option<f64>,
-    /// Every number of the data served, in cents.
-    numbers: HashSet<i64>,
+    /// Every number of the data served.
+    numbers: Vec<f64>,
 }
 
 impl LineFigures {
@@ -86,7 +86,7 @@ impl LineFigures {
             quote_currency: text(market.and_then(|m| m.get("currency"))).to_string(),
             cost: field("prix_revient"),
             quantity: field("quantite"),
-            numbers: HashSet::new(),
+            numbers: Vec::new(),
         }
     }
 
@@ -146,6 +146,30 @@ pub(crate) struct OrderPrice {
     pub(crate) of_the_order: bool,
     /// Euro amounts of the text that are not worded as a price.
     pub(crate) other_amounts: Vec<f64>,
+    /// The text places a limit on the order (« cours limité », « limite de »).
+    pub(crate) limited: bool,
+    /// The text makes the order depend on a price: a limit, an amount worded
+    /// as a price, « si le cours … ». Without a readable `price`, such an order
+    /// has no safe form: it is never a market order.
+    pub(crate) conditional: bool,
+}
+
+/// Whether the text of an order limits its price, or makes the order depend on
+/// one (whatever [`order_price`] can read of it).
+fn price_conditions(text: &str) -> (bool, bool) {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [neutral, limit, condition] = PATTERNS.get_or_init(|| {
+        [
+            // « Limité » said of something else than the price of the order.
+            r"(?i)\b(?:sans|aucune) limite\b|\bdans la limite d\w*|\b(?:potentiel|risques?|marge|gains?|pertes?|impact|effet|croissance|visibilité|intérêt|catalyseurs?|conviction|données|recul|hausse|baisse|exposition|liquidité)(?: \w+){0,2} limitée?s?\b",
+            r"(?i)\blimit(?:e|é|ée)s?\b",
+            r"(?i)\b(?:cours|prix) (?:cible|d['’]entrée|d['’]achat|de vente|maximum|maximal|minimum|minimal|plafond|plancher|indicatif)|\b(?:seuil|stop)\b|\b(?:si|dès que|quand|lorsque|tant que|une fois que|à condition que)\b[^.;\n]{0,60}\b(?:cours|prix)\b|\bsur (?:un )?(?:repli|rebond)|\ben cas de (?:repli|rebond|baisse|hausse)|[$€£]\s?\d|(?:\b(?:entre|au-dessus|en dessous|au-dessous|jusqu['’]à|maximum|minimum|au moins|au plus|dépass\w*|franchi\w*|repass\w*|revien\w*|retomb\w*)\b|[≥≤<>])[^.;\n\d]{0,20}\d[\d ,.]*(?:€|\$|eur|usd|à|et|-)",
+        ]
+        .map(|p| Regex::new(p).expect("valid pattern"))
+    });
+    let text = neutral.replace_all(text, " ");
+    let limited = limit.is_match(&text);
+    (limited, limited || condition.is_match(&text))
 }
 
 /// The share price at which `text` places an order of `quantity` shares. An
@@ -154,12 +178,17 @@ pub(crate) struct OrderPrice {
 /// when nothing else in the text competes with it. No price is better than a
 /// wrong one: it goes into an order.
 pub(crate) fn order_price(text: &str, quantity: Option<f64>, figures: &LineFigures) -> OrderPrice {
-    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
-    let [as_price, as_amount, share_count] = PATTERNS.get_or_init(|| {
+    static PATTERNS: OnceLock<[Regex; 6]> = OnceLock::new();
+    let [as_price, as_amount, share_count, alternative, excluded, buy_back] = PATTERNS.get_or_init(|| {
         [
-            r"(?i)\b(?:à|a|at|vers|sous|autour de|(?:cours|prix)(?: limite| limitée?)? (?:de|à|a)|limitée? (?:de|à|a)|limite (?:de|à|a))\s*$",
-            r"(?i)\b(?:apport\w*|montant|total|budget|soit|investi\w*|somme|liquidités?|cash|valeur|enveloppe)\b",
-            r"(?i)\b(\d{1,6})\s+(?:titres?|actions?|parts?|shares?)\b",
+            r"(?i)\b(?:à partir de|à|a|at|vers|sous|autour de|(?:cours|prix)(?: indicatif| limite| limitée?)?(?: de| à| a)?|limit(?:e|é|ée)(?: minimale?| maximale?)?(?: de| à| a)?)\s*:?\s*$",
+            r"(?i)\b(?:apport\w*|montant|total|budget|soit|investi\w*|somme|liquidités?|cash|valeur|enveloppe|pertes?|stop)\b",
+            &format!(r"(?i)\b({SHARE_COUNT})\s+(?:titres?|actions?|parts?|shares?)\b"),
+            // « à 50 € ou à 55 € »: a second price of the same order.
+            r"(?i)^\s*(?:,\s*)?(?:ou|et|ni|puis|jusqu['’]?|-|–|/)[^\d]{0,12}$",
+            // What the order is not: « ne pas renforcer au-dessus de », « ne racheter que sous ».
+            r"(?i)\bne\s+(?:pas|plus|jamais)\b|\bne\s+[^.;]{1,40}\bqu(?:e\b|['’])",
+            r"(?i)\brach(?:at|et|èt)\w*",
         ]
         .map(|p| Regex::new(p).expect("valid pattern"))
     });
@@ -171,33 +200,49 @@ pub(crate) fn order_price(text: &str, quantity: Option<f64>, figures: &LineFigur
                     && !quantity.is_some_and(|q| q > 1.0 && same_amount(price, unit * q))
             })
     };
+    let (limited, mut conditional) = price_conditions(text);
     let (mut of_order, mut elsewhere, mut other_amounts) = (Vec::new(), Vec::new(), Vec::new());
     let mut clause_start = 0;
+    let (mut of_order_before, mut of_another_before) = (false, false);
     for found in amounts_pattern().captures_iter(text) {
-        let (Some(whole), Some(amount)) = (found.get(0), cents(&found[1]).map(|c| c as f64 / 100.0)) else { continue };
+        let (Some(whole), Some(amount)) = (found.get(0), parsed(&found[1])) else { continue };
         let before = &text[clause_start..whole.start()];
         clause_start = whole.end();
-        if whole.as_str().contains('$') || !["€", "EUR", "eur"].iter().any(|unit| whole.as_str().contains(unit)) {
-            continue;
-        }
         let clause = before.rsplit([';', '\n']).next().unwrap_or(before);
         let clause = clause.rsplit(". ").next().unwrap_or(clause);
         let count = share_count
             .captures_iter(clause)
             .last()
-            .filter(|c| c[1].parse::<f64>().ok() == quantity)
-            .and_then(|c| c.get(0));
+            .and_then(|c| Some((c.get(0)?, share_number(&c[1]))));
+        // « … puis racheter 2 titres à 40 € »: the price of another order.
+        let follows = alternative.is_match(clause);
+        let of_another = excluded.is_match(clause)
+            || (of_another_before && follows)
+            || match (count, quantity) {
+                (Some((_, shares)), Some(_)) => shares != quantity,
+                _ => buy_back.is_match(clause),
+            };
+        let count = count.filter(|(_, shares)| *shares == quantity).map(|(found, _)| found);
+        let of_order_now = count.is_some() || (of_order_before && follows);
+        (of_order_before, of_another_before) = (of_order_now, of_another);
         let wording = count.map_or(clause, |c| &clause[c.end()..]);
-        if !as_price.is_match(clause) || as_amount.is_match(wording) {
+        let is_price = as_price.is_match(clause) && !as_amount.is_match(wording);
+        conditional |= is_price;
+        let unit = whole.as_str().to_lowercase();
+        if !unit.contains('€') && !unit.contains("eur") {
+            continue;
+        }
+        if !is_price {
             other_amounts.push(amount);
-        } else if plausible(amount) {
-            if count.is_some() { &mut of_order } else { &mut elsewhere }.push(amount);
+        } else if !of_another && plausible(amount) {
+            if of_order_now { &mut of_order } else { &mut elsewhere }.push(amount);
         }
     }
     let of_the_order = !of_order.is_empty();
     let mut candidates = if of_the_order { of_order } else { elsewhere };
     candidates.dedup();
-    OrderPrice { price: candidates.first().copied().filter(|_| candidates.len() == 1), of_the_order, other_amounts }
+    let price = candidates.first().copied().filter(|_| candidates.len() == 1);
+    OrderPrice { price, of_the_order, other_amounts, limited, conditional }
 }
 
 // ── Amounts of another line ─────────────────────────────────────────────────
@@ -215,7 +260,14 @@ const CARD_TEXTS: [&str; 9] = [
     "reanalyse_reason",
 ];
 
-const NUMBER: &str = r"\d{1,3}(?:[ \u{a0}\u{202f}]\d{3})+(?:[.,]\d{1,4})?|\d+(?:[.,]\d{1,4})?";
+const NUMBER: &str = r"\d{1,3}(?:[ \u{a0}\u{202f}]\d{3})+(?:[.,]\d{1,6})?|\d+(?:[.,]\d{1,6})?";
+
+/// A whole number of shares, « 3 000 » included.
+pub(crate) const SHARE_COUNT: &str = r"\d{1,3}(?:[ \u{a0}\u{202f}]\d{3})+|\d{1,6}";
+
+pub(crate) fn share_number(raw: &str) -> Option<f64> {
+    parsed(raw)
+}
 
 fn numbers_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -230,19 +282,26 @@ fn amounts_pattern() -> &'static Regex {
     })
 }
 
-/// A number as written in French or English, in cents.
-fn cents(raw: &str) -> Option<i64> {
+/// A number as written in French or English, with every decimal: a share
+/// under one euro is priced beyond the cent.
+fn parsed(raw: &str) -> Option<f64> {
     let plain: String = raw.chars().filter(|c| !c.is_whitespace()).collect::<String>().replace(',', ".");
-    plain.parse::<f64>().ok().map(|v| (v * 100.0).round() as i64)
+    plain.parse().ok()
 }
 
-/// Every number of `value` (figures and figures written in texts), in cents.
-fn collect_numbers(value: &Value, out: &mut HashSet<i64>) {
+/// Whether `value`, rounded as `written` is, reads the same: to the cent, or to
+/// the decimals written when there are more.
+fn reads_as(value: f64, written: &str) -> bool {
+    let decimals = written.rsplit_once([',', '.']).map_or(0, |(_, d)| d.len()).max(2);
+    let units = |v: f64| (v * 10f64.powi(decimals as i32)).round();
+    parsed(written).is_some_and(|w| units(w) == units(value))
+}
+
+/// Every number of `value` (figures and figures written in texts).
+fn collect_numbers(value: &Value, out: &mut Vec<f64>) {
     match value {
-        Value::Number(n) => {
-            out.extend(n.as_f64().map(|v| (v * 100.0).round() as i64));
-        }
-        Value::String(s) => out.extend(numbers_pattern().find_iter(s).filter_map(|m| cents(m.as_str()))),
+        Value::Number(n) => out.extend(n.as_f64()),
+        Value::String(s) => out.extend(numbers_pattern().find_iter(s).filter_map(|m| parsed(m.as_str()))),
         Value::Array(items) => items.iter().for_each(|v| collect_numbers(v, out)),
         Value::Object(map) => map.values().for_each(|v| collect_numbers(v, out)),
         _ => {}
@@ -284,8 +343,10 @@ pub(crate) fn foreign_amount_issues(card: &Value, own: &LineFigures, others: &[L
     let mut issues: Vec<String> = Vec::new();
     for sentence in texts.iter().flat_map(|t| t.split_inclusive(['\n', ';', '!', '?']).flat_map(|s| s.split(". "))) {
         for found in amounts_pattern().captures_iter(sentence) {
-            let Some(amount) = cents(&found[1]).filter(|c| c % 100 != 0 && !own.numbers.contains(c)) else { continue };
-            let is_amount = |v: f64| (v * 100.0).round() as i64 == amount;
+            let is_amount = |v: f64| reads_as(v, &found[1]);
+            if parsed(&found[1]).is_none_or(|v| v.fract() == 0.0) || own.numbers.iter().copied().any(is_amount) {
+                continue;
+            }
             let owner = others.iter().find_map(|other| {
                 let what = if other.prices.iter().copied().any(is_amount) {
                     "le cours"
@@ -374,6 +435,78 @@ mod tests {
         assert_eq!(order_price("Acheter 3 titres à 48,70 €", three, &LineFigures::of(&json!({}), "ACME")).price, None, "nothing to check it against");
         let read = order_price("Dès un apport d'au moins 101,35 €, acheter 3 titres à 48,70 €", three, &figures);
         assert_eq!((read.of_the_order, read.other_amounts), (true, vec![101.35]));
+    }
+
+    /// A share under one euro is quoted beyond the cent.
+    #[test]
+    fn a_price_under_a_cent_keeps_its_decimals() {
+        let state = json!({ "market": { "TINY": { "prix_actuel": 0.2463, "currency": "EUR" } } });
+        let price = |text: &str| order_price(text, None, &LineFigures::of(&state, "TINY")).price;
+        assert_eq!(price("Vendre 400 titres à 0,2417 €"), Some(0.2417));
+        assert_eq!(price("Vendre à cours limité de 0,241 € minimum"), Some(0.241));
+        assert_eq!(price("Vendre à 0,24175 €"), Some(0.24175));
+        // The price of another share is recognised at the precision written.
+        let tiny = |ticker: &str, unit: f64| LineFigures::served(&json!({ "ticker": ticker, "position": { "nom": ticker, "prix_actuel": unit } }));
+        let found = |text: &str| foreign_amount_issues(&json!({ "synthese": text }), &tiny("TINY", 0.2463), &[tiny("NANO", 0.2417)]).len();
+        assert_eq!(found("Un achat à 0,243 € reste possible."), 0, "same cent, another figure");
+        assert_eq!(found("Le titre cote 0,2417 €."), 1);
+    }
+
+    #[test]
+    fn common_limit_wordings_are_read() {
+        for (unit, text, expected) in [
+            (62.0, "Vendre à prix limite 63,40 EUR", 63.40),
+            (62.0, "Vendre 4 titres à cours limité 63,40 €", 63.40),
+            (0.35, "Ordre limite 0,3629 EUR", 0.3629),
+            (18.0, "Vendre avec une limite minimale de 18,94 €", 18.94),
+            (55.0, "Alléger à partir de 54,27 €", 54.27),
+            (38.0, "Acheter au cours indicatif de 37,85 €", 37.85),
+            (62.0, "Acheter à cours limite de 63,40 €", 63.40),
+            (62.0, "Acheter, limite 63,40 €", 63.40),
+            (62.0, "Acheter, prix limitée à 63,40 euros", 63.40),
+        ] {
+            let state = json!({ "market": { "ACME": { "prix_actuel": unit, "currency": "EUR" } } });
+            let read = order_price(text, None, &LineFigures::of(&state, "ACME"));
+            assert_eq!((read.price, read.conditional), (Some(expected), true), "{text}");
+        }
+    }
+
+    /// The text also says what comes next, or what not to do: those prices are
+    /// not the one of the order.
+    #[test]
+    fn the_price_of_another_order_is_not_taken() {
+        let state = json!({ "market": { "ACME": { "prix_actuel": 48.70, "currency": "EUR" } } });
+        let price = |text: &str, quantity: f64| order_price(text, Some(quantity), &LineFigures::of(&state, "ACME")).price;
+        for (text, quantity, expected) in [
+            ("Vendre 6 titres entre 47,00 et 48,00 EUR et conserver 21 titres. Racheter seulement 5 titres à 41,00 EUR maximum", 6.0, None),
+            ("Vendre 3 titres entre 47,00 et 48,00 EUR ; rachat seulement sous 40,00 EUR", 3.0, None),
+            ("Vendre 3 titres au prix fixé, ne pas renforcer au-dessus de 45 € ni à 44 €", 3.0, None),
+            ("Garder 4 titres. Vendre 1 titre à 52,00 EUR minimum. Ne racheter 1 titre que sous 41,00 EUR", 1.0, Some(52.0)),
+            ("Ne pas vendre au marché à 48,70 €. Placer un ordre limite de vente de 2 titres à 53,67 €", 2.0, Some(53.67)),
+            ("Vendre 7 000 titres à 47,20 € et ne pas renforcer sous 55 €", 7000.0, Some(47.20)),
+            ("Racheter 2 titres à 45,00 €", 2.0, Some(45.0)),
+        ] {
+            assert_eq!(price(text, quantity), expected, "{text}");
+        }
+    }
+
+    /// Without a price that can be read, these orders have no safe form.
+    #[test]
+    fn a_text_that_depends_on_a_price_says_so() {
+        let state = json!({ "market": { "ACME": { "prix_actuel": 48.70, "currency": "EUR" } } });
+        let read = |text: &str| order_price(text, None, &LineFigures::of(&state, "ACME"));
+        for text in [
+            "Vendre à cours limité", "Vendre 3 titres, limite 52 USD", "Vendre à 52 $", "Vendre à 50 € ou à 55 €",
+            "Vendre à 120 €", "Acheter si le cours se stabilise", "Renforcer sur repli", "Acheter au prix d'entrée prévu", "Vendre à $52",
+            "Vendre 3 titres à 50 € ou à 55 €", "Acheter entre 45 et 47 €", "Vendre 3 titres au-dessus de 52 €",
+        ] {
+            let read = read(text);
+            assert_eq!((read.price, read.conditional), (None, true), "{text}");
+        }
+        for text in ["Vendre toute la ligne", "Alléger : le potentiel est limité", "Renforcer au cours du mois", "Investir 90 € au marché", ""] {
+            let read = read(text);
+            assert_eq!((read.price, read.conditional), (None, false), "{text}");
+        }
     }
 
     /// Lines served together, as `get_line_data` serves them.

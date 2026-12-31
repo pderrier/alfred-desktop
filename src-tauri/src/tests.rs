@@ -1597,6 +1597,30 @@ use crate::storage::read_json_file;
         assert!(errors.is_empty(), "derived actions must validate: {errors:?}");
     }
 
+    /// A limit nobody can read is not an order at the market price: the advice
+    /// stays on the line's card, and the slot goes to the next line.
+    #[test]
+    fn limit_text_with_no_readable_price_yields_no_market_action() {
+        let rec = |ticker: &str, text: &str| json!({ "ticker": ticker, "type": "position", "signal": "ALLEGEMENT",
+            "conviction": "forte", "action_recommandee": text });
+        let recs = [
+            rec("USD", "Vendre 3 titres à cours limité de 52 USD"),
+            rec("TWO", "Vendre 3 titres à 50 € ou à 55 €"),
+            rec("FAR", "Vendre 3 titres à cours limité de 120 €"),
+            rec("NUL", "Vendre 3 titres à cours limité"),
+            rec("COND", "Vendre 3 titres si le cours se retourne"),
+            rec("TINY", "Vendre 3 titres à cours limité de 0,2417 €"),
+            rec("MKT", "Vendre 3 titres"),
+        ];
+        let quote = |price: f64| json!({ "prix_actuel": price, "currency": "EUR" });
+        let run_state = json!({ "market": { "USD": quote(48.0), "TWO": quote(48.0), "FAR": quote(48.0), "NUL": quote(48.0),
+            "COND": quote(48.0), "TINY": quote(0.2463), "MKT": quote(48.0) } });
+        let actions = crate::report::enrich_actions_from_recommendations(&[], &recs, &run_state);
+        let mut orders: Vec<_> = actions.iter().map(|a| (a["ticker"].as_str().unwrap(), a["order_type"].as_str().unwrap(), a["limit_price"].as_f64())).collect();
+        orders.sort_by_key(|o| o.0);
+        assert_eq!(orders, [("MKT", "MARKET", None), ("TINY", "LIMIT", Some(0.2417))]);
+    }
+
     /// validate_synthesis applies the report's own action validator, so the
     /// model is told about a MARKET order carrying a limit price BEFORE it
     /// finalizes (instead of a silent warning at compose time).

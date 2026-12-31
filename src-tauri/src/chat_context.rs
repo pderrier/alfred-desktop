@@ -215,7 +215,9 @@ fn letter_section(run_state: &Value) -> Vec<String> {
                 text(action.get("action")),
                 text(action.get("ticker")),
                 field("quantity").map(shares).unwrap_or_else(|| "?".into()),
-                field("limit_price").map(eur).unwrap_or_else(|| "au marche".into()),
+                field("limit_price").map(|price| format!("{} EUR", crate::strategy_context::price_text(price).replace('.', ","))).unwrap_or_else(|| {
+                    if text(action.get("order_type")).eq_ignore_ascii_case("LIMIT") { "a preciser" } else { "au marche" }.into()
+                }),
                 field("estimated_amount_eur").map(eur).unwrap_or_else(|| "?".into()),
                 text(action.get("rationale")),
             ));

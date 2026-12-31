@@ -228,16 +228,24 @@ fn overlay_live_results(run: &mut serde_json::Value, run_id: &str) {
     }
 }
 
-/// A run as shown to the user. Applies the idempotent `actions_immediates`
-/// backfill (limit price, quantity, amount from the rationale) to the composed
-/// payload so runs persisted before a backfill rule existed render — and
-/// export — the same order fields as new runs. Never written back to disk.
+/// The orders of a saved report under today's rules: the idempotent
+/// `actions_immediates` backfill (limit price, order type, quantity, amount from
+/// the rationale), so a report persisted before a rule existed renders — and
+/// exports — the same order fields as a new one.
+fn orders_for_view(payload: Option<&mut serde_json::Value>, run: &serde_json::Value) {
+    if let Some(actions) = payload.and_then(|p| p.get_mut("actions_immediates")) {
+        crate::llm_post_processing::backfill_actions_immediates(actions, run);
+    }
+}
+
+/// A run as shown to the user, its orders under today's rules
+/// ([`orders_for_view`]). Never written back to disk.
 pub fn load_run_for_view(run_id: &str) -> Result<serde_json::Value> {
     let mut run = load_run_by_id(run_id)?;
     overlay_live_results(&mut run, run_id);
-    if let Some(mut actions) = run.pointer_mut("/composed_payload/actions_immediates").map(serde_json::Value::take) {
-        crate::llm_post_processing::backfill_actions_immediates(&mut actions, &run);
-        run["composed_payload"]["actions_immediates"] = actions;
+    if let Some(mut payload) = run.get_mut("composed_payload").map(serde_json::Value::take) {
+        orders_for_view(Some(&mut payload), &run);
+        run["composed_payload"] = payload;
     }
     Ok(run)
 }
@@ -696,7 +704,12 @@ pub fn load_dashboard_details(runs_limit: usize) -> Result<serde_json::Value> {
             .collect()
     };
     let latest_report = match load_latest_report() {
-        Ok(value) => Some(value),
+        Ok(mut report) => {
+            // Shown as such when its run is gone: then no price can be checked.
+            let run = load_run_by_id(report.get("run_id").and_then(|v| v.as_str()).unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+            orders_for_view(report.get_mut("payload"), &run);
+            Some(report)
+        }
         Err(error) if error.to_string().contains("latest_report_missing") => None,
         Err(error) => return Err(error),
     };

@@ -327,6 +327,12 @@ fn plain(value: f64) -> String {
     raw.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// The price of an order or a level, to the smallest step a share is quoted in.
+pub(crate) fn price_text(value: f64) -> String {
+    let raw = format!("{value:.4}");
+    raw.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// Decimals of a printed quantity: finer than any broker's fractions, so a
 /// printed holding stands for the whole holding ([`QUANTITY_TOLERANCE`]).
 const QUANTITY_DECIMALS: usize = 6;
@@ -423,8 +429,8 @@ fn attractiveness_cell(rec: Option<&Value>) -> String {
 fn key_level(run_state: &Value, rec: Option<&Value>) -> String {
     use crate::card_figures::{checked_level, KeyLevel, LineFigures};
     match rec.map(|r| checked_level(&LineFigures::of(run_state, text(r.get("ticker"))), r)) {
-        Some(KeyLevel::Price(level, currency)) if currency.is_empty() || currency == "EUR" => format!("{}€", plain(level)),
-        Some(KeyLevel::Price(level, currency)) => format!("{} {currency}", plain(level)),
+        Some(KeyLevel::Price(level, currency)) if currency.is_empty() || currency == "EUR" => format!("{}€", price_text(level)),
+        Some(KeyLevel::Price(level, currency)) => format!("{} {currency}", price_text(level)),
         _ => "—".to_string(),
     }
 }

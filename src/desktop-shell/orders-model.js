@@ -22,6 +22,21 @@ export function formatEuro(value) {
   return `${nf2.format(value).replace(/[  ]/g, " ")} €`;
 }
 
+const nf4 = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+/** A share price: « 30,50 € », « 0,2417 € » (a cent is a lot on a small share). */
+export function formatPrice(value) {
+  if (!Number.isFinite(value)) return "—";
+  return `${nf4.format(value).replace(/[\u00a0\u202f]/g, " ")} €`;
+}
+
+/** A limit order whose price Alfred could not state: never a market order. */
+const UNPRICED_LIMIT = "prix limite à préciser";
+
+function isUnpricedLimit(row) {
+  return row.orderType === "LIMIT" && !row.limit;
+}
+
 function finitePositive(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -94,12 +109,13 @@ export function selectedRows(rows, picked = {}, skipped = {}) {
 /** « Vente 4 × 20,85 € » headline of an order row. */
 export function orderHeadline(row) {
   const qty = row.quantity ? `${row.quantity} × ` : "";
-  return row.limit ? `${row.side} ${qty}${formatEuro(row.limit)}` : `${row.side}${row.quantity ? ` ${row.quantity}` : ""} au marché`;
+  if (row.limit) return `${row.side} ${qty}${formatPrice(row.limit)}`;
+  return `${row.side}${row.quantity ? ` ${row.quantity}` : ""}${isUnpricedLimit(row) ? "" : " au marché"}`;
 }
 
 /** « limite · 83,40 € brut » sub-line of an order row ("" when unknown). */
 export function orderAmountLine(row) {
-  const kind = row.orderType === "LIMIT" ? "limite" : "au marché";
+  const kind = isUnpricedLimit(row) ? UNPRICED_LIMIT : row.orderType === "LIMIT" ? "limite" : "au marché";
   return row.amount ? `${kind} · ${formatEuro(row.amount)} ${row.amountKind}` : kind;
 }
 
@@ -108,8 +124,8 @@ export function orderSentence(row) {
   const qty = row.quantity ? String(row.quantity) : "(quantité à préciser)";
   const head = `• ${row.side.toUpperCase()} ${qty} ${row.name}${row.ticker && row.ticker !== row.name ? ` (${row.ticker})` : ""}`;
   const price = row.limit
-    ? `ordre à cours limité ${formatEuro(row.limit)} ${row.side === "Vente" ? "minimum" : "maximum"}`
-    : "ordre au marché";
+    ? `ordre à cours limité ${formatPrice(row.limit)} ${row.side === "Vente" ? "minimum" : "maximum"}`
+    : isUnpricedLimit(row) ? `ordre à cours limité, ${UNPRICED_LIMIT}` : "ordre au marché";
   const amount = row.amount ? `, soit ${formatEuro(row.amount)}${row.side === "Vente" ? " brut" : " maximum"}` : "";
   const condition = row.condition ? ` — sous condition : ${row.condition}` : "";
   return `${head} — ${price}${amount}${condition}`;
@@ -195,7 +211,7 @@ export function buildOrdersCsv(rows) {
     r.quantity ?? "",
     r.name,
     r.ticker,
-    r.orderType === "LIMIT" ? "Limite" : "Au marché",
+    isUnpricedLimit(r) ? "Limite (prix à préciser)" : r.orderType === "LIMIT" ? "Limite" : "Au marché",
     csvNumber(r.limit),
     csvNumber(r.amount),
     r.condition,

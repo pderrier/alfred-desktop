@@ -13,6 +13,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# The codex Alfred ships. Keep it equal to prepare-codex-bundle.sh, and run
+# scripts/codex-tools-check.mjs on the new version before changing it.
+$CodexVersion = "0.180.0"
+
 # PS 5.1 compat: Join-Path only accepts 2 args, so chain calls for deeper paths.
 function JP { param([string]$a, [string]$b) Join-Path $a $b }
 
@@ -60,8 +64,8 @@ if (-not (Test-Path $NodeExe)) {
 
 # 3. Install @openai/codex via npm (in staging dir).
 $NpmCmd = JP $StageDir "npm.cmd"
-Write-Host "Installing @openai/codex via portable npm..."
-& $NpmCmd install -g "@openai/codex" --prefix="$StageDir" 2>&1 | Write-Host
+Write-Host "Installing @openai/codex@$CodexVersion via portable npm..."
+& $NpmCmd install -g "@openai/codex@$CodexVersion" --prefix="$StageDir" 2>&1 | Write-Host
 
 # 4. Locate native binary and copy to output.
 # 2026-05-24: @openai/codex 0.133+ ships native binaries via npm-alias
@@ -141,6 +145,9 @@ if ($RgBin) {
 
 # Verify version
 $ver = & (JP $OutDir "codex.exe") --version 2>&1
+if ("$ver".Trim() -ne "codex-cli $CodexVersion") {
+    throw "bundled codex is '$ver', expected 'codex-cli $CodexVersion'"
+}
 Write-Host "codex version: $ver" -ForegroundColor Green
 
 # 5. Clean up staging dir.

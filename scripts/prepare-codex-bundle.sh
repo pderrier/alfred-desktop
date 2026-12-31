@@ -10,6 +10,9 @@
 set -euo pipefail
 
 NODE_VERSION="${NODE_VERSION:-v22.15.0}"
+# The codex Alfred ships. Keep it equal to prepare-codex-bundle.ps1, and run
+# scripts/codex-tools-check.mjs on the new version before changing it.
+CODEX_VERSION="0.180.0"
 
 # Detect architecture
 ARCH=$(uname -m)
@@ -59,8 +62,8 @@ fi
 
 # ── 3. Install @openai/codex via npm (in staging dir) ────────────
 NPM_CMD="$STAGE_DIR/bin/npm"
-echo "Installing @openai/codex via portable npm..."
-"$NPM_CMD" install -g "@openai/codex" --prefix="$STAGE_DIR" 2>&1
+echo "Installing @openai/codex@${CODEX_VERSION} via portable npm..."
+"$NPM_CMD" install -g "@openai/codex@${CODEX_VERSION}" --prefix="$STAGE_DIR" 2>&1
 
 # ── 4. Locate native binary and copy to output ──────────────────
 # 2026-05-24 : @openai/codex@0.133+ ships the native binaries via npm-alias
@@ -137,7 +140,13 @@ else
 fi
 
 # Verify version
-"$OUT_DIR/codex" --version 2>&1 || echo "WARNING: codex --version failed (may need signing on macOS)"
+INSTALLED="$("$OUT_DIR/codex" --version 2>&1)" || true
+if [ "$INSTALLED" != "codex-cli ${CODEX_VERSION}" ]; then
+    echo "ERROR: bundled codex is '$INSTALLED', expected 'codex-cli ${CODEX_VERSION}'"
+    rm -rf "$STAGE_DIR"
+    exit 1
+fi
+echo "codex version: $INSTALLED"
 
 # ── 5. Clean up staging dir ──────────────────────────────────────
 rm -rf "$STAGE_DIR"

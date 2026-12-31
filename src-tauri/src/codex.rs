@@ -738,9 +738,12 @@ struct SpawnProfile {
 /// profile's alfred-mcp tools, the web search and codex's code-mode host
 /// (which carries the MCP calls; it keeps `unified_exec` listed as on whatever
 /// this says, without a shell tool to use it).
-/// Every key is accepted by the bundled codex 0.179 in a zero-token check
-/// (spawn, initialize, thread/start, MCP tool list, no turn); an unknown key
-/// makes the app-server exit at spawn.
+/// `agents.enabled` and not `features.multi_agent`: the model's own catalogue
+/// entry turns sub-agents back on over the feature.
+/// Checked on codex 0.180.0, the version the bundle scripts pin, by
+/// `scripts/codex-tools-check.mjs` (fake local model, zero token): run it again
+/// when that version or this list changes. An unknown key makes the app-server
+/// exit at spawn.
 const NO_AGENT_TOOLS: &[&str] = &[
     "features.shell_tool=false",
     "features.unified_exec=false",
@@ -748,7 +751,7 @@ const NO_AGENT_TOOLS: &[&str] = &[
     "features.image_generation=false",
     "features.apps=false",
     "features.plugins=false",
-    "features.multi_agent=false",
+    "agents.enabled=false",
     "features.memories=false",
     "features.goals=false",
     "features.js_repl=false",

@@ -737,11 +737,6 @@ pub fn analyze_csv_format(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
-
-    /// Serialise tests that mutate ALFRED_STATE_DIR — env vars are
-    /// process-global so parallel tests would race otherwise.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn unique_state_dir(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -763,7 +758,7 @@ mod tests {
     /// to the UI just like the canonical MCP path.
     #[test]
     fn enrich_line_context_with_sector_persists_to_run_state() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::helpers::test_env_lock();
         let base = unique_state_dir("persist");
         let state_dir = base.join("runtime-state");
         fs::create_dir_all(&state_dir).expect("create state dir");

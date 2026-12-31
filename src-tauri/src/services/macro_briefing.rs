@@ -275,7 +275,6 @@ mod tests {
         let prompt = crate::native_mcp_analysis::build_synthesis_prompt_from_state(
             "test_run_macro",
             &state,
-            "",
         );
         assert!(
             prompt.contains("CONTEXTE MACRO"),
@@ -300,10 +299,9 @@ mod tests {
         let prompt = crate::native_mcp_analysis::build_synthesis_prompt_from_state(
             "test_run_no_macro",
             &state,
-            "",
         );
         assert!(
-            !prompt.contains("CONTEXTE MACRO"),
+            !prompt.contains("CONTEXTE MACRO (au moment du run)"),
             "synthesis prompt must NOT include macro header when data absent: {prompt}"
         );
     }
@@ -334,7 +332,7 @@ mod tests {
         let state = run_state_without_macro();
         let prompt = crate::llm_prompts::build_report_prompt(&state);
         assert!(
-            !prompt.contains("CONTEXTE MACRO"),
+            !prompt.contains("CONTEXTE MACRO (au moment du run)"),
             "report prompt must NOT include macro header when data absent: {prompt}"
         );
     }

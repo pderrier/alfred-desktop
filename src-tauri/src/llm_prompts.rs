@@ -338,70 +338,37 @@ pub(crate) fn load_previous_syntheses(limit: usize, account: &str) -> Vec<(Strin
         .collect()
 }
 
-/// Public version for use by native_mcp_analysis synthesis prompt.
-pub(crate) fn build_previous_syntheses_section_public(account: &str) -> String {
-    build_previous_syntheses_section(account)
-}
+/// Characters kept of the previous letters, latest first: the last one whole
+/// (a letter is at most `synthesis_letter::LETTER_MAX_CHARS`, older and longer
+/// ones lose their tail), the one before as a reminder. Cut at 600 they were
+/// only their opening figures, which taught the model to open with figures.
+const PREVIOUS_LETTER_CHARS: [usize; 2] = [1800, 600];
 
-fn build_previous_syntheses_section(account: &str) -> String {
-    let prev = load_previous_syntheses(2, account);
+/// The account's previous letters, for a story that goes on (both modes).
+pub(crate) fn build_previous_syntheses_section(account: &str) -> String {
+    let prev = load_previous_syntheses(PREVIOUS_LETTER_CHARS.len(), account);
     if prev.is_empty() { return String::new(); }
 
-    let mut lines = vec!["\nSYNTHESES PRECEDENTES (pour continuite narrative — ne pas repeter, mais faire evoluer):".to_string()];
-    for (date, synthese) in &prev {
+    let mut lines = vec!["\nTES LETTRES PRECEDENTES (l'histoire que tu poursuis):".to_string()];
+    for ((date, letter), max) in prev.iter().zip(PREVIOUS_LETTER_CHARS) {
         let formatted_date = format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]);
-        let truncated = if synthese.len() > 600 {
-            let mut end = 600;
-            while !synthese.is_char_boundary(end) { end -= 1; }
-            format!("{}…", &synthese[..end])
-        } else { synthese.clone() };
-        lines.push(format!("[{formatted_date}] {truncated}"));
+        lines.push(format!("[{formatted_date}] {}", truncate_chars(letter, max)));
     }
-    lines.push("\nConsigne: construis sur ces analyses precedentes. Identifie ce qui a CHANGE (nouvelles positions, evolution des signaux, performances). Evite de repeter les memes observations — fais progresser le narratif.".to_string());
+    lines.push("\nConsigne: poursuis cette histoire au lieu de la recommencer. Dis ce qui a change depuis, si ton avis d'alors tient toujours et ce que sont devenus tes conseils. N'imite ni leur forme ni leurs inventaires de chiffres.".to_string());
     lines.join("\n")
 }
 
 // ── Report synthesis prompt ──────────────────────────────────────
 
 pub(crate) fn build_report_prompt(run_state: &Value) -> String {
-    let account = run_state.get("account").and_then(|v| v.as_str()).unwrap_or("");
-    let previous_syntheses = build_previous_syntheses_section(account);
-
-    // Phase 2b: theme concentration section
-    let run_id = run_state.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
-    let concentration = crate::native_mcp_analysis::compute_theme_concentration(run_id);
-    let concentration_section = crate::native_mcp_analysis::build_theme_concentration_text(&concentration);
-
-    // Phase 1: cross-account section (parity with codex MCP build_synthesis_prompt).
-    let cross_account_section =
-        crate::native_mcp_analysis::build_cross_account_section_with_themes(run_state);
-
-    // P1-60 — macro briefing rendered before the cross-account section so
-    // the LLM reads the macro backdrop before the portfolio rollup. Parity
-    // with `native_mcp_analysis::build_synthesis_prompt` (same renderer,
-    // same ordering) — per `product_llm_mode_parity_2026_04`, all 3 LLM
-    // modes must see identical synthesis context.
-    let macro_section =
-        crate::macro_briefing::build_macro_briefing_section(run_state);
-
     format!(
-        r#"Tu es un conseiller financier bienveillant qui parle a un investisseur particulier.
-Pas de jargon technique — explique simplement, comme a un ami.
-
-REGLE FONDAMENTALE : les signaux par ligne ci-dessous sont des FAITS
-produits par l'analyse detaillee. Ne les re-evalue PAS. Ta synthese
-les resume et les met en perspective — elle ne reinvente pas l'analyse.
-
-{decision_context}
-
-{decision_rules}
-{concentration_section}{macro_section}{cross_account_section}{previous_syntheses}
+        r#"{synthesis_input}
 ---
 
 Produis un JSON avec exactement ces champs:
 
 {{
-  "synthese_marche": "string (minimum 300 caracteres)",
+  "synthese_marche": "string (la lettre decrite ci-dessous)",
   "actions_immediates": [action objects],
   "prochaine_analyse": "string",
   "opportunites_watchlist": "string",
@@ -409,14 +376,7 @@ Produis un JSON avec exactement ces champs:
   "recommandations": []
 }}
 
-synthese_marche — IMPORTANT, ne repete PAS les donnees par ligne (l'utilisateur
-les voit deja). Concentre-toi sur :
-- La NARRATIVE : quel profil se dessine ? Est-ce coherent avec la strategie ?
-- Les DECISIONS A PRENDRE : quels arbitrages, dans quel ordre, pourquoi maintenant ?
-- Les RISQUES CROISES : correlations, desequilibres sectoriels/geographiques
-- Le TON : direct, opinione, bienveillant. Comme un conseiller, pas un analyste.
-  Exemple : "Vous avez trop mise sur la tech sans filet. Securisez vos gains
-  et liberez du cash pour de vraies opportunites."
+{synthesis_brief}
 
 actions_immediates — schema par action:
   {{ "ticker": "MC", "nom": "LVMH",
@@ -438,7 +398,6 @@ Regles strictes:
   Si liquidites inconnu: ne fais AUCUNE supposition sur la capacite d'achat —
   raisonne sur les merites de chaque ligne sans contrainte de cash.
 - Ne presente PAS les watchlist comme deja detenues
-- Si ecart strategie, le dire clairement dans synthese_marche
 
 OBLIGATIONS de remplissage (P2-7) — non negociable:
 - TU DOIS peupler `limit_price` pour chaque action LIMIT et `estimated_amount_eur`
@@ -448,12 +407,9 @@ OBLIGATIONS de remplissage (P2-7) — non negociable:
   quantity et un prix existent.
 
 Reponds uniquement en JSON valide."#,
-        decision_context = crate::strategy_context::build_synthesis_decision_context(run_state),
-        decision_rules = crate::strategy_context::SYNTHESIS_DECISION_RULES,
+        synthesis_input = crate::synthesis_letter::synthesis_input(run_state),
+        synthesis_brief = crate::synthesis_letter::SYNTHESIS_BRIEF,
         allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
-        concentration_section = concentration_section,
-        macro_section = macro_section,
-        cross_account_section = cross_account_section,
     )
 }
 
@@ -818,7 +774,7 @@ fn build_news_section(news: Option<&Value>) -> String {
                         .and_then(|v| v.as_str()).unwrap_or("");
                     let line = format!("- [{}] {} ({}) score={} relevance={} staleness={}\n   RESUME: {}",
                         source, title, date_short, deep_score, relevance, staleness,
-                        truncate_str(deep_summary, 500));
+                        truncate_chars(deep_summary, 500));
                     cached_articles.push((deep_score, line));
                 } else {
                     uncached_articles.push((
@@ -851,15 +807,15 @@ fn build_news_section(news: Option<&Value>) -> String {
                 let date_short = if date.len() >= 10 { &date[..10] } else { date };
                 if !selected && !url.is_empty() {
                     selected = true;
-                    fresh_lines.push(format!("- [{}] {} ({}) [url: {}]", source, title, date_short, truncate_str(url, 80)));
+                    fresh_lines.push(format!("- [{}] {} ({}) [url: {}]", source, title, date_short, truncate_chars(url, 80)));
                     if !snippet.is_empty() {
-                        fresh_lines.push(format!("   {}", truncate_str(snippet, 200)));
+                        fresh_lines.push(format!("   {}", truncate_chars(snippet, 200)));
                     }
                     fresh_lines.push("   → CANDIDAT: si budget web dispo, lis cet article et appelle persist_deep_news".to_string());
                 } else {
                     fresh_lines.push(format!("- [{}] {} ({})", source, title, date_short));
                     if !snippet.is_empty() && i < 3 { // Only show snippets for top 3
-                        fresh_lines.push(format!("   {}", truncate_str(snippet, 150)));
+                        fresh_lines.push(format!("   {}", truncate_chars(snippet, 150)));
                     }
                 }
             }
@@ -969,7 +925,7 @@ fn build_sector_cot_section(sector_cot: Option<&Value>) -> String {
     // Sector analysis memo (from previous analyses)
     if let Some(analysis) = data.get("sector_analysis").and_then(|v| v.as_str()) {
         if !analysis.is_empty() {
-            lines.push(format!("- Memo sectoriel precedent: {}", truncate_str(analysis, 400)));
+            lines.push(format!("- Memo sectoriel precedent: {}", truncate_chars(analysis, 400)));
         }
     }
 
@@ -1131,19 +1087,40 @@ fn stack_hint(s20: Option<f64>, s50: Option<f64>, s200: Option<f64>, ascending: 
     }
 }
 
+const NO_LINE_HISTORY: &str = "MEMOIRE LIGNE: premiere analyse (pas d'historique)";
+
+/// Longest rendering of each statement of the user.
+const USER_STATEMENT_CHARS: usize = 600;
+/// Replaced notes shown after the current one.
+const PREVIOUS_NOTES_SHOWN: usize = 2;
+
+/// The line's memory in an analysis prompt: the facts
+/// ([`render_line_memory`]) and what to do with them.
 pub(crate) fn build_memory_section(memory: Option<&Value>) -> String {
-    let m = match memory {
-        Some(v) if v.is_object() && !v.as_object().map(|o| o.is_empty()).unwrap_or(true) => v,
-        _ => return "MEMOIRE LIGNE: premiere analyse (pas d'historique)".to_string(),
-    };
+    let mut out = render_line_memory(memory);
+    let first_analysis = out.starts_with(NO_LINE_HISTORY);
+    if crate::user_memory::speaks(memory.and_then(|m| m.get("user_action"))) {
+        out.push_str(&format!("\n{}", crate::user_memory::USER_WORDS_RULE));
+    }
+    if !first_analysis {
+        out.push_str("\n\nConsigne: construis un NARRATIF progressif. Ce qui a CHANGE depuis la derniere analyse. Si tu changes de signal, explique le declencheur. Si tu confirmes, dis pourquoi la these tient malgre l'evolution du marche.");
+    }
+    out
+}
 
-    // V2 detection: if schema_version == 2 or signal_history exists, use V2 rendering.
-    // Otherwise render nothing (fresh install / pre-V2 data is treated as first analysis).
-    let is_v2 = m.get("schema_version").and_then(|v| v.as_u64()).unwrap_or(0) == 2
-        || m.get("signal_history").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+/// The line's memory as facts: past signal and return, trend, themes, thesis,
+/// and what the user said (always, dated — also on a line never analysed).
+pub(crate) fn render_line_memory(memory: Option<&Value>) -> String {
+    let m = memory.unwrap_or(&Value::Null);
+    let user_lines =
+        crate::user_memory::render(m.get("user_action"), USER_STATEMENT_CHARS, PREVIOUS_NOTES_SHOWN);
 
-    if !is_v2 {
-        return "MEMOIRE LIGNE: premiere analyse (pas d'historique)".to_string();
+    // V2 detection: schema_version == 2 or a signal history. Anything else
+    // (fresh install, pre-V2 data, a note on a line not analysed yet) is a
+    // first analysis.
+    let has_history = m.get("signal_history").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+    if !has_history && m.get("schema_version").and_then(|v| v.as_u64()) != Some(2) {
+        return std::iter::once(NO_LINE_HISTORY.to_string()).chain(user_lines).collect::<Vec<_>>().join("\n");
     }
 
     let mut lines = vec!["MEMOIRE LIGNE (historique persistant):".to_string()];
@@ -1217,27 +1194,11 @@ pub(crate) fn build_memory_section(memory: Option<&Value>) -> String {
     // Key reasoning
     if let Some(reasoning) = m.get("memory_narrative").or_else(|| m.get("key_reasoning")).and_then(|v| v.as_str()) {
         if !reasoning.is_empty() {
-            lines.push(format!("- These: {}", truncate_str(reasoning, 400)));
+            lines.push(format!("- These: {}", truncate_chars(reasoning, 400)));
         }
     }
 
-    // User action (optional)
-    if let Some(ua) = m.get("user_action") {
-        if !ua.is_null() {
-            let followed = ua.get("followed").and_then(|v| v.as_bool());
-            let date = ua.get("date").and_then(|v| v.as_str()).unwrap_or("");
-            let note = ua.get("note").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(f) = followed {
-                let action_str = if f { "suivi" } else { "non suivi" };
-                let note_str = if note.is_empty() { String::new() } else { format!(" ({note})") };
-                lines.push(format!("- Action utilisateur: {action_str} {date}{note_str}"));
-            }
-        }
-    }
-
-    lines.push("\nConsigne: construis un NARRATIF progressif. Ce qui a CHANGE depuis la derniere analyse. Si tu changes de signal, explique le declencheur. Si tu confirmes, dis pourquoi la these tient malgre l'evolution du marche.".to_string());
-
-    if lines.len() == 1 { lines.push("- Premiere analyse".to_string()); }
+    lines.extend(user_lines);
     lines.join("\n")
 }
 
@@ -1620,8 +1581,12 @@ fn as_text(v: Option<&Value>) -> String {
     v.and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
-fn truncate_str(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_string() } else { format!("{}...", &s[..s.char_indices().nth(max).map(|(i,_)|i).unwrap_or(s.len())]) }
+/// `s` cut at `max` characters, with an ellipsis when something was cut.
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", s[..end].trim_end()),
+        None => s.to_string(),
+    }
 }
 
 // ── Universal CSV parsing prompt ────────────────────────────────
@@ -2771,13 +2736,13 @@ mod tests {
         }]);
         let context = crate::strategy_context::build_synthesis_decision_context(&run_state);
         let native = build_report_prompt(&run_state);
-        let codex = crate::native_mcp_analysis::build_synthesis_prompt_from_state("r1", &run_state, "");
+        let codex = crate::native_mcp_analysis::build_synthesis_prompt_from_state("r1", &run_state);
         for (name, prompt) in [("native", &native), ("codex", &codex)] {
             assert!(prompt.contains(&context), "{name} carries the decision context");
             assert!(prompt.contains(crate::strategy_context::SYNTHESIS_DECISION_RULES), "{name} rules");
             assert!(prompt.contains(crate::strategy_context::ALLOCATION_SCHEMA), "{name} allocation schema");
         }
-        assert!(context.contains("- MC | 100.0% | RENFORCEMENT | forte | 75"), "{context}");
+        assert!(context.contains("- MC | — | 100.0% | RENFORCEMENT | forte | 75"), "{context}");
         assert!(context.contains("Investir 250 euros par mois"), "{context}");
     }
     const SIGNAL_CONTRACT: &str =

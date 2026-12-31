@@ -172,7 +172,8 @@ pub(crate) const SYNTHESIS_DECISION_RULES: &str = concat!("REGLES DE DECISION (o
 1. STRATEGIE D'ABORD : chaque decision de la synthese respecte la STRATEGIE DE L'INVESTISSEUR. Si une recommandation par ligne la contredit (colonne strategie = derogation), dis-le et explique ton arbitrage.
 2. ENVELOPPE DU MOIS : les liquidites disponibles sont a investir selon la strategie ; ", envelope_cap_rule!(), ". Classe les CANDIDATS (lignes detenues ET watchlist dont le signal permet l'achat : ACHAT_FORT, ACHAT, RENFORCEMENT, ENTRER, ACHAT_SUR_REPLI) par attractivite x conviction x adequation a la strategie, puis repartis l'enveloppe en ordres concrets (montant, prix limite) dans `allocation_enveloppe`. Si aucun candidat ne le justifie, garde le cash et justifie-le precisement dans `allocation_enveloppe.justification_cash` (pourquoi, et quel declencheur fera investir).
 3. PONDERATION : hierarchise par impact = poids de la ligne x conviction. Une petite ligne ne passe pas devant une ligne lourde sans raison explicite.
-4. Les signaux, poids, convictions, attractivites et operations recentes sont dans le CONTEXTE DE DECISION ci-dessus : ne dis jamais qu'ils te manquent.");
+4. Les signaux, poids, convictions, attractivites et operations recentes sont dans le CONTEXTE DE DECISION ci-dessus : ne dis jamais qu'ils te manquent.
+5. ORDRES : une action immediate reprend la quantite et la limite de l'ordre de la ligne (`ordre:` dans les CONCLUSIONS PAR LIGNE). Tu ne t'en ecartes que pour une raison de portefeuille, que tu donnes dans `rationale`. Une vente ne depasse jamais la quantite detenue (colonne detenu).");
 
 /// A2 — schema of the structured envelope allocation (both prompts).
 pub(crate) const ALLOCATION_SCHEMA: &str = concat!("allocation_enveloppe (objet JSON, OBLIGATOIRE si des liquidites sont disponibles) :
@@ -293,6 +294,81 @@ pub(crate) fn envelope_allocation_issues(run_state: &Value, allocation: Option<&
     issues
 }
 
+/// Quantity, EUR price and EUR value of a position row, each `None` when
+/// unknown (a line whose quote is not converted to EUR has no EUR price).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HeldFacts {
+    pub quantity: Option<f64>,
+    pub price_eur: Option<f64>,
+    pub value_eur: Option<f64>,
+}
+
+pub(crate) fn held_facts(position: &Value) -> HeldFacts {
+    use crate::native_collection_helpers::{position_eur_value, unconverted_quote_currency};
+    let number = |key: &str| position.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let quantity = number("quantite").filter(|q| *q >= 0.0);
+    if unconverted_quote_currency(position).is_some() {
+        return HeldFacts { quantity, price_eur: None, value_eur: None };
+    }
+    let value_eur = position_eur_value(position);
+    let price_eur = number("prix_actuel")
+        .filter(|p| *p > 0.0)
+        .or_else(|| Some(value_eur? / quantity.filter(|q| *q > 0.0)?));
+    HeldFacts { quantity, price_eur, value_eur }
+}
+
+/// A plain number without trailing zeros (`120`, `10.5`, `0.2417`).
+fn plain(value: f64) -> String {
+    let decimals = if value != 0.0 && value.abs() < 1.0 { 4 } else { 2 };
+    let raw = format!("{value:.decimals$}");
+    raw.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// « 120 titres a 43.86€ » — the `detenu` column.
+fn held_cell(position: &Value) -> String {
+    let facts = held_facts(position);
+    match (facts.quantity, facts.price_eur) {
+        (Some(quantity), Some(price)) => format!("{} titres a {}€", plain(quantity), plain(price)),
+        (Some(quantity), None) => format!("{} titres", plain(quantity)),
+        _ => "—".to_string(),
+    }
+}
+
+/// Actions selling more shares of a line than the account holds (all rows of
+/// the line together, all sales of the draft together). A line whose
+/// quantity is unknown is not checked.
+pub(crate) fn oversold_action_issues(run_state: &Value, actions: &[Value]) -> Vec<String> {
+    let rows = positions(run_state);
+    let mut sold: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut issues = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        let name = text(action.get("ticker")).to_uppercase();
+        let quantity = action.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if name.is_empty() || !DISPOSAL_SIGNALS.contains(&text(action.get("action")).to_ascii_uppercase().as_str()) {
+            continue;
+        }
+        let held: Option<Vec<f64>> = rows
+            .iter()
+            .filter(|p| ["ticker", "resolved_symbol", "isin"].iter().any(|key| text(p.get(*key)).eq_ignore_ascii_case(&name)))
+            .map(|p| held_facts(p).quantity)
+            .collect();
+        let Some(held) = held.filter(|quantities| !quantities.is_empty()).map(|q| q.iter().sum::<f64>()) else {
+            continue;
+        };
+        let total = sold.entry(name.clone()).or_insert(0.0);
+        *total += quantity;
+        if *total > held + 1e-6 {
+            issues.push(format!(
+                "action_{i}_{name}_quantity_exceeds_holding: vente de {} titres pour {} detenus — reprends la \
+                 quantite de l'ordre de la ligne",
+                plain(*total),
+                plain(held)
+            ));
+        }
+    }
+    issues
+}
+
 fn fmt_eur(value: Option<f64>) -> String {
     value.map(|v| format!("{v:.0}€")).unwrap_or_else(|| "—".to_string())
 }
@@ -326,7 +402,7 @@ fn strategy_cell(rec: Option<&Value>) -> &'static str {
 
 /// Recent operations of the analysed account (Finary transactions), newest
 /// first, fees excluded.
-fn recent_account_operations(run_state: &Value) -> Vec<String> {
+pub(crate) fn recent_account_operations(run_state: &Value) -> Vec<String> {
     let account = text(run_state.get("account")).to_lowercase();
     let mut rows: Vec<(String, String)> = run_state
         .get("transactions")
@@ -395,7 +471,7 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
             if strategy.is_empty() { "non renseignee" } else { strategy }
         ),
         String::new(),
-        "LIGNES DETENUES (poids decroissant) — ticker | poids | signal | conviction | attractivite nouvel euro | PV | niveau cle".to_string(),
+        "LIGNES DETENUES (poids decroissant) — ticker | detenu | poids | signal | conviction | attractivite nouvel euro | PV | niveau cle".to_string(),
     ]);
     for p in &rows {
         let ticker = text(p.get("ticker")).to_ascii_uppercase();
@@ -414,7 +490,8 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
             ),
         };
         out.push(format!(
-            "- {ticker} | {weight} | {} | {} | {} | {pnl} | {}{}",
+            "- {ticker} | {} | {weight} | {} | {} | {} | {pnl} | {}{}",
+            held_cell(p),
             rec_cell(rec, "signal"),
             rec_cell(rec, "conviction"),
             attractiveness_cell(rec),
@@ -461,7 +538,7 @@ mod tests {
                 "liquidites": 2000.0, "liquidites_known": true,
                 "positions": [
                     { "ticker": "SML", "valeur_actuelle": 200.0, "plus_moins_value_pct": -12.5 },
-                    { "ticker": "BIG", "valeur_actuelle": 7800.0, "plus_moins_value_pct": 8.0 },
+                    { "ticker": "BIG", "quantite": 200.0, "prix_actuel": 39.0, "valeur_actuelle": 7800.0, "plus_moins_value_pct": 8.0 },
                 ],
             },
             "pending_recommandations": [
@@ -488,8 +565,8 @@ mod tests {
         let ctx = build_synthesis_decision_context(&run_state());
         assert!(ctx.contains("Investir environ 250 euros par mois"), "{ctx}");
         assert!(ctx.contains("2000€"), "cash rendered: {ctx}");
-        let big = ctx.find("- BIG | 97.5% | RENFORCEMENT | forte | 80 | +8.0% | 41.5€").expect(&ctx);
-        let sml = ctx.find("- SML | 2.5% | VENTE | faible | — | -12.5% | — | strategie: derogation").expect(&ctx);
+        let big = ctx.find("- BIG | 200 titres a 39€ | 97.5% | RENFORCEMENT | forte | 80 | +8.0% | 41.5€").expect(&ctx);
+        let sml = ctx.find("- SML | — | 2.5% | VENTE | faible | — | -12.5% | — | strategie: derogation").expect(&ctx);
         assert!(big < sml, "rows sorted by weight");
         assert!(ctx.contains("- WWW | ENTRER | moderee | 65 | —"), "{ctx}");
         assert!(ctx.contains("ACHAT COMPTANT - BIG"), "account operations: {ctx}");
@@ -590,6 +667,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sale_never_exceeds_the_holding() {
+        let mut rs = run_state();
+        rs["portfolio"]["positions"].as_array_mut().unwrap().push(
+            json!({ "ticker": "BIG", "resolved_symbol": "BIG.PA", "quantite": 50.0, "prix_actuel": 39.0, "valeur_actuelle": 1950.0 }));
+        let sell = |ticker: &str, quantity: f64| json!({ "ticker": ticker, "action": "VENTE", "quantity": quantity });
+        // Held twice: the rows add up.
+        assert!(oversold_action_issues(&rs, &[sell("BIG", 250.0)]).is_empty());
+        let issues = oversold_action_issues(&rs, &[sell("big", 251.0)]);
+        assert!(issues[0].starts_with("action_0_BIG_quantity_exceeds_holding: vente de 251 titres pour 250 detenus"), "{issues:?}");
+        // Two sales of the same line add up too.
+        assert_eq!(oversold_action_issues(&rs, &[sell("BIG", 200.0), sell("BIG", 100.0)]).len(), 1);
+        // Unknown quantity, unknown line, purchase: nothing to check.
+        let buy = json!({ "ticker": "BIG", "action": "RENFORCEMENT", "quantity": 900.0 });
+        assert!(oversold_action_issues(&rs, &[sell("SML", 9.0), sell("NOPE", 9.0), buy]).is_empty());
+    }
+
+    #[test]
+    fn held_facts_never_give_an_unconverted_quote_as_an_eur_price() {
+        let facts = held_facts(&json!({ "quantite": 10.0, "prix_actuel": 4.0, "valeur_actuelle": 40.0 }));
+        assert_eq!(facts, HeldFacts { quantity: Some(10.0), price_eur: Some(4.0), value_eur: Some(40.0) });
+        assert_eq!(held_facts(&json!({ "quantite": 10.0, "valeur_actuelle": 40.0 })).price_eur, Some(4.0));
+        let rs = with_unconverted_line();
+        let usx = rs["portfolio"]["positions"].as_array().unwrap().last().unwrap();
+        assert_eq!(held_facts(usx), HeldFacts { quantity: Some(10.0), price_eur: None, value_eur: None });
+    }
+
+    #[test]
     fn attractiveness_range_is_validated() {
         assert_eq!(attractiveness_issues(&json!({"attractivite_nouvel_euro": 70})), (None, None));
         assert_eq!(attractiveness_issues(&json!({})).1.as_deref(), Some("attractivite_missing"));
@@ -629,9 +733,9 @@ mod tests {
     fn unconverted_foreign_line_is_out_of_the_weights_and_named() {
         let rs = with_unconverted_line();
         let ctx = build_synthesis_decision_context(&rs);
-        assert!(ctx.contains("- BIG | 97.5% |"), "weights over the valued lines only: {ctx}");
-        assert!(ctx.contains("- USX | non valorisee (cours USD non converti en EUR) |"), "{ctx}");
-        assert!(!ctx.contains("- USX | 0.0%"), "{ctx}");
+        assert!(ctx.contains("- BIG | 200 titres a 39€ | 97.5% |"), "weights over the valued lines only: {ctx}");
+        assert!(ctx.contains("- USX | 10 titres | non valorisee (cours USD non converti en EUR) |"), "{ctx}");
+        assert!(!ctx.contains("USX | 10 titres | 0.0%"), "{ctx}");
         assert!(ctx.contains("LIGNES NON VALORISEES (cours en devise etrangere non converti, hors valeur et poids): USX (USD)"), "{ctx}");
         assert!(!build_synthesis_decision_context(&run_state()).contains("NON VALORISEES"), "absent when every line is valued");
 

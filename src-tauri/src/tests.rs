@@ -54,7 +54,7 @@ use crate::storage::read_json_file;
             return Ok(json!({"ok": true, "mock": true}));
         }
 
-        let is_synthesis = prompt.contains("synthese globale");
+        let is_synthesis = prompt.contains(crate::synthesis_letter::SYNTHESIS_ROLE);
 
         if is_synthesis {
             // Synthesis mock: call persist_retry_global_synthesis directly
@@ -192,7 +192,7 @@ use crate::storage::read_json_file;
             return Ok(json!({"ok": true, "mock": true}));
         }
 
-        let is_synthesis = prompt.contains("synthese globale");
+        let is_synthesis = prompt.contains(crate::synthesis_letter::SYNTHESIS_ROLE);
         if is_synthesis {
             let run_state = crate::load_run_by_id_direct(&run_id)?;
             let reco_count = run_state.get("pending_recommandations")

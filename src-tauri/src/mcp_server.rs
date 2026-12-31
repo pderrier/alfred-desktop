@@ -1240,13 +1240,21 @@ pub(crate) const LINE_DATA_NOT_LOADED: &str = "line_data_not_loaded";
 /// refusal and quality issues have separate budgets, so refusals do not use up
 /// the quality retries of the analysis written once the data is loaded.
 fn bump_validation_attempt(kind: &str, run_id: &str, line_id: &str) -> u32 {
-    static ATTEMPT_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
-        std::sync::OnceLock::new();
-    let map = ATTEMPT_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-    let count = guard.entry(format!("{kind}:{run_id}:{line_id}")).or_insert(0);
+    let mut counts = validation_attempts();
+    let count = counts.entry(format!("{kind}:{run_id}:{line_id}")).or_insert(0);
     *count += 1;
     *count
+}
+
+/// Forget the attempts of an accepted item: a later re-run starts afresh.
+fn clear_validation_attempts(kind: &str, run_id: &str, line_id: &str) {
+    validation_attempts().remove(&format!("{kind}:{run_id}:{line_id}"));
+}
+
+fn validation_attempts() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u32>> {
+    static ATTEMPT_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    ATTEMPT_COUNTS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Refusal of a recommendation whose line data was never loaded: tells the
@@ -1512,6 +1520,7 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
     // Cross-check: actions must be consistent with per-line signals
     let run_state = load_run_state(data_dir, &run_id)?;
     issues.extend(crate::strategy_context::envelope_allocation_issues(&run_state, allocation.as_ref()));
+    issues.extend(crate::strategy_context::oversold_action_issues(&run_state, &actions));
     let recs = run_state.get("pending_recommandations")
         .and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let actionable_signals = ["ACHAT_FORT", "ACHAT", "VENTE", "ALLEGEMENT", "RENFORCEMENT"];
@@ -1531,12 +1540,25 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
         }
     }
 
+    // A far too long letter is sent back, but length alone never costs the
+    // user his report: past the retry budget it is accepted with a warning.
+    const LENGTH: &str = "synthesis_length";
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(issue) = crate::synthesis_letter::letter_length_issue(&synthese_marche) {
+        if bump_validation_attempt(LENGTH, &run_id, "") <= MAX_VALIDATION_RETRIES {
+            issues.push(issue);
+        } else {
+            warnings.push(issue);
+        }
+    }
+
     if !issues.is_empty() {
         return Ok(json!({
             "ok": false,
             "issues": issues,
         }));
     }
+    clear_validation_attempts(LENGTH, &run_id, "");
 
     // Valid — write to sidecar file (main process merges after batch)
     let composed = json!({
@@ -1565,6 +1587,7 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "issues": [],
+        "warnings": warnings,
     }))
 }
 
@@ -1780,10 +1803,20 @@ fn tool_ban_deep_news(data_dir: &Path, arguments: &Value) -> Result<Value> {
     Ok(json!({ "ok": true, "stored": stored }))
 }
 
+/// The chat's only tool. Run and memory are read from disk: the chat's server
+/// outlives many runs and notes, its own caches would serve old ones.
+fn tool_get_line_dossier(data_dir: &Path, params: &Value) -> Result<Value> {
+    let run_state = load_authoritative_run_state(data_dir, &as_text(params.get("run_id")))?;
+    let store = crate::native_mcp_analysis::line_memory_from_disk(&line_memory_path(data_dir));
+    let dossier = crate::chat_context::line_dossier(&run_state, &store, &as_text(params.get("ticker")))?;
+    Ok(json!({ "dossier": dossier }))
+}
+
 // ── Tool dispatch ───────────────────────────────────────────────────────────
 
-fn dispatch_tool(data_dir: &Path, name: &str, arguments: &Value) -> Value {
-    let result = match name {
+/// Every tool by name: the MCP server and the native backend share it.
+fn run_tool(data_dir: &Path, name: &str, arguments: &Value) -> Result<Value> {
+    match name {
         "get_run_context" => tool_get_run_context(data_dir, arguments),
         "get_line_data" => tool_get_line_data(data_dir, arguments),
         "validate_recommendation" => tool_validate_recommendation(data_dir, arguments),
@@ -1794,10 +1827,13 @@ fn dispatch_tool(data_dir: &Path, name: &str, arguments: &Value) -> Value {
         "persist_shared_insights" => tool_persist_shared_insights(data_dir, arguments),
         "persist_deep_news" => tool_persist_deep_news(data_dir, arguments),
         "ban_deep_news" => tool_ban_deep_news(data_dir, arguments),
+        crate::chat_context::DOSSIER_TOOL => tool_get_line_dossier(data_dir, arguments),
         _ => Err(anyhow!("unknown_tool:{name}")),
-    };
+    }
+}
 
-    match result {
+fn dispatch_tool(data_dir: &Path, name: &str, arguments: &Value) -> Value {
+    match run_tool(data_dir, name, arguments) {
         // Compact JSON: the model parses it as well as pretty JSON, and a
         // codex batch re-sends every tool result on each model round, so
         // indentation is paid many times over.
@@ -1823,20 +1859,7 @@ fn dispatch_tool(data_dir: &Path, name: &str, arguments: &Value) -> Value {
 /// Execute a tool directly without JSON-RPC wrapping. Used by `openai_client.rs`.
 /// Returns the raw tool result (not wrapped in MCP content/isError envelope).
 pub fn dispatch_tool_direct(data_dir: &std::path::Path, name: &str, arguments: &Value) -> Value {
-    let result = match name {
-        "get_run_context" => tool_get_run_context(data_dir, arguments),
-        "get_line_data" => tool_get_line_data(data_dir, arguments),
-        "validate_recommendation" => tool_validate_recommendation(data_dir, arguments),
-        "validate_synthesis" => tool_validate_synthesis(data_dir, arguments),
-        "check_coverage" => tool_check_coverage(data_dir, arguments),
-        "finalize_report" => tool_finalize_report(data_dir, arguments),
-        "persist_extracted_fundamentals" => tool_persist_extracted_fundamentals(data_dir, arguments),
-        "persist_shared_insights" => tool_persist_shared_insights(data_dir, arguments),
-        "persist_deep_news" => tool_persist_deep_news(data_dir, arguments),
-        "ban_deep_news" => tool_ban_deep_news(data_dir, arguments),
-        _ => Err(anyhow!("unknown_tool:{name}")),
-    };
-    match result {
+    match run_tool(data_dir, name, arguments) {
         Ok(v) => v,
         Err(e) => json!({ "error": e.to_string() }),
     }
@@ -1844,19 +1867,16 @@ pub fn dispatch_tool_direct(data_dir: &std::path::Path, name: &str, arguments: &
 
 /// Tool definitions in OpenAI function-calling format (for native backend).
 pub fn tool_definitions_openai() -> Vec<Value> {
-    let mcp_tools = tool_definitions();
-    mcp_tools
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .map(|t| {
-            json!({
-                "name": t.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
-                "description": t.get("description").and_then(|v| v.as_str()).unwrap_or_default(),
-                "parameters": t.get("inputSchema").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
-            })
-        })
-        .collect()
+    tool_definitions().as_array().into_iter().flatten().map(openai_definition).collect()
+}
+
+/// One MCP tool definition in OpenAI function-calling format.
+pub(crate) fn openai_definition(tool: &Value) -> Value {
+    json!({
+        "name": tool.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
+        "description": tool.get("description").and_then(|v| v.as_str()).unwrap_or_default(),
+        "parameters": tool.get("inputSchema").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
+    })
 }
 
 // ── MCP Request Handler ─────────────────────────────────────────────────────
@@ -1892,7 +1912,13 @@ fn handle_request(data_dir: &Path, msg: &Value, tool_filter: Option<&[String]>) 
 
         "tools/list" => {
             log("tools/list");
-            let all = tool_definitions();
+            let mut all = tool_definitions();
+            // The chat's read-only tool is listed only when asked for by name.
+            if tool_filter.is_some_and(|filter| filter.iter().any(|f| f == crate::chat_context::DOSSIER_TOOL)) {
+                if let Some(tools) = all.as_array_mut() {
+                    tools.push(crate::chat_context::dossier_tool_definition());
+                }
+            }
             let filtered = if let Some(filter) = tool_filter {
                 all.as_array()
                     .map(|arr| arr.iter()

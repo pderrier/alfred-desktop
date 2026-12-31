@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.5.4 (unreleased)
+## v0.5.4 (2026-12-31)
 
 **Required update.** Correct euro amounts for foreign-currency shares and cash, a synthesis written like a letter from your adviser, and an Alfred who can answer from your portfolio.
 

@@ -283,7 +283,8 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let start = Instant::now();
         assert_eq!(race_connect(&[closed, closed], ATTEMPT_DELAY, Duration::from_secs(5)), None);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Windows retries a refused loopback connect for about 2 s; still under the 5 s the race is given.
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     // ── End-to-end through ureq: blackholed first address, live second ──

@@ -41,11 +41,14 @@ pub(crate) const ATTRACTIVENESS_SCHEMA_LINE: &str = "attractivite_nouvel_euro: e
 /// A3 — structured self-check of a sale/trim against the investor's strategy.
 pub(crate) const STRATEGY_CONFORMITY_SCHEMA_LINE: &str = "strategie_conformite (OBLIGATOIRE si signal = VENTE ou ALLEGEMENT et que des DIRECTIVES INVESTISSEUR existent): \"conforme\" si la vente/allegement respecte les directives, sinon \"derogation\" + strategie_justification (fait concret qui justifie de deroger : these cassee, risque de perte definitive, besoin de liquidite...). Exemple : les directives demandent de garder les petites lignes au potentiel asymetrique → vendre une telle ligne est une derogation a justifier.";
 
-/// The three strategy rules as rendered in the `llm_prompts` line builders
+/// The strategy and key-level rules as rendered in the `llm_prompts` line builders
 /// (line analysis + repair); the codex batch and native builders render the
 /// same constants (parity pinned by `line_builders_carry_strategy_rules`).
 pub(crate) fn line_strategy_rules() -> String {
-    format!("- {ATTRACTIVENESS_SCHEMA_LINE}\n- {STRATEGY_CONFORMITY_SCHEMA_LINE}\n{CONVICTION_RUBRIC}")
+    format!(
+        "- {ATTRACTIVENESS_SCHEMA_LINE}\n- {}\n- {STRATEGY_CONFORMITY_SCHEMA_LINE}\n{CONVICTION_RUBRIC}",
+        crate::card_figures::KEY_LEVEL_SCHEMA_LINE
+    )
 }
 
 /// Signals that sell or trim a held line.
@@ -414,12 +417,16 @@ fn attractiveness_cell(rec: Option<&Value>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
-/// Key level of a line: the price named in its `action_recommandee`.
-fn key_level(rec: Option<&Value>) -> String {
-    let level = rec.and_then(|r| {
-        crate::llm_post_processing::extract_price_from_rationale(text(r.get("action_recommandee")))
-    });
-    level.map(|p| format!("{p}€")).unwrap_or_else(|| "—".to_string())
+/// Key level of a line: its card's `niveau_cle`, when it is a share price of
+/// the line. Never read from the card's prose: the first amount of a numbered
+/// action is what the line is worth.
+fn key_level(run_state: &Value, rec: Option<&Value>) -> String {
+    use crate::card_figures::{checked_level, KeyLevel, LineFigures};
+    match rec.map(|r| checked_level(&LineFigures::of(run_state, text(r.get("ticker"))), r)) {
+        Some(KeyLevel::Price(level, currency)) if currency.is_empty() || currency == "EUR" => format!("{}€", plain(level)),
+        Some(KeyLevel::Price(level, currency)) => format!("{} {currency}", plain(level)),
+        _ => "—".to_string(),
+    }
 }
 
 fn strategy_cell(rec: Option<&Value>) -> &'static str {
@@ -471,6 +478,7 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     let mut rows = positions(run_state);
+    rows.retain(|row| !crate::native_collection_helpers::is_sold_line(row));
     let total = crate::native_collection_helpers::valued_positions_total(&rows);
     // Unconverted foreign lines (no EUR value) sort last.
     let value_of = |p: &Value| crate::native_collection_helpers::position_eur_value(p).unwrap_or(-1.0);
@@ -524,7 +532,7 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
             rec_cell(rec, "signal"),
             rec_cell(rec, "conviction"),
             attractiveness_cell(rec),
-            key_level(rec),
+            key_level(run_state, rec),
             strategy_cell(rec),
         ));
     }
@@ -539,7 +547,7 @@ pub(crate) fn build_synthesis_decision_context(run_state: &Value) -> String {
                 rec_cell(Some(rec), "signal"),
                 rec_cell(Some(rec), "conviction"),
                 attractiveness_cell(Some(rec)),
-                key_level(Some(rec)),
+                key_level(run_state, Some(rec)),
             ));
         }
     }
@@ -568,11 +576,13 @@ mod tests {
                 "positions": [
                     { "ticker": "SML", "valeur_actuelle": 200.0, "plus_moins_value_pct": -12.5 },
                     { "ticker": "BIG", "quantite": 200.0, "prix_actuel": 39.0, "valeur_actuelle": 7800.0, "plus_moins_value_pct": 8.0 },
+                    { "ticker": "OUT", "quantite": 0.0, "valeur_actuelle": 0.0, "ligne_soldee": true }
                 ],
             },
             "pending_recommandations": [
                 { "ticker": "BIG", "type": "position", "signal": "RENFORCEMENT", "conviction": "forte",
-                  "attractivite_nouvel_euro": 80, "action_recommandee": "Renforcer de 2 titres a 41,50 EUR." },
+                  "attractivite_nouvel_euro": 80, "niveau_cle": 41.5,
+                  "action_recommandee": "Conserver 200 titres valant 7800 EUR. Renforcer de 2 titres a 41,50 EUR." },
                 { "ticker": "SML", "type": "position", "signal": "VENTE", "conviction": "faible",
                   "strategie_conformite": "derogation", "action_recommandee": "Vendre tout." },
                 { "ticker": "WWW", "type": "watchlist", "signal": "ENTRER", "conviction": "moderee",
@@ -597,6 +607,7 @@ mod tests {
         let big = ctx.find("- BIG | 200 titres a 39€ | 97.5% | RENFORCEMENT | forte | 80 | +8.0% | 41.5€").expect(&ctx);
         let sml = ctx.find("- SML | — | 2.5% | VENTE | faible | — | -12.5% | — | strategie: derogation").expect(&ctx);
         assert!(big < sml, "rows sorted by weight");
+        assert!(!ctx.contains("OUT"), "a sold line is not held: {ctx}");
         assert!(ctx.contains("- WWW | ENTRER | moderee | 65 | —"), "{ctx}");
         assert!(ctx.contains("ACHAT COMPTANT - BIG"), "account operations: {ctx}");
         assert!(!ctx.contains("FRAIS") && !ctx.contains("AUTRE"), "fees and other accounts excluded");

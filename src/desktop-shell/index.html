@@ -346,13 +346,15 @@
           <label for="wizard-run-mode">Data source</label>
           <select id="wizard-run-mode"></select>
           <p id="wizard-run-mode-help" class="wizard-help"></p>
-          <label for="wizard-analysis-mode">Analysis mode</label>
+          <label for="wizard-analysis-mode">Type d'analyse</label>
           <select id="wizard-analysis-mode">
-            <option value="full_run">Full analysis (all positions)</option>
-            <option value="refresh_synthesis">Refresh + synthesis only (fast)</option>
-            <option value="retry_failed">Retry failed lines + synthesis</option>
+            <option value="full_run">Analyse du portefeuille</option>
+            <option value="refresh_synthesis">Mise à jour, sans nouvelle suggestion de watchlist</option>
+            <option value="retry_failed">Reprendre les lignes en échec</option>
           </select>
           <p id="wizard-analysis-mode-help" class="wizard-help"></p>
+          <label class="wizard-check"><input id="wizard-force-full" type="checkbox" /> Refaire l'analyse complète de toutes les lignes</label>
+          <p class="wizard-help">Sinon, une ligne qui n'a presque pas bougé garde son analyse : Alfred relit seulement ses nouvelles.</p>
           <div id="wizard-csv-inputs" class="wizard-step hidden">
             <p class="wizard-help">
               Select your portfolio CSV export files (positions, history, orders).

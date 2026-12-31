@@ -460,13 +460,8 @@ fn runtime_data_dir() -> String {
 /// need it) and with the cancel flag still registered, so Stop keeps working
 /// until the operation reaches its terminal state.
 fn run_analysis_worker(operation_id: &str, worker_options: serde_json::Value, cancel_flag: &AtomicBool) {
-    let llm_token = worker_options
-        .get("llm_token")
-        .and_then(|value| value.as_str())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
     crate::debug_log(&format!("analysis: worker thread started for {operation_id}"));
-    let outcome = execute_native_local_analysis_workflow(Some(worker_options), llm_token.as_deref());
+    let outcome = execute_native_local_analysis_workflow(Some(worker_options));
     let finished_at_ms = now_epoch_ms();
     match &outcome {
         Ok(_) => crate::debug_log(&format!("analysis: worker completed for {operation_id}")),

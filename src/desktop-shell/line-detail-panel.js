@@ -104,6 +104,53 @@ function histPane(rec) {
 
 const PANES = { synth: synthPane, analysis: analysisPane, facts: factsPane, hist: histPane };
 
+/** « Analyse complète du … · vérifiée le … », why the analysis was kept, and the way to ask for a new one. */
+export function analysisDatesHtml(rec) {
+  const day = (iso) => longDate(iso) || iso;
+  const dates = [
+    rec.fullAnalysisDate ? `Analyse complète du ${day(rec.fullAnalysisDate)}` : "",
+    rec.check ? `vérifiée le ${day(rec.check.date)}` : "",
+  ].filter(Boolean).join(" · ");
+  const why = rec.check ? `Alfred a gardé son analyse. ${[rec.check.reason, rec.check.note].filter(Boolean).join(" ")}` : "";
+  return `<div class="ctrl" data-analysis-dates="${escapeHtml(rec.ticker || "")}">
+      <p class="hint">${dates ? `<b>${escapeHtml(dates)}</b>` : ""}${why ? ` ${escapeHtml(why)}` : ""}</p>
+      <button class="btn" type="button" data-act="full-analysis" aria-pressed="false">${FULL_ANALYSIS_LABELS.ask}</button>
+    </div>`;
+}
+
+const FULL_ANALYSIS_LABELS = {
+  ask: "Demander une analyse complète",
+  asked: "✓ Analyse complète demandée au prochain lancement",
+};
+
+function paintFullAnalysisRequest(host, requested) {
+  const button = host.querySelector('[data-act="full-analysis"]');
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(requested));
+  button.textContent = requested ? FULL_ANALYSIS_LABELS.asked : FULL_ANALYSIS_LABELS.ask;
+}
+
+async function fillFullAnalysisRequest(host, rec) {
+  const saved = await readSavedMemory(lineChatScope(rec));
+  if (host.querySelector("[data-analysis-dates]")?.dataset.analysisDates !== (rec.ticker || "")) return;
+  paintFullAnalysisRequest(host, saved?.full_analysis_requested === true);
+}
+
+async function toggleFullAnalysisRequest(host, rec, button) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return;
+  button.disabled = true;
+  try {
+    const requested = button.getAttribute("aria-pressed") !== "true";
+    const result = await invoke("request_full_analysis_local", { runId: rec.runId, ticker: rec.ticker, requested });
+    paintFullAnalysisRequest(host, result?.requested === true);
+  } catch {
+    button.textContent = "Ta demande n'a pas pu être enregistrée, réessaie";
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /** The user's current note on the line, from the live memory. */
 export function userNoteHtml(saved) {
   if (!saved?.note) return '<p class="hint">Pas encore de note personnelle sur cette ligne.</p>';
@@ -179,6 +226,7 @@ export function renderLineDetail(host, rec, ctx) {
       <p class="q">${escapeHtml(rec.summary || "")}</p>
       <div class="act">${action ? `<p>${escapeHtml(action)}</p>` : "<p></p>"}${orderBtn}<button class="btn" type="button" data-act="discuss">En discuter</button></div>
     </div>
+    ${analysisDatesHtml(rec)}
     <div class="tabs" role="tablist">${TABS.map(([k, l]) => `<button class="tab" role="tab" type="button" data-tab="${k}" aria-selected="${activeTab === k}">${l}</button>`).join("")}</div>
     <div class="pane" role="tabpanel">${PANES[activeTab](rec)}</div>`;
 
@@ -189,13 +237,16 @@ export function renderLineDetail(host, rec, ctx) {
       renderLineDetail(host, rec, ctx);
       return;
     }
-    const act = event.target.closest("[data-act]")?.dataset.act;
+    const button = event.target.closest("[data-act]");
+    const act = button?.dataset.act;
     if (act === "back") ctx.onBack?.();
     else if (act === "order") ctx.onToggleOrder?.();
+    else if (act === "full-analysis") toggleFullAnalysisRequest(host, rec, button);
     else if (act === "discuss") openLineDiscussion(rec, { onSaved: () => fillUserNote(host, rec) });
     else if (act === "history") openDiscussionHistoryModal({ scopePrefix: `line:${ticker}`, title: `Discussions précédentes — ${ticker}` });
   };
 
+  fillFullAnalysisRequest(host, rec);
   if (activeTab === "hist") {
     renderDiscussionThreadsList(ticker, null, host.querySelector("[data-discussions]"), {
       getThreads: getDiscussionThreads,

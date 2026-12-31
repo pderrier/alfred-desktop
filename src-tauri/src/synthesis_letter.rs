@@ -244,6 +244,17 @@ fn conclusion(line: &Line, key: bool) -> String {
             }
         }
     }
+    // Card kept from an earlier full analysis (`services/stable_lines.rs`).
+    let analysed = text(line.rec.pointer("/analyse_complete/date"));
+    let check = &line.rec["verification"];
+    if !text(check.get("date")).is_empty() {
+        parts.push(format!(
+            "analyse complete du {analysed}, verifiee le {}: {} {}",
+            text(check.get("date")),
+            text(check.get("raison")),
+            cut_at_sentence(text(check.get("constat")), DETAIL_CHARS)
+        ).trim_end().to_string());
+    }
     let order = text(line.rec.get("action_recommandee"));
     if line.actionable() && !order.is_empty() {
         parts.push(format!("ordre: {}", cut_at_sentence(order, ORDER_CHARS)));

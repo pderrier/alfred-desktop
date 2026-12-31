@@ -340,6 +340,10 @@ pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) ->
         .get("prix_actuel")
         .and_then(|v| v.as_f64())
         .is_some_and(|p| p.is_finite() && p > 0.0);
+    // Shares unknown: the line's own value stands.
+    let Some(qty) = obj.get("quantite").and_then(|v| v.as_f64()) else {
+        return SpotSync::NoUsablePrice;
+    };
     let was_unconverted = obj.contains_key(UNCONVERTED_QUOTE_FIELD);
     let outcome = match market_quote_currency(market) {
         Some(POSITION_CURRENCY) => SpotSync::Applied,
@@ -356,7 +360,6 @@ pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) ->
         None => SpotSync::AppliedUnverified,
     };
     obj.remove(UNCONVERTED_QUOTE_FIELD);
-    let qty = obj.get("quantite").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let pru = obj
         .get("prix_revient")
         .and_then(|v| v.as_f64())
@@ -490,13 +493,23 @@ pub(crate) const FINARY_SNAPSHOT_PARALLEL_FIELDS: [&str; 7] = [
 /// projection changes what the snapshot says.
 /// 2 = EUR valuation of foreign listings, same-ISIN twins merged (1, implicit
 /// and unstamped = account visibility); 3 = EUR totals of the holdings
-/// accounts, unknown costs.
-pub(crate) const FINARY_PROJECTION_VERSION: u64 = 3;
+/// accounts, unknown costs; 4 = sold lines marked, unknown quantities null.
+pub(crate) const FINARY_PROJECTION_VERSION: u64 = 4;
 pub(crate) const FINARY_PROJECTION_VERSION_FIELD: &str = "projection_version";
 
-/// Optional position fields `normalize_finary_snapshot` keeps (present on
-/// foreign-currency lines only).
-const FINARY_POSITION_OPTIONAL_FIELDS: [&str; 3] = [
+/// Marks a position Finary still lists with a stated quantity of 0.
+pub(crate) const SOLD_LINE_FIELD: &str = "ligne_soldee";
+
+/// A line with no share left: kept in the portfolio (and in the line memory),
+/// never analysed nor counted. Only a stated 0 says so (`SOLD_LINE_FIELD`).
+pub(crate) fn is_sold_line(position: &Value) -> bool {
+    position.get(SOLD_LINE_FIELD).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Optional position fields `normalize_finary_snapshot` keeps (foreign
+/// quotes, sold lines).
+const FINARY_POSITION_OPTIONAL_FIELDS: [&str; 4] = [
+    SOLD_LINE_FIELD,
     crate::finary_valuation::QUOTE_CURRENCY_FIELD,
     crate::finary_valuation::QUOTE_PRICE_FIELD,
     UNCONVERTED_QUOTE_FIELD,
@@ -515,7 +528,7 @@ pub(crate) fn normalize_finary_snapshot(snapshot: &Value) -> Value {
                 "ticker": normalize_ticker(row.get("symbol").or_else(|| row.get("ticker"))),
                 "nom": row.get("name").cloned().or_else(|| row.get("nom").cloned()).unwrap_or(Value::Null),
                 "isin": row.get("isin").cloned().unwrap_or(Value::Null),
-                "quantite": to_number(row.get("quantity").or_else(|| row.get("quantite"))),
+                "quantite": known_number(row.get("quantity").or_else(|| row.get("quantite"))),
                 "prix_actuel": to_number(row.get("price").or_else(|| row.get("prix_actuel"))),
                 "valeur_actuelle": to_number(row.get("market_value").or_else(|| row.get("valeur_actuelle"))),
                 "prix_revient": known_number(row.get("cost_basis").or_else(|| row.get("prix_revient"))),
@@ -867,6 +880,7 @@ pub(crate) fn build_memory_for_prompt(entry: Option<&Value>, global_banned_urls:
         "news_themes": entry.get("news_themes").cloned().unwrap_or(json!([])),
         "trend": as_text(entry.get("trend")),
         "user_action": entry.get("user_action").cloned().unwrap_or(Value::Null),
+        "checks": entry.get("checks").cloned().unwrap_or(json!([])),
         // Bug B follow-up — propagate the zero-price repair flag so
         // `build_memory_section` can skip the "prix au signal" line entirely
         // when the persisted price history is all zeros.
@@ -904,6 +918,26 @@ pub(crate) fn read_rotation_seen_urls(store: &Value, ticker: &str) -> HashSet<St
     .collect()
 }
 
+fn banned_urls(list: Option<&Value>, max: usize) -> HashSet<String> {
+    as_string_list(list, max, 700).into_iter().filter_map(|value| value.as_str().map(normalize_url)).collect()
+}
+
+/// Every article of `news_row` but those of banned pages — the ones already
+/// read by an analysis included, unlike the row `hydrate_row_with_line_memory`
+/// gives the model.
+pub(crate) fn articles_not_banned(store: &Value, row: &Value, news_row: &Value) -> Vec<Value> {
+    let ticker = normalize_ticker(row.get("ticker"));
+    let resolved = row.get("resolved_symbol").and_then(|v| v.as_str());
+    let entry = crate::native_mcp_analysis::read_line_memory_entry(store, &ticker, resolved);
+    let mut banned = banned_urls(store.get("global_deep_news_banned_urls"), 2000);
+    banned.extend(banned_urls(entry.get("deep_news_banned_urls"), 200));
+    as_array(news_row.get("articles"))
+        .into_iter()
+        .filter(|a| !banned.contains(&normalize_url(&as_text(a.get("url").or_else(|| a.get("link"))))))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn hydrate_row_with_line_memory(store: &Value, row: &Value, news_row: &Value) -> (Value, Value, Value) {
     let ticker = normalize_ticker(row.get("ticker"));
     if ticker.is_empty() {
@@ -927,19 +961,9 @@ pub(crate) fn hydrate_row_with_line_memory(store: &Value, row: &Value, news_row:
     let entry_value = crate::native_mcp_analysis::read_line_memory_entry(store, &ticker, resolved);
     let entry = if entry_value.is_null() { None } else { Some(&entry_value) };
     let memory = build_memory_for_prompt(entry, store.get("global_deep_news_banned_urls"));
-    let global_banned = as_string_list(store.get("global_deep_news_banned_urls"), 2000, 700)
-        .into_iter()
-        .filter_map(|value| value.as_str().map(normalize_url))
-        .collect::<HashSet<_>>();
-    let mut banned = HashSet::new();
-    for value in as_string_list(memory.as_ref().and_then(|value| value.get("deep_news_banned_urls")), 200, 700) {
-        if let Some(url) = value.as_str() {
-            banned.insert(normalize_url(url));
-        }
-    }
-    for url in &global_banned {
-        banned.insert(url.clone());
-    }
+    let global_banned = banned_urls(store.get("global_deep_news_banned_urls"), 2000);
+    let mut banned = banned_urls(memory.as_ref().and_then(|value| value.get("deep_news_banned_urls")), 200);
+    banned.extend(global_banned.iter().cloned());
     let mut seen = HashSet::new();
     for value in as_string_list(memory.as_ref().and_then(|value| value.get("deep_news_seen_urls")), 400, 700) {
         if let Some(url) = value.as_str() {

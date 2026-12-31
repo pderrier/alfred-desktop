@@ -1,156 +1,200 @@
-//! Predicate that decides whether a previously-analysed position must be
-//! re-evaluated in `refresh_synthesis` mode (P0-58 — 2026-05-23).
+//! The one rule that decides whether a line already analysed is analysed in
+//! full again, whatever the run mode or the engine.
 //!
-//! Historically the only signal forcing re-analysis was the LLM-set
-//! `reanalyse_after` date on a prior recommendation. That signal misses three
-//! situations that should also invalidate the cached recommendation:
+//! A line keeps its card when nothing we can observe moved since its last FULL
+//! analysis: recent enough, not due, same price within
+//! [`MAX_PRICE_MOVE_PCT`], same quantity, same words and strategy from the
+//! user, no scheduled publication in between. Anything unknown means a full
+//! analysis. The facts come from the card's `analyse_complete` block, written
+//! by full analyses only: a light check never moves the reference.
 //!
-//! 1. **Cold ticker** — the position has never produced a signal history
-//!    (e.g. import just happened, or every prior run failed for this line).
-//! 2. **Price drift** — the price has moved ≥ 5 % (absolute) since the last
-//!    signal was recorded, which usually obsoletes the prior reasoning.
-//! 3. **Material fresh news** — news flagged `severity = "material"` was
-//!    published after the line memory was last touched.
+//! Keeping the card is conditional: `stable_lines::StableLineGate` (the only
+//! caller) still has the unseen news of the line read before it does.
 //!
-//! Priority order (first match wins): `reanalyse_after` → cold → drift → news.
-//!
-//! The function is **pure** (no I/O, no globals, no time source other than
-//! the supplied `today`). All callers thread their inputs through; this keeps
-//! the predicate trivially testable.
+//! Pure: no I/O, no clock.
 
+use chrono::{Duration, NaiveDate};
 use serde_json::Value;
 
-/// Absolute threshold (percent points) above which a price move since the
-/// last signal forces a fresh analysis.
-pub(crate) const PRICE_DRIFT_PCT_THRESHOLD: f64 = 5.0;
+use crate::native_mcp_analysis::LinePrice;
 
-/// Why a position must be re-analysed (or `None` to keep the cached reco).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ForceReanalyseReason {
-    /// Cached reco is still valid — skip re-analysis.
-    None,
-    /// The LLM-set `reanalyse_after` date is today or in the past.
-    ReanalyseAfterExpired,
-    /// No prior signal recorded — first analysis or every prior run failed.
-    SignalHistoryEmpty,
-    /// `|return_since_signal_pct| >= PRICE_DRIFT_PCT_THRESHOLD`.
-    PriceDriftSinceSignal,
-    /// News article tagged `severity == "material"` dated after the
-    /// line-memory `updated_at` timestamp.
-    MaterialNewsFresh,
+/// Card block describing its last full analysis.
+pub(crate) const FULL_ANALYSIS_FIELD: &str = "analyse_complete";
+
+/// Price move since the last full analysis from which it is redone (percent).
+pub(crate) const MAX_PRICE_MOVE_PCT: f64 = 3.0;
+
+/// Age from which a full analysis is redone (days).
+pub(crate) const MAX_AGE_DAYS: i64 = 15;
+
+/// Why a line is analysed in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FullReason {
+    /// The user asked for it (this line, or the whole run), or the line failed
+    /// and is being retried.
+    Requested,
+    /// No card, or a card whose full analysis is not documented.
+    NoFullAnalysis,
+    TooOld,
+    /// `reanalyse_after` reached, or never set.
+    Due,
+    PriceUnknown,
+    PriceMoved,
+    QuantityChanged,
+    /// The user's note, a saved discussion or the strategy changed.
+    UserContextChanged,
+    /// A publication the card was waiting for has taken place.
+    PublicationPassed,
+    /// An unseen article matters, or is doubtful.
+    NewsMatters,
+    /// The news could not be read, or the answer was unusable.
+    NewsUnchecked,
 }
 
-impl ForceReanalyseReason {
-    /// True for every variant except `None`.
-    pub(crate) fn is_force(&self) -> bool {
-        !matches!(self, ForceReanalyseReason::None)
-    }
-
-    /// Short tag for diagnostic logs / run-state metadata.
-    pub(crate) fn as_tag(&self) -> &'static str {
+impl FullReason {
+    /// Short tag for the logs.
+    pub(crate) fn as_tag(self) -> &'static str {
         match self {
-            ForceReanalyseReason::None => "none",
-            ForceReanalyseReason::ReanalyseAfterExpired => "reanalyse_after_expired",
-            ForceReanalyseReason::SignalHistoryEmpty => "signal_history_empty",
-            ForceReanalyseReason::PriceDriftSinceSignal => "price_drift_since_signal",
-            ForceReanalyseReason::MaterialNewsFresh => "material_news_fresh",
+            Self::Requested => "requested",
+            Self::NoFullAnalysis => "no_full_analysis",
+            Self::TooOld => "too_old",
+            Self::Due => "due",
+            Self::PriceUnknown => "price_unknown",
+            Self::PriceMoved => "price_moved",
+            Self::QuantityChanged => "quantity_changed",
+            Self::UserContextChanged => "user_context_changed",
+            Self::PublicationPassed => "publication_passed",
+            Self::NewsMatters => "news_matters",
+            Self::NewsUnchecked => "news_unchecked",
         }
     }
 }
 
-/// Decide whether the cached recommendation `rec` must be re-evaluated today.
-///
-/// All inputs are optional / defensive — a missing field never panics, it
-/// simply causes that branch to be skipped. `today` is expected as an
-/// ISO-8601 prefix (`YYYY-MM-DD`); callers should pass `now_iso_string()`
-/// truncated to 10 chars.
-///
-/// Priority (first match returned):
-///   1. `rec.reanalyse_after` non-empty AND ≤ `today`     → `ReanalyseAfterExpired`
-///   2. `line_memory.signal_history` missing or empty     → `SignalHistoryEmpty`
-///   3. `|line_memory.price_tracking.return_since_signal_pct| >= 5.0`
-///                                                        → `PriceDriftSinceSignal`
-///   4. Any `news_row.articles[]` with `severity == "material"` and
-///      `date > line_memory.updated_at`                   → `MaterialNewsFresh`
-///   5. otherwise                                         → `None`
-pub(crate) fn should_force_reanalyse(
-    rec: &Value,
-    _market_row: Option<&Value>,
-    line_memory: Option<&Value>,
-    news_row: Option<&Value>,
-    today: &str,
-) -> ForceReanalyseReason {
-    // 1. reanalyse_after expired (existing v0.3.x behaviour).
-    if let Some(date) = rec.get("reanalyse_after").and_then(|v| v.as_str()) {
-        let date = date.trim();
-        if !date.is_empty() && date <= today {
-            return ForceReanalyseReason::ReanalyseAfterExpired;
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Decision {
+    /// The card may be kept, provided its unseen news say nothing new.
+    Keep { price_change_pct: f64 },
+    Full(FullReason),
+}
 
-    // 2. Cold ticker — no usable signal history.
-    let history_len = line_memory
-        .and_then(|m| m.get("signal_history"))
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    if history_len == 0 {
-        return ForceReanalyseReason::SignalHistoryEmpty;
-    }
+/// The line as this run sees it.
+pub(crate) struct LineToday<'a> {
+    pub requested: bool,
+    pub price: Option<&'a LinePrice>,
+    pub quantity: Option<f64>,
+    /// Fingerprint of the strategy and of the user's words on the line.
+    pub user_context: &'a str,
+    pub date: NaiveDate,
+}
 
-    // 3. Price drift above threshold (absolute value).
-    if let Some(ret) = line_memory
-        .and_then(|m| m.get("price_tracking"))
-        .and_then(|pt| pt.get("return_since_signal_pct"))
-        .and_then(|v| v.as_f64())
-    {
-        if ret.abs() >= PRICE_DRIFT_PCT_THRESHOLD {
-            return ForceReanalyseReason::PriceDriftSinceSignal;
-        }
-    }
+/// `YYYY-MM-DD…` → date.
+pub(crate) fn iso_day(raw: Option<&Value>) -> Option<NaiveDate> {
+    let day = raw?.as_str()?.trim().get(..10)?;
+    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+}
 
-    // 4. Material news fresher than the line memory.
-    let memory_updated_at = line_memory
-        .and_then(|m| m.get("updated_at"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if let Some(articles) = news_row
-        .and_then(|n| n.get("articles"))
-        .and_then(|v| v.as_array())
-    {
-        let has_material = articles.iter().any(|article| {
-            let severity = article
-                .get("severity")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if !severity.eq_ignore_ascii_case("material") {
-                return false;
+/// Whether `card` still stands for `line`, or why it must be redone.
+pub(crate) fn should_force_reanalyse(card: Option<&Value>, line: &LineToday) -> Decision {
+    use FullReason::*;
+    if line.requested {
+        return Decision::Full(Requested);
+    }
+    let Some((card, full)) = card.and_then(|c| Some((c, c.get(FULL_ANALYSIS_FIELD)?))) else {
+        return Decision::Full(NoFullAnalysis);
+    };
+    let Some(analysed) = iso_day(full.get("date")) else {
+        return Decision::Full(NoFullAnalysis);
+    };
+    if !(0..MAX_AGE_DAYS).contains(&(line.date - analysed).num_days()) {
+        return Decision::Full(TooOld);
+    }
+    if !iso_day(card.get("reanalyse_after")).is_some_and(|due| due > line.date) {
+        return Decision::Full(Due);
+    }
+    let reference = full.get("prix").and_then(Value::as_f64).filter(|p| p.is_finite() && *p > 0.0);
+    let currency = full.get("devise").and_then(Value::as_str).filter(|c| !c.is_empty());
+    let today = line.price.filter(|p| !p.stale && p.price > 0.0 && p.currency.is_some() && p.currency.as_deref() == currency);
+    let (Some(reference), Some(today)) = (reference, today) else {
+        return Decision::Full(PriceUnknown);
+    };
+    let price_change_pct = (today.price / reference - 1.0) * 100.0;
+    if price_change_pct.abs() >= MAX_PRICE_MOVE_PCT {
+        return Decision::Full(PriceMoved);
+    }
+    match (full.get("quantite").and_then(Value::as_f64), line.quantity) {
+        (Some(before), Some(now)) if (before - now).abs() < 1e-6 => {}
+        _ => return Decision::Full(QuantityChanged),
+    }
+    if line.user_context.is_empty() || full.get("contexte").and_then(Value::as_str) != Some(line.user_context) {
+        return Decision::Full(UserContextChanged);
+    }
+    if publication_passed(card, analysed, line.date) {
+        return Decision::Full(PublicationPassed);
+    }
+    Decision::Keep { price_change_pct }
+}
+
+const MONTHS: [(&str, u32); 12] = [
+    ("janv", 1), ("fevr", 2), ("mars", 3), ("avr", 4), ("mai", 5), ("juin", 6),
+    ("juil", 7), ("aout", 8), ("sept", 9), ("oct", 10), ("nov", 11), ("dec", 12),
+];
+
+/// Whether an event the card was waiting for (`catalyseurs`,
+/// `reanalyse_reason`) may have taken place from the day of the analysis to
+/// `today`.
+fn publication_passed(card: &Value, analysed: NaiveDate, today: NaiveDate) -> bool {
+    if today <= analysed {
+        return false;
+    }
+    let expected = card.get("catalyseurs").and_then(Value::as_array).into_iter().flatten();
+    expected
+        .chain(card.get("reanalyse_reason"))
+        .flat_map(|v| event_dates(&v.as_str().map_or_else(|| v.to_string(), str::to_string), analysed))
+        .any(|(first, last)| first <= today && last >= analysed)
+}
+
+/// Dates written in `text`, as periods: a day (« 27 mai 2026 », « 27 mai »,
+/// ISO, `27/05/2026`) or a whole month (« mai 2026 »). A day without a year is
+/// the first one from the analysis on.
+fn event_dates(text: &str, analysed: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+    use chrono::Datelike;
+    static DATES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = DATES.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?P<iso>\d{4}-\d{2}-\d{2})",
+            r"|(?P<d>\d{1,2})/(?P<m>\d{1,2})/(?P<y>\d{4})",
+            r"|(?:(?P<day>\d{1,2})(?:er)?\s+)?\b(?P<month>janv(?:ier)?|fevr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|aout|sept(?:embre)?|oct(?:obre)?|nov(?:embre)?|dec(?:embre)?)\b\.?(?:\s+(?P<year>\d{4}))?",
+        ))
+        .expect("event date regex")
+    });
+    let folded = text.to_lowercase().replace(['é', 'è'], "e").replace('û', "u");
+    let number = |c: &regex::Captures, name: &str| c.name(name).and_then(|m| m.as_str().parse::<u32>().ok());
+    let one = |day: Option<NaiveDate>| day.map(|d| (d, d));
+    re.captures_iter(&folded)
+        .filter_map(|c| {
+            if let Some(iso) = c.name("iso") {
+                return one(NaiveDate::parse_from_str(iso.as_str(), "%Y-%m-%d").ok());
             }
-            let date = article
-                .get("date")
-                .or_else(|| article.get("published_at"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            // Defensive: with no memory timestamp, treat any material article
-            // as fresh. With no article date, do NOT trigger — we can't prove
-            // it is newer than what the LLM already saw.
-            if date.is_empty() {
-                false
-            } else if memory_updated_at.is_empty() {
-                true
-            } else {
-                date > memory_updated_at
+            if let (Some(d), Some(m), Some(y)) = (number(&c, "d"), number(&c, "m"), number(&c, "y")) {
+                return one(NaiveDate::from_ymd_opt(y as i32, m, d));
             }
-        });
-        if has_material {
-            return ForceReanalyseReason::MaterialNewsFresh;
-        }
-    }
-
-    ForceReanalyseReason::None
+            let name = c.name("month")?.as_str();
+            let month = MONTHS.iter().find(|(m, _)| name.starts_with(m))?.1;
+            match (number(&c, "day"), number(&c, "year")) {
+                (Some(day), Some(year)) => one(NaiveDate::from_ymd_opt(year as i32, month, day)),
+                (Some(day), None) => {
+                    let this_year = NaiveDate::from_ymd_opt(analysed.year(), month, day)?;
+                    one(if this_year < analysed { NaiveDate::from_ymd_opt(analysed.year() + 1, month, day) } else { Some(this_year) })
+                }
+                (None, Some(year)) => {
+                    let first = NaiveDate::from_ymd_opt(year as i32, month, 1)?;
+                    let next = if month == 12 { NaiveDate::from_ymd_opt(year as i32 + 1, 1, 1) } else { NaiveDate::from_ymd_opt(year as i32, month + 1, 1) }?;
+                    Some((first, next - Duration::days(1)))
+                }
+                (None, None) => None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -158,192 +202,130 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Build a line-memory entry shaped like the real V2 store.
-    fn line_memory(
-        signal_history: Value,
-        return_pct: Option<f64>,
-        updated_at: &str,
-    ) -> Value {
-        let mut pt = serde_json::Map::new();
-        if let Some(p) = return_pct {
-            pt.insert("return_since_signal_pct".into(), json!(p));
-        }
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    fn card() -> Value {
         json!({
-            "schema_version": 2,
-            "signal_history": signal_history,
-            "price_tracking": Value::Object(pt),
-            "updated_at": updated_at,
+            "line_id": "position:AAA",
+            "reanalyse_after": "2026-06-30",
+            "catalyseurs": ["Résultats semestriels le 28 juillet 2026"],
+            "analyse_complete": {
+                "date": "2026-06-01", "run_id": "r1", "prix": 100.0, "devise": "EUR",
+                "quantite": 10.0, "contexte": "ctx", "articles_vus": [],
+            },
         })
     }
 
-    /// Build a non-cold history (one prior signal).
-    fn warm_history() -> Value {
-        json!([{ "date": "2026-05-10", "signal": "CONSERVER" }])
+    fn price(value: f64) -> LinePrice {
+        LinePrice { price: value, stale: false, currency: Some("EUR".into()) }
+    }
+
+    fn decide(card: &Value, edit: impl Fn(&mut LineToday)) -> Decision {
+        let price = price(101.0);
+        let mut line = LineToday {
+            requested: false, price: Some(&price), quantity: Some(10.0), user_context: "ctx", date: day("2026-06-05"),
+        };
+        edit(&mut line);
+        should_force_reanalyse(Some(card), &line)
+    }
+
+    fn reason(card: &Value, edit: impl Fn(&mut LineToday)) -> Option<FullReason> {
+        match decide(card, edit) {
+            Decision::Full(reason) => Some(reason),
+            Decision::Keep { .. } => None,
+        }
     }
 
     #[test]
-    fn force_reanalyse_returns_none_when_all_signals_quiet() {
-        // reanalyse_after in the future, warm history, 1% drift, no news.
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-06-10" });
-        let mem = line_memory(warm_history(), Some(1.0), "2026-05-22T10:00:00Z");
-        let news = json!({ "articles": [] });
-        let reason =
-            should_force_reanalyse(&rec, None, Some(&mem), Some(&news), "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::None);
-        assert!(!reason.is_force());
+    fn a_line_that_did_not_move_keeps_its_card() {
+        let Decision::Keep { price_change_pct } = decide(&card(), |_| {}) else { panic!("kept") };
+        assert!((price_change_pct - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn force_reanalyse_returns_expired_when_date_passed() {
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-05-22" });
-        let mem = line_memory(warm_history(), Some(1.0), "2026-05-22T10:00:00Z");
-        let reason = should_force_reanalyse(&rec, None, Some(&mem), None, "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::ReanalyseAfterExpired);
-        assert!(reason.is_force());
+    fn each_observable_change_means_a_full_analysis() {
+        use FullReason::*;
+        let c = card();
+        assert_eq!(reason(&c, |l| l.requested = true), Some(Requested));
+        assert_eq!(reason(&c, |l| l.date = day("2026-06-15")), None, "14 days");
+        assert_eq!(reason(&c, |l| l.date = day("2026-06-16")), Some(TooOld), "15 days");
+        assert_eq!(reason(&c, |l| l.date = day("2026-05-31")), Some(TooOld), "analysed in the future");
+        assert_eq!(reason(&c, |l| l.quantity = Some(11.0)), Some(QuantityChanged));
+        assert_eq!(reason(&c, |l| l.user_context = "other"), Some(UserContextChanged));
+        let mut due = card();
+        due["reanalyse_after"] = json!("2026-06-05");
+        assert_eq!(reason(&due, |_| {}), Some(Due));
     }
 
     #[test]
-    fn force_reanalyse_returns_signal_history_empty_when_cold() {
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-06-10" });
-        // Empty array — explicitly cold.
-        let mem = line_memory(json!([]), Some(1.0), "2026-05-22T10:00:00Z");
-        let reason = should_force_reanalyse(&rec, None, Some(&mem), None, "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::SignalHistoryEmpty);
+    fn the_price_is_compared_with_the_last_full_analysis_from_three_percent() {
+        for (value, kept) in [(102.9, true), (103.0, false), (97.1, true), (96.9, false)] {
+            let p = price(value);
+            let line = LineToday {
+                requested: false, price: Some(&p), quantity: Some(10.0), user_context: "ctx", date: day("2026-06-05"),
+            };
+            let decision = should_force_reanalyse(Some(&card()), &line);
+            assert_eq!(matches!(decision, Decision::Keep { .. }), kept, "{value}: {decision:?}");
+        }
     }
 
     #[test]
-    fn force_reanalyse_returns_price_drift_when_above_threshold() {
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-06-10" });
-        let mem = line_memory(warm_history(), Some(6.0), "2026-05-22T10:00:00Z");
-        let reason = should_force_reanalyse(&rec, None, Some(&mem), None, "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::PriceDriftSinceSignal);
-
-        // Symmetric: negative drift also triggers.
-        let mem_neg = line_memory(warm_history(), Some(-5.0), "2026-05-22T10:00:00Z");
-        let reason_neg =
-            should_force_reanalyse(&rec, None, Some(&mem_neg), None, "2026-05-23");
-        assert_eq!(reason_neg, ForceReanalyseReason::PriceDriftSinceSignal);
-
-        // Just below threshold stays None.
-        let mem_under = line_memory(warm_history(), Some(4.9), "2026-05-22T10:00:00Z");
-        let reason_under =
-            should_force_reanalyse(&rec, None, Some(&mem_under), None, "2026-05-23");
-        assert_eq!(reason_under, ForceReanalyseReason::None);
+    fn anything_unknown_means_a_full_analysis() {
+        use FullReason::*;
+        let without = |key: &str| {
+            let mut c = card();
+            c["analyse_complete"].as_object_mut().unwrap().remove(key);
+            reason(&c, |_| {})
+        };
+        assert_eq!(without("date"), Some(NoFullAnalysis));
+        assert_eq!(without("prix"), Some(PriceUnknown));
+        assert_eq!(without("devise"), Some(PriceUnknown));
+        assert_eq!(without("quantite"), Some(QuantityChanged));
+        assert_eq!(without("contexte"), Some(UserContextChanged));
+        let mut c = card();
+        c.as_object_mut().unwrap().remove("reanalyse_after");
+        assert_eq!(reason(&c, |_| {}), Some(Due));
+        assert_eq!(reason(&json!({ "reanalyse_after": "2026-06-30" }), |_| {}), Some(NoFullAnalysis));
+        assert_eq!(reason(&card(), |l| l.price = None), Some(PriceUnknown));
+        assert_eq!(reason(&card(), |l| l.quantity = None), Some(QuantityChanged));
+        for bad in [
+            LinePrice { price: 100.0, stale: true, currency: Some("EUR".into()) },
+            LinePrice { price: 100.0, stale: false, currency: Some("USD".into()) },
+            LinePrice { price: 100.0, stale: false, currency: None },
+        ] {
+            let line = LineToday {
+                requested: false, price: Some(&bad), quantity: Some(10.0), user_context: "ctx", date: day("2026-06-05"),
+            };
+            assert_eq!(should_force_reanalyse(Some(&card()), &line), Decision::Full(PriceUnknown), "{bad:?}");
+        }
+        let line = LineToday { requested: false, price: None, quantity: None, user_context: "", date: day("2026-06-05") };
+        assert_eq!(should_force_reanalyse(None, &line), Decision::Full(NoFullAnalysis));
     }
 
     #[test]
-    fn force_reanalyse_returns_material_news_when_fresh() {
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-06-10" });
-        let mem = line_memory(warm_history(), Some(1.0), "2026-05-20T10:00:00Z");
-        let news = json!({
-            "articles": [
-                { "title": "minor",    "severity": "low",      "date": "2026-05-22" },
-                { "title": "headline", "severity": "material", "date": "2026-05-22" },
-            ]
-        });
-        let reason =
-            should_force_reanalyse(&rec, None, Some(&mem), Some(&news), "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::MaterialNewsFresh);
-
-        // Older material news must NOT trigger.
-        let stale_news = json!({
-            "articles": [
-                { "title": "old", "severity": "material", "date": "2026-05-19" },
-            ]
-        });
-        let reason_stale =
-            should_force_reanalyse(&rec, None, Some(&mem), Some(&stale_news), "2026-05-23");
-        assert_eq!(reason_stale, ForceReanalyseReason::None);
-
-        // Article missing a date does NOT trigger — defensive.
-        let undated = json!({
-            "articles": [
-                { "title": "no date", "severity": "material" },
-            ]
-        });
-        let reason_undated =
-            should_force_reanalyse(&rec, None, Some(&mem), Some(&undated), "2026-05-23");
-        assert_eq!(reason_undated, ForceReanalyseReason::None);
-    }
-
-    #[test]
-    fn force_reanalyse_priority_order_date_wins() {
-        // All four triggers active. Date must win (priority 1).
-        let rec = json!({ "ticker": "AAPL", "reanalyse_after": "2026-05-22" });
-        let mem = line_memory(json!([]), Some(10.0), "2026-05-20T10:00:00Z");
-        let news = json!({
-            "articles": [
-                { "severity": "material", "date": "2026-05-22" },
-            ]
-        });
-        let reason =
-            should_force_reanalyse(&rec, None, Some(&mem), Some(&news), "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::ReanalyseAfterExpired);
-
-        // Drop the date — cold (priority 2) wins over drift + news.
-        let rec_no_date = json!({ "ticker": "AAPL" });
-        let reason_cold = should_force_reanalyse(
-            &rec_no_date,
-            None,
-            Some(&mem),
-            Some(&news),
-            "2026-05-23",
-        );
-        assert_eq!(reason_cold, ForceReanalyseReason::SignalHistoryEmpty);
-
-        // Drop cold — drift (priority 3) wins over news.
-        let mem_warm = line_memory(warm_history(), Some(10.0), "2026-05-20T10:00:00Z");
-        let reason_drift = should_force_reanalyse(
-            &rec_no_date,
-            None,
-            Some(&mem_warm),
-            Some(&news),
-            "2026-05-23",
-        );
-        assert_eq!(reason_drift, ForceReanalyseReason::PriceDriftSinceSignal);
-    }
-
-    #[test]
-    fn force_reanalyse_handles_missing_inputs_gracefully() {
-        // Missing market_row, missing line_memory, missing news_row.
-        // Empty/missing signal_history collapses to cold (priority 2).
-        let rec = json!({ "ticker": "AAPL" });
-        let reason = should_force_reanalyse(&rec, None, None, None, "2026-05-23");
-        assert_eq!(reason, ForceReanalyseReason::SignalHistoryEmpty);
-
-        // Same rec but with empty `reanalyse_after` — still falls through to cold.
-        let rec_empty_date = json!({ "ticker": "AAPL", "reanalyse_after": "" });
-        let reason_empty =
-            should_force_reanalyse(&rec_empty_date, None, None, None, "2026-05-23");
-        assert_eq!(reason_empty, ForceReanalyseReason::SignalHistoryEmpty);
-
-        // Future date wins over the missing memory.
-        let rec_future = json!({ "ticker": "AAPL", "reanalyse_after": "2026-06-10" });
-        let reason_future =
-            should_force_reanalyse(&rec_future, None, None, None, "2026-05-23");
-        // No memory -> cold (priority 2) beats absent priority-1 trigger.
-        assert_eq!(reason_future, ForceReanalyseReason::SignalHistoryEmpty);
-    }
-
-    #[test]
-    fn as_tag_covers_every_variant() {
-        // Pin the tag set: any future variant must update the match arm.
-        assert_eq!(ForceReanalyseReason::None.as_tag(), "none");
-        assert_eq!(
-            ForceReanalyseReason::ReanalyseAfterExpired.as_tag(),
-            "reanalyse_after_expired"
-        );
-        assert_eq!(
-            ForceReanalyseReason::SignalHistoryEmpty.as_tag(),
-            "signal_history_empty"
-        );
-        assert_eq!(
-            ForceReanalyseReason::PriceDriftSinceSignal.as_tag(),
-            "price_drift_since_signal"
-        );
-        assert_eq!(
-            ForceReanalyseReason::MaterialNewsFresh.as_tag(),
-            "material_news_fresh"
-        );
+    fn a_publication_expected_since_the_analysis_means_a_full_analysis() {
+        let with = |text: &str| {
+            let mut c = card();
+            c["catalyseurs"] = json!([text]);
+            reason(&c, |_| {}) == Some(FullReason::PublicationPassed)
+        };
+        for passed in [
+            "Résultats le 3 juin 2026", "Assemblée générale du 4 juin", "Publication 2026-06-05",
+            "Point d'activité le 02/06/2026", "Décision attendue en juin 2026", "Le 1er juin 2026",
+        ] {
+            assert!(with(passed), "{passed}");
+        }
+        for not_passed in [
+            "Résultats le 28 juillet 2026", "Résultats du 12 mai 2026 solides", "AG le 12 mai",
+            "Déploiement en août 2026", "Commandes au second semestre", "Marge en hausse de 3 points", "Une décision 2026 du régulateur",
+        ] {
+            assert!(!with(not_passed), "{not_passed}");
+        }
+        let mut c = card();
+        c["reanalyse_reason"] = json!("Après les ventes du 4 juin 2026");
+        assert_eq!(reason(&c, |_| {}), Some(FullReason::PublicationPassed));
+        assert_eq!(reason(&c, |l| l.date = day("2026-06-01")), None, "same day as the analysis");
     }
 }

@@ -58,6 +58,7 @@ wizardCsvFileInput?.addEventListener("change", async () => {
 });
 const agentGuidelinesInputNode = document.getElementById("agent-guidelines-input");
 const wizardAnalysisModeNode = document.getElementById("wizard-analysis-mode");
+const wizardForceFullNode = document.getElementById("wizard-force-full");
 const wizardAnalysisModeHelpNode = document.getElementById("wizard-analysis-mode-help");
 const wizardAccountSelect = document.getElementById("wizard-account-select");
 const wizardNewAccountName = document.getElementById("wizard-new-account-name");
@@ -74,9 +75,9 @@ wizardAccountSelect?.addEventListener("change", () => {
 // ── Analysis mode help ───────────────────────────────────────────
 
 const ANALYSIS_MODE_HELP = {
-  full_run: "Collect fresh data, analyze every position, and generate a full synthesis. Most thorough but uses the most tokens.",
-  refresh_synthesis: "Re-collect market data and news, reuse existing recommendations (except expired ones), and regenerate the synthesis. Fast and cheap.",
-  retry_failed: "Re-analyze only failed/aborted lines from the last run, merge with existing recommendations, then regenerate the synthesis."
+  full_run: "Données et nouvelles à jour pour chaque ligne, analyse de celles qui ont bougé, puis synthèse.",
+  refresh_synthesis: "La même analyse, avec la watchlist de la dernière fois : Alfred ne te propose pas de nouveaux titres.",
+  retry_failed: "Analyse seulement les lignes en échec de la dernière fois, garde les autres, puis refait la synthèse."
 };
 
 // ── Public API ───────────────────────────────────────────────────
@@ -192,8 +193,8 @@ export function initWizard(deps) {
       if (opt.value === "retry_failed") {
         opt.disabled = !hasFailedLines;
         opt.textContent = hasFailedLines
-          ? `Retry failed lines + synthesis (${Object.values(lineStatus).filter((v) => { const s = typeof v === "object" ? (v?.status || "") : String(v || ""); return s === "failed" || s === "aborted" || s === "error"; }).length} failed)`
-          : "Retry failed lines (no failures)";
+          ? `Reprendre les lignes en échec (${Object.values(lineStatus).filter((v) => { const s = typeof v === "object" ? (v?.status || "") : String(v || ""); return s === "failed" || s === "aborted" || s === "error"; }).length})`
+          : "Reprendre les lignes en échec (aucune)";
       }
       if (opt.value === "refresh_synthesis") {
         opt.disabled = !hasAnyRun;
@@ -558,7 +559,8 @@ ${insight}` : insight;
         csvText: wizardCsvTextNode?.value || "",
         csvExportPath: wizardCsvPathNode?.value || "",
         agentGuidelines: mergedGuidelines,
-        runMode: analysisMode
+        runMode: analysisMode,
+        forceFullAnalysis: wizardForceFullNode?.checked === true
       });
       // P0-77b — when the confirm modal produced a corrected snapshot,
       // attach it as `uploaded_snapshot` so the backend uses our already

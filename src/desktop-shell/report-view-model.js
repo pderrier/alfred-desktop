@@ -241,6 +241,12 @@ function normalizeRecommendation(rec, index, latestRun) {
     type,
     reanalyseAfter: asText(rec?.reanalyse_after),
     reanalyseReason: asText(rec?.reanalyse_reason),
+    // When the line was last analysed in full, and the light check that kept
+    // its card since (services/stable_lines.rs).
+    fullAnalysisDate: asText(rec?.analyse_complete?.date),
+    check: rec?.verification?.date
+      ? { date: asText(rec.verification.date), reason: asText(rec.verification.raison), note: asText(rec.verification.constat) }
+      : null,
     keywords: normalizeKeywords(rec?.badges_keywords),
     targetWeightPct,
     currentWeightPct,
@@ -321,6 +327,8 @@ function buildCollectedOnlyRecommendations(latestRun, existingRecommendations = 
   );
   return positions
     .filter((row) => {
+      // Finary states 0 share: not analysed, so nothing to show or to wait for.
+      if (row?.ligne_soldee === true) return false;
       const ticker = asText(row?.ticker).toUpperCase();
       const type = asText(row?.type, "position");
       const lineId = asText(row?.line_id, `${type}:${ticker}`);
@@ -874,7 +882,8 @@ export function buildRunAnalysisOptions({
   csvText = "",
   csvExportPath = "",
   agentGuidelines = "",
-  runMode = "full_run"
+  runMode = "full_run",
+  forceFullAnalysis = false
 } = {}) {
   const normalizedSource = asText(source).toLowerCase();
   const guidance = asText(agentGuidelines);
@@ -886,7 +895,8 @@ export function buildRunAnalysisOptions({
       account: accountName,
       force_finary_refresh: true,
       agent_guidelines: guidance || null,
-      run_mode: mode
+      run_mode: mode,
+      force_full_analysis: forceFullAnalysis === true
     };
   }
   if (normalizedSource === "finary_cached") {
@@ -895,7 +905,8 @@ export function buildRunAnalysisOptions({
       account: accountName,
       run_on_latest_finary_snapshot: true,
       agent_guidelines: guidance || null,
-      run_mode: mode
+      run_mode: mode,
+      force_full_analysis: forceFullAnalysis === true
     };
   }
   if (normalizedSource !== "csv") {
@@ -909,6 +920,7 @@ export function buildRunAnalysisOptions({
       account: accountName,
       agent_guidelines: guidance || null,
       run_mode: mode,
+      force_full_analysis: forceFullAnalysis === true,
       csv_upload: {
         csv_text: trimmedCsv
       }
@@ -922,6 +934,7 @@ export function buildRunAnalysisOptions({
       account: accountName,
       agent_guidelines: guidance || null,
       run_mode: mode,
+      force_full_analysis: forceFullAnalysis === true,
       latest_export: exportPath
     };
   }

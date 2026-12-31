@@ -22,6 +22,7 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
     };
 
     let mut lines_analyzed = 0u32;
+    let mut lines_checked = 0u32;
     let mut validation_passes = 0u32;
     let mut validation_failures = 0u32;
     let mut web_searches = 0u32;
@@ -73,6 +74,7 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
                     .to_string();
                 *signals.entry(signal).or_insert(0) += 1;
             }
+            LINE_CHECKED_EVENT => lines_checked += 1,
             "line_progress" => {
                 if status == "repairing" {
                     validation_failures += 1;
@@ -104,6 +106,7 @@ pub fn aggregate_from_progress_file(data_dir: &str, run_id: &str) -> Value {
 
     json!({
         "lines_analyzed": lines_analyzed,
+        "lines_checked": lines_checked,
         "tickers_done": tickers_done,
         "validation": {
             "passes": validation_passes,
@@ -144,6 +147,13 @@ pub const LLM_RETRY_EVENT: &str = "llm_retry";
 /// Pseudo-ticker of the synthesis call in telemetry events.
 pub const SYNTHESIS_LINE: &str = "__synthesis__";
 
+/// Pseudo-ticker of the turns that read the news of the lines whose card may
+/// be kept (`services/stable_lines.rs`).
+pub const NEWS_CHECK_LINE: &str = "__news_check__";
+
+/// Progress-event type of a line whose card was kept after a light check.
+pub const LINE_CHECKED_EVENT: &str = "line_checked";
+
 /// Progress-event type recording how the synthesis ended (see
 /// [`append_synthesis_outcome`]).
 pub const SYNTHESIS_OUTCOME_EVENT: &str = "synthesis_outcome";
@@ -162,7 +172,7 @@ pub const LINE_VALIDATION_PROGRESS: &str = "validating recommendation\u{2026}";
 /// `codex` = cumulative per app-server thread (`stream`; max per stream,
 /// summed across streams), `narration` = run-narration toasts (separate
 /// bucket). `line` is the ticker a native call analysed, or
-/// `SYNTHESIS_LINE`; `auth_kind` / `model` record the engine that served it.
+/// `SYNTHESIS_LINE` / `NEWS_CHECK_LINE`; `auth_kind` / `model` record the engine that served it.
 pub fn telemetry_progress_event(label: &str, mode: &str, line: Option<&str>) -> Value {
     let mut event = if let Some(t) = crate::llm_backend::TokenTelemetry::parse(label) {
         json!({
@@ -228,6 +238,15 @@ pub struct SynthesisOutcome<'a> {
     pub detail: &'a str,
     pub attempts: u32,
     pub started: std::time::Instant,
+}
+
+/// Record a line whose card was kept (`web`: its news were looked up online).
+pub fn append_line_checked(data_dir: &std::path::Path, run_id: &str, ticker: &str, web: bool) {
+    write_telemetry_event(
+        data_dir,
+        run_id,
+        &json!({ "type": LINE_CHECKED_EVENT, "ticker": ticker, "web": web, "at": crate::helpers::now_iso_string() }),
+    );
 }
 
 /// Record the synthesis outcome (read back into `synthesis_llm`).
@@ -731,7 +750,7 @@ impl LineTimeline {
 /// line's `duration_ms` (data served → validated), `analyses` and
 /// `validations` (validate_recommendation attempts).
 fn per_line_summary(calls: &CallTally, batches: &BatchTally, timeline: &LineTimeline) -> Value {
-    let mut lines: BTreeSet<&str> = calls.by_line.keys().map(String::as_str).filter(|l| *l != SYNTHESIS_LINE).collect();
+    let mut lines: BTreeSet<&str> = calls.by_line.keys().map(String::as_str).filter(|l| ![SYNTHESIS_LINE, NEWS_CHECK_LINE].contains(l)).collect();
     lines.extend(batches.by_thread.values().flat_map(|b| b.lines.iter().map(String::as_str)));
     lines.extend(timeline.by_line.keys().map(String::as_str));
     let map: serde_json::Map<String, Value> = lines

@@ -18,6 +18,9 @@ pub(crate) struct CollectionResult {
     pub(crate) hydrated_row: Value,
     pub(crate) market_row: Value,
     pub(crate) news_row: Value,
+    /// Every article collected, banned pages excepted (`news_row` also leaves
+    /// out those an analysis already read).
+    pub(crate) articles: Vec<Value>,
     pub(crate) issues: Vec<Value>,
     pub(crate) quality: Value,
     pub(crate) hydration_diag: Value,
@@ -131,7 +134,7 @@ fn process_collection_task(config: &CollectionWorkerConfig, task: CollectionTask
     } else {
         Some(resolved_symbol.as_str())
     };
-    let (mut market_row, news_row, issues) = if ticker.is_empty() {
+    let (mut market_row, mut news_row, issues) = if ticker.is_empty() {
         (Value::Object(Default::default()), json!({ "articles": [], "sources": [] }), Vec::new())
     } else {
         fetch_ticker_enrichment(
@@ -142,6 +145,7 @@ fn process_collection_task(config: &CollectionWorkerConfig, task: CollectionTask
             config.request_fn,
         )
     };
+    crate::model_text::strip_zero_width(&mut news_row);
     apply_pru_fallback_to_market_row(&mut market_row, &task.row);
     let (hydrated_row, filtered_news_row, hydration_diag) =
         hydrate_row_with_line_memory(&config.line_memory_store, &task.row, &news_row);
@@ -188,6 +192,7 @@ fn process_collection_task(config: &CollectionWorkerConfig, task: CollectionTask
         hydrated_row,
         market_row,
         news_row: filtered_news_row,
+        articles: crate::native_collection_helpers::articles_not_banned(&config.line_memory_store, &task.row, &news_row),
         issues,
         quality,
         hydration_diag,

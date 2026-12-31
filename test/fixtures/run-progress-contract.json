@@ -2,12 +2,12 @@
   "_comment": "Wire contract of alfred://run-progress (and the status poll's `progress`). Rust: run_progress.rs `run_progress_wire_shape_matches_the_shared_contract` serialises a RunProgress per stage and diffs it against `samples[].progress`. JS: test/run-progress-contract.test.js feeds the same samples through live-run-model.js (acceptProgress / lineCountLabel / liveCountText).",
   "stages": ["collect", "lines", "synthesis", "done", "failed"],
   "keys": ["run_id", "seq", "stage", "reprise_lines", "lines"],
-  "line_keys": ["total", "positions", "watchlist", "waiting", "collecting", "analyzing", "finished", "failed"],
+  "line_keys": ["total", "positions", "watchlist", "waiting", "collecting", "analyzing", "finished", "failed", "checked"],
   "samples": [
     {
       "progress": {
         "run_id": "run-contract", "seq": 1, "stage": "collect", "reprise_lines": null,
-        "lines": { "total": 36, "positions": 31, "watchlist": 5, "waiting": 30, "collecting": 6, "analyzing": 0, "finished": 0, "failed": 0 }
+        "lines": { "total": 36, "positions": 31, "watchlist": 5, "waiting": 30, "collecting": 6, "analyzing": 0, "finished": 0, "failed": 0, "checked": 0 }
       },
       "label": "36 lignes (31 positions + 5 watchlist)",
       "counter": "0/36 lignes (31 positions + 5 watchlist)"
@@ -15,15 +15,15 @@
     {
       "progress": {
         "run_id": "run-contract", "seq": 2, "stage": "lines", "reprise_lines": 2,
-        "lines": { "total": 36, "positions": 31, "watchlist": 5, "waiting": 0, "collecting": 0, "analyzing": 2, "finished": 34, "failed": 1 }
+        "lines": { "total": 36, "positions": 31, "watchlist": 5, "waiting": 0, "collecting": 0, "analyzing": 2, "finished": 34, "failed": 1, "checked": 12 }
       },
       "label": "36 lignes (31 positions + 5 watchlist)",
-      "counter": "34/36 lignes (31 positions + 5 watchlist) · 1 en échec"
+      "counter": "34/36 lignes (31 positions + 5 watchlist) · 12 vérifiées · 1 en échec"
     },
     {
       "progress": {
         "run_id": "run-contract", "seq": 3, "stage": "synthesis", "reprise_lines": null,
-        "lines": { "total": 12, "positions": 12, "watchlist": 0, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 12, "failed": 0 }
+        "lines": { "total": 12, "positions": 12, "watchlist": 0, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 12, "failed": 0, "checked": 0 }
       },
       "label": "12 lignes",
       "counter": "12/12 lignes"
@@ -31,7 +31,7 @@
     {
       "progress": {
         "run_id": "run-contract", "seq": 4, "stage": "done", "reprise_lines": null,
-        "lines": { "total": 12, "positions": 12, "watchlist": 0, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 12, "failed": 0 }
+        "lines": { "total": 12, "positions": 12, "watchlist": 0, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 12, "failed": 0, "checked": 0 }
       },
       "label": "12 lignes",
       "counter": "12/12 lignes"
@@ -39,7 +39,7 @@
     {
       "progress": {
         "run_id": "run-contract", "seq": 5, "stage": "failed", "reprise_lines": null,
-        "lines": { "total": 2, "positions": 1, "watchlist": 1, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 2, "failed": 1 }
+        "lines": { "total": 2, "positions": 1, "watchlist": 1, "waiting": 0, "collecting": 0, "analyzing": 0, "finished": 2, "failed": 1, "checked": 0 }
       },
       "label": "2 lignes (1 position + 1 watchlist)",
       "counter": "2/2 lignes (1 position + 1 watchlist) · 1 en échec"

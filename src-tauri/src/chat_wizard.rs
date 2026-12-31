@@ -79,7 +79,7 @@ fn discussed_run(scope: &ChatScope) -> Result<Value> {
 }
 
 /// What the user already saved about a line or an account, from the live
-/// memory: `{ "note", "date", "reworded", "themes" }`.
+/// memory: `{ "note", "date", "reworded", "themes", "full_analysis_requested" }`.
 pub fn saved_memory(scope: &ChatScope) -> Result<Value> {
     let run_state = discussed_run(scope)?;
     let store = crate::native_mcp_analysis::line_memory_read();
@@ -92,6 +92,9 @@ pub fn saved_memory(scope: &ChatScope) -> Result<Value> {
         other => return Err(anyhow!("discussion_scope_not_saved:{other}")),
     };
     let mut saved = crate::user_memory::current_note(entry.get("user_action"));
+    let account = run_state.get("account").and_then(Value::as_str).unwrap_or_default();
+    saved["full_analysis_requested"] =
+        json!(entry.get(crate::stable_lines::REQUESTS_FIELD).and_then(|r| r.get(account)).is_some());
     saved["themes"] = entry.get("news_themes").filter(|t| t.is_array()).cloned().unwrap_or_else(|| json!([]));
     Ok(saved)
 }

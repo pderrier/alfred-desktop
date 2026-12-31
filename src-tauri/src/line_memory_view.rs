@@ -36,6 +36,7 @@ pub const KEPT_FIELDS: &[&str] = &[
     "price_data_unavailable",
     "news_themes",
     "user_action",
+    "checks",
     "action_recommandee",
     "reanalyse_after",
     "reanalyse_reason",
@@ -60,6 +61,7 @@ pub const DROPPED_FIELDS: &[(&str, &str)] = &[
     ("ticker", "the payload carries the line's ticker"),
     ("resolved_symbol", "identity of the entry, not a fact about the line"),
     ("updated_at", "write bookkeeping"),
+    ("full_analysis_requests", "read by the stable-line gate"),
     ("run_id_last_update", "write bookkeeping"),
 ];
 

@@ -1099,6 +1099,21 @@ pub(crate) fn build_memory_section(memory: Option<&Value>) -> String {
     out
 }
 
+/// Light checks shown to a model, newest first.
+const CHECKS_SHOWN: usize = 3;
+
+/// The light checks that kept the card since its last full analysis.
+fn check_lines(memory: &Value) -> Vec<String> {
+    let checks = memory.get("checks").and_then(|v| v.as_array()).into_iter().flatten();
+    checks
+        .take(CHECKS_SHOWN)
+        .map(|c| {
+            let field = |key: &str| c.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+            format!("- Verifiee le {} sans nouvelle analyse: {}", field("date"), truncate_chars(field("constat"), 300))
+        })
+        .collect()
+}
+
 /// The line's memory as facts: past signal and return, trend, themes, thesis,
 /// and what the user said (always, dated — also on a line never analysed).
 pub(crate) fn render_line_memory(memory: Option<&Value>) -> String {
@@ -1190,6 +1205,7 @@ pub(crate) fn render_line_memory(memory: Option<&Value>) -> String {
     }
 
     lines.extend(user_lines);
+    lines.extend(check_lines(m));
     lines.join("\n")
 }
 
@@ -2759,19 +2775,21 @@ mod tests {
                 "codex_batch",
                 crate::native_mcp_analysis::build_batch_prompt(
                     "r1",
-                    &[("MC".to_string(), "LVMH".to_string(), "position".to_string())],
+                    &[crate::native_mcp_analysis::BatchLine {
+                        ticker: "MC".into(), nom: "LVMH".into(), line_type: "position".into(), data: line_data.clone(),
+                    }],
                 ),
             ),
         ];
         for (name, prompt) in &builders {
-            for rule in [CONVICTION_RUBRIC, ATTRACTIVENESS_SCHEMA_LINE, STRATEGY_CONFORMITY_SCHEMA_LINE] {
+            for rule in [CONVICTION_RUBRIC, ATTRACTIVENESS_SCHEMA_LINE, crate::card_figures::KEY_LEVEL_SCHEMA_LINE, STRATEGY_CONFORMITY_SCHEMA_LINE] {
                 assert!(prompt.contains(rule), "{name} prompt misses a strategy rule:\n{rule}");
             }
         }
         // Native renders the portfolio frame codex reads from get_line_data.
         assert!(builders[2].1.contains("CONTEXTE PORTEFEUILLE"), "native frame");
         assert!(builders[2].1.contains("5105€"), "native frame carries the cash");
-        assert!(builders[3].1.contains("portfolio_context"), "codex told to read the frame");
+        assert!(builders[3].1.contains("portfolio_context"), "codex reads the frame in the line's data");
     }
 
     #[test]

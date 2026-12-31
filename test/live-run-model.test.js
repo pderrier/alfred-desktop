@@ -104,7 +104,19 @@ test("one line count label, one counter, filter chips from the model", () => {
   assert.equal(liveCountText(null), "");
   assert.deepEqual(filterCounts(model(1, "lines")), { all: 36, active: 10, done: 23, wait: 3 });
   assert.equal(collectedOf(linesOf(model(1, "lines"))), 31);
-  assert.deepEqual(linesOf(null), { total: 0, positions: 0, watchlist: 0, waiting: 0, collecting: 0, analyzing: 0, finished: 0, failed: 0 });
+  assert.deepEqual(linesOf(null), { total: 0, positions: 0, watchlist: 0, waiting: 0, collecting: 0, analyzing: 0, finished: 0, failed: 0, checked: 0 });
+  const checked = { ...model(1, "lines"), lines: { ...lines36, checked: 1 } };
+  assert.equal(liveCountText(checked), "23/36 lignes (31 positions + 5 watchlist) · 1 vérifiée · 1 en échec");
+});
+
+test("a line kept after a light check is done, and marked as checked", () => {
+  const r = reduceLine(null, { status: "done", checked: true, recommendation: { signal: "CONSERVER" } }, { at: 1 });
+  assert.equal(r.entry.state, "done");
+  assert.equal(r.entry.checked, true);
+  assert.equal(r.entry.signal, "CONSERVER");
+  // the end-of-line push does not carry the flag: it stays
+  assert.equal(reduceLine(r.entry, { status: "done" }, { at: 2 }).entry.checked, true);
+  assert.equal(reduceLine(null, { status: "done" }, { at: 1 }).entry.checked, false);
 });
 
 test("ETA from observed throughput, plus the synthesis allowance", () => {

@@ -18,8 +18,11 @@
 //! - `{"kind":"web_search", "tickers", "at", "search"}` — written from the
 //!   engines' progress callbacks when a `web_search:` label goes by. `tickers`
 //!   is the set of lines the emitting LLM call was analysing: exactly one line
-//!   for native, the batch for codex (attributed at fold time to the line whose
-//!   data the model loaded last).
+//!   for native; for a codex batch, the line the search names
+//!   ([`BatchSearches`]).
+//! - `{"kind":"served_together", "tickers"}` — the lines whose data went into
+//!   one conversation: the only ones a card can mix up
+//!   (`card_figures::foreign_amount_issues`).
 //!
 //! ## Gating and attaching
 //! `mcp_server::tool_validate_recommendation` folds the sidecar for the
@@ -121,10 +124,11 @@ fn opt_text(v: Option<&Value>) -> Value {
 
 // ── Received data blocks ─────────────────────────────────────────────────────
 
-/// Record the data blocks handed to the model for `ticker`. `collection_quality`
-/// is the per-block envelope built by `mcp_server::build_collection_quality`.
-pub fn record_received(data_dir: &Path, run_id: &str, ticker: &str, collection_quality: &Value) {
-    let ticker = ticker.trim().to_ascii_uppercase();
+/// Record the data handed to the model for a line: the state of its blocks
+/// (`collection_quality`, built by `mcp_server::build_collection_quality`) and
+/// its figures, from the same `get_line_data` payload.
+pub fn record_received(data_dir: &Path, run_id: &str, line_data: &Value) {
+    let ticker = text(line_data.get("ticker")).to_ascii_uppercase();
     if ticker.is_empty() {
         return;
     }
@@ -135,9 +139,42 @@ pub fn record_received(data_dir: &Path, run_id: &str, ticker: &str, collection_q
             "kind": "received",
             "ticker": ticker,
             "at": now_iso(),
-            "blocks": blocks_from_collection_quality(collection_quality),
+            "blocks": blocks_from_collection_quality(&line_data["collection_quality"]),
+            "figures": crate::card_figures::LineFigures::served(line_data),
+            "articles": line_data.pointer("/news/articles").and_then(Value::as_array).map(|articles| {
+                articles.iter().map(|a| json!({ "url": a.get("url"), "title": a.get("title") })).collect::<Vec<_>>()
+            }),
         }),
     );
+}
+
+fn last_received<'a>(events: &'a [Value], ticker: &str) -> Option<&'a Value> {
+    events.iter().rev().find(|e| text(e.get("kind")) == "received" && event_ticker(e).eq_ignore_ascii_case(ticker))
+}
+
+/// The articles (`url`, `title`) served for `ticker`.
+pub fn served_articles(data_dir: &Path, run_id: &str, ticker: &str) -> Vec<Value> {
+    let events = read_events(data_dir, run_id);
+    last_received(&events, ticker)
+        .and_then(|e| e.get("articles")?.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The figures served for `ticker` and those of the lines served in the same
+/// conversation, from the latest `received` event of each.
+pub fn served_figures(
+    data_dir: &Path,
+    run_id: &str,
+    ticker: &str,
+) -> (crate::card_figures::LineFigures, Vec<crate::card_figures::LineFigures>) {
+    let events = read_events(data_dir, run_id);
+    let figures = |ticker: &str| {
+        last_received(&events, ticker)
+            .and_then(|e| serde_json::from_value(e.get("figures")?.clone()).ok())
+            .unwrap_or_default()
+    };
+    let others = served_with(&events, ticker).iter().map(|t| figures(t)).collect();
+    (figures(ticker), others)
 }
 
 /// `fresh` → ok, `stale`/`degraded` → partial, anything else → absent.
@@ -288,28 +325,79 @@ fn event_ticker(event: &Value) -> String {
     text(event.get("ticker")).to_ascii_uppercase()
 }
 
+/// Attributes the web searches of a codex batch, whose lines are all loaded
+/// before the turn: to the line whose company the query names; a page opened
+/// without a query, to the search before it.
+pub struct BatchSearches {
+    /// (ticker, company name)
+    lines: Vec<(String, String)>,
+    last_owner: std::sync::Mutex<Option<String>>,
+}
+
+impl BatchSearches {
+    pub fn new(lines: Vec<(String, String)>) -> Self {
+        Self { lines, last_owner: std::sync::Mutex::new(None) }
+    }
+
+    /// Record a `web_search:` label. `false` for any other label.
+    pub fn record(&self, data_dir: &Path, run_id: &str, label: &str) -> bool {
+        let Some(raw) = label.strip_prefix(WEB_SEARCH_LABEL_PREFIX) else {
+            return false;
+        };
+        let query = serde_json::from_str::<Value>(raw).map(|s| text(s.get("query"))).unwrap_or_default();
+        let mut owner = self.last_owner.lock().unwrap_or_else(|p| p.into_inner());
+        if !query.is_empty() {
+            let mut named = self.lines.iter().filter(|(t, n)| crate::card_figures::names_company(&query, t, n));
+            *owner = match (named.next(), named.next()) {
+                (Some((ticker, _)), None) => Some(ticker.clone()),
+                _ => None,
+            };
+        }
+        let tickers: Vec<String> = match owner.as_ref() {
+            Some(ticker) => vec![ticker.clone()],
+            None => self.lines.iter().map(|(t, _)| t.clone()).collect(),
+        };
+        record_web_search_label(data_dir, run_id, &tickers, label)
+    }
+}
+
+/// Record the lines whose data go into one conversation.
+pub fn record_served_together(data_dir: &Path, run_id: &str, tickers: &[String]) {
+    append_event(data_dir, run_id, &json!({ "kind": "served_together", "tickers": tickers }));
+}
+
+/// The other lines served in the same conversation as `ticker`.
+fn served_with(events: &[Value], ticker: &str) -> Vec<String> {
+    let mut lines: Vec<String> = events
+        .iter()
+        .filter(|e| text(e.get("kind")) == "served_together")
+        .map(|e| e.get("tickers").and_then(Value::as_array).into_iter().flatten().map(|t| text(Some(t))).collect::<Vec<_>>())
+        .filter(|group| group.iter().any(|t| t.eq_ignore_ascii_case(ticker)))
+        .flatten()
+        .filter(|t| !t.eq_ignore_ascii_case(ticker))
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
 /// Fold the sidecar events into the `line_provenance` object of `ticker`.
 /// The latest `received` event wins (re-analysis, batch retry). A web search
-/// belongs to `ticker` when it is the only candidate, or — for a codex batch —
-/// when `ticker` is the candidate whose data the model loaded last before it.
+/// belongs to `ticker` when it is the only candidate: a batch search that
+/// names none of its lines ([`BatchSearches`]) is credited to none.
 pub fn fold(events: &[Value], ticker: &str) -> Value {
     let ticker = ticker.trim().to_ascii_uppercase();
     let mut received: Option<&Value> = None;
     let mut queries: Vec<String> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
     let mut search_count = 0u64;
-    // Line most recently loaded by the model, per candidate set: the last
-    // `received` event seen so far (file order = append order).
-    let mut last_loaded: Option<String> = None;
 
     for event in events {
         match event.get("kind").and_then(|v| v.as_str()).unwrap_or_default() {
             "received" => {
-                let t = event_ticker(event);
-                if t == ticker {
+                if event_ticker(event) == ticker {
                     received = Some(event);
                 }
-                last_loaded = Some(t);
             }
             "web_search" => {
                 let candidates: Vec<String> = event
@@ -320,15 +408,7 @@ pub fn fold(events: &[Value], ticker: &str) -> Value {
                     .filter_map(|v| v.as_str())
                     .map(|s| s.to_ascii_uppercase())
                     .collect();
-                if !candidates.contains(&ticker) {
-                    continue;
-                }
-                let owner = if candidates.len() == 1 {
-                    Some(ticker.clone())
-                } else {
-                    last_loaded.clone().filter(|t| candidates.contains(t))
-                };
-                if owner.as_deref() != Some(ticker.as_str()) {
+                if candidates.as_slice() != std::slice::from_ref(&ticker) {
                     continue;
                 }
                 let search = event.get("search").cloned().unwrap_or(Value::Null);
@@ -484,24 +564,37 @@ mod tests {
         assert_eq!(p["web_searches"]["sources"], json!([{ "url": "https://example.org/aaa", "title": "Exemple SA : rachats" }]));
     }
 
+    /// A codex batch loads every line before the turn: what tells whose search
+    /// it is, is the company it names.
     #[test]
-    fn codex_batch_searches_go_to_the_line_loaded_last() {
-        let aaa = codex_web_search_label(&json!({ "item": { "type": "webSearch", "id": "w1", "query": "Exemple SA" } })).unwrap();
-        let bbb = codex_web_search_label(&json!({ "item": { "type": "webSearch", "id": "w2", "query": "",
-            "action": { "type": "openPage", "url": "https://example.org/bbb" } } })).unwrap();
-        let batch = ["AAA", "BBB"];
-        let events = vec![
-            received("AAA", cq("fresh", "fresh", "fresh", "fresh", "fresh")),
-            search(&batch, &aaa),
-            received("BBB", cq("fresh", "fresh", "fresh", "fresh", "fresh")),
-            search(&batch, &bbb),
-        ];
-        let p_aaa = fold(&events, "AAA");
-        assert_eq!(p_aaa["web_searches"]["count"], 1);
-        assert_eq!(p_aaa["web_searches"]["sources"], json!([]));
-        let p_bbb = fold(&events, "BBB");
-        assert_eq!(p_bbb["web_searches"]["count"], 0);
-        assert_eq!(p_bbb["web_searches"]["sources"], json!([{ "url": "https://example.org/bbb", "title": null }]));
+    fn batch_searches_go_to_the_line_they_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let searches = BatchSearches::new(vec![("AAA".into(), "Exemple SA".into()), ("BBB".into(), "Autre Groupe".into())]);
+        let label = |query: &str, url: &str| {
+            codex_web_search_label(&json!({ "item": { "type": "webSearch", "query": query, "action": { "url": url } } })).unwrap()
+        };
+        assert!(searches.record(dir.path(), "r", &label("Exemple SA commandes 2026", "")));
+        assert!(searches.record(dir.path(), "r", &label("", "https://example.org/a")));
+        assert!(searches.record(dir.path(), "r", &label("marche europeen", "")), "recorded, credited to no line");
+        assert!(!searches.record(dir.path(), "r", "loading context"));
+        let aaa = line(dir.path(), "r", "AAA");
+        assert_eq!(aaa["web_searches"]["count"], 1);
+        assert_eq!(aaa["web_searches"]["sources"], json!([{ "url": "https://example.org/a", "title": null }]));
+        let bbb = line(dir.path(), "r", "BBB");
+        assert_eq!((&bbb["web_searches"]["count"], &bbb["web_searches"]["sources"]), (&json!(0), &json!([])));
+    }
+
+    #[test]
+    fn figures_are_served_with_the_lines_of_the_same_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        for (ticker, price) in [("AAA", 10.5), ("BBB", 20.25), ("CCC", 30.75)] {
+            record_received(dir.path(), "r", &json!({ "ticker": ticker, "market_data": { "prix_actuel": price } }));
+        }
+        record_served_together(dir.path(), "r", &["AAA".into(), "BBB".into()]);
+        let (own, others) = served_figures(dir.path(), "r", "aaa");
+        assert_eq!(own.ticker, "AAA");
+        assert_eq!(others.iter().map(|o| o.ticker.as_str()).collect::<Vec<_>>(), ["BBB"]);
+        assert!(served_figures(dir.path(), "r", "CCC").1.is_empty());
     }
 
     #[test]
@@ -516,7 +609,7 @@ mod tests {
     #[test]
     fn attach_records_and_overwrites_model_supplied_provenance() {
         let dir = tempfile::tempdir().unwrap();
-        record_received(dir.path(), "run1", "aaa", &cq("fresh", "degraded", "fresh", "unavailable", "fresh"));
+        record_received(dir.path(), "run1", &json!({ "ticker": "aaa", "collection_quality": cq("fresh", "degraded", "fresh", "unavailable", "fresh") }));
         let label = codex_web_search_label(&json!({ "item": { "type": "webSearch", "query": "Exemple SA" } })).unwrap();
         assert!(record_web_search_label(dir.path(), "run1", &["AAA".into()], &label));
         let mut rec = json!({ "line_id": "position:AAA", "ticker": "AAA", "line_provenance": "made up" });

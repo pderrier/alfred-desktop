@@ -266,7 +266,20 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) -> McpMergeOutcome {
                 let rec = entry.get("recommendation").cloned().unwrap_or(json!({}));
                 if !line_id.is_empty() {
                     let lid = line_id.to_string();
-                    let rec_clone = rec.clone();
+                    let mut rec_clone = rec.clone();
+                    // A recommendation merged here is a full analysis: it
+                    // documents itself (`services/force_reanalyse.rs`).
+                    let ticker = line_id.split(':').last().unwrap_or("");
+                    let resolved_owned = lookup_resolved_symbol_from_state(data_path, run_id, ticker);
+                    let price = resolve_current_price_from_state(data_path, run_id, ticker, resolved_owned.as_deref());
+                    let mut account = String::new();
+                    if let Ok(state) = crate::run_state_cache::load(data_path, run_id) {
+                        account = as_str(state.get("account"));
+                        let served = crate::line_provenance::served_articles(data_path, run_id, ticker);
+                        rec_clone[crate::force_reanalyse::FULL_ANALYSIS_FIELD] = crate::stable_lines::full_analysis_of(
+                            &state, run_id, &crate::now_iso_string()[..10], line_id, price.as_ref(), &served,
+                        );
+                    }
                     let _ = crate::run_state_cache::patch(data_path, run_id, |state| {
                         // C-2: safe access — avoid unwrap() panic on non-object state
                         let obj = match state.as_object_mut() {
@@ -283,32 +296,27 @@ fn merge_mcp_results(run_id: &str, data_dir: &str) -> McpMergeOutcome {
                             arr.retain(|r| {
                                 r.get("line_id").and_then(|v| v.as_str()).unwrap_or("") != lid
                             });
-                            let merged = if let Some(prev) = existing {
+                            let mut merged = if let Some(prev) = existing {
                                 crate::mcp_server::merge_recommendation(&prev, &rec_clone)
                             } else {
                                 rec_clone.clone()
                             };
+                            if let Some(card) = merged.as_object_mut() {
+                                card.remove(crate::stable_lines::CHECK_FIELD);
+                            }
                             arr.push(merged);
                         }
                     });
                     // Update line_status to done
-                    let ticker = line_id.split(':').last().unwrap_or("");
                     if !ticker.is_empty() {
                         crate::run_state_cache::cache_line_status(run_id, ticker, json!({"status": "done"}));
-                        // Sync line memory for codex mode (V2 schema).
-                        // v0.3 (#22): look up resolved_symbol from the position
-                        // row so cross-account dups collapse under canonical_key.
-                        // v0.3.3 P0-8: route through resolve_current_price_from_state
-                        // so the 4-step fallback chain populates current_price
-                        // rather than relying on market-row only.
-                        let resolved_owned = lookup_resolved_symbol_from_state(data_path, run_id, ticker);
-                        let price = resolve_current_price_from_state(
-                            data_path,
-                            run_id,
-                            ticker,
-                            resolved_owned.as_deref(),
-                        );
+                        // Sync line memory for codex mode (V2 schema), under
+                        // the canonical key (cross-account dups collapse).
                         sync_line_memory(run_id, ticker, resolved_owned.as_deref(), &rec, price);
+                        let key = canonical_line_memory_key(ticker, resolved_owned.as_deref());
+                        line_memory_patch(|store| {
+                            crate::stable_lines::set_full_analysis_request(store, &key, &account, None);
+                        });
 
                         // #3-C: deterministic codex persist sweep. Reads the
                         // ISIN + per-ticker news from the freshly-merged run
@@ -537,6 +545,7 @@ Reponds UNIQUEMENT avec un objet JSON (pas de texte avant ou apres) contenant :
 - conviction: faible | moderee | forte
 {conviction_rubric}
 - {attractiveness_line}
+- {key_level_line}
 - {conformity_line}
 - {target_weight_rule_line}
 - synthese: minimum 150 caracteres (explique comme a un ami)
@@ -575,6 +584,7 @@ Les articles "RESUME APPROFONDI (cache)" sont deja resumes — utilise-les direc
         conviction_rubric = crate::strategy_context::CONVICTION_RUBRIC,
         attractiveness_line = crate::strategy_context::ATTRACTIVENESS_SCHEMA_LINE,
         conformity_line = crate::strategy_context::STRATEGY_CONFORMITY_SCHEMA_LINE,
+        key_level_line = crate::card_figures::KEY_LEVEL_SCHEMA_LINE,
         watchlist_framing = watchlist_framing,
         signal_enum = frame.signal_enum,
         verdict_validation_bullet = verdict_validation_bullet,
@@ -615,10 +625,10 @@ fn parse_calibration_stats(
     stats
 }
 
-/// Load a line's data for the native per-line prompt through the same
-/// `get_line_data` tool codex calls (single funnel: it records the `received`
-/// provenance the validate gate requires). A tool error is the line's failure.
-fn load_native_line_data(data_dir: &std::path::Path, run_id: &str, ticker: &str, line_type: &str) -> Result<Value> {
+/// Load the data a prompt carries for a line, through the `get_line_data` tool
+/// (single funnel for both engines: it records the `received` provenance the
+/// validate gate requires). A tool error is the line's failure.
+fn load_line_data(data_dir: &std::path::Path, run_id: &str, ticker: &str, line_type: &str) -> Result<Value> {
     let line_data = crate::mcp_server::dispatch_tool_direct(
         data_dir,
         "get_line_data",
@@ -1382,6 +1392,10 @@ fn sync_line_memory(
         "run_history": run_history,
         // What the user said: only carried forward, never written by a run.
         "user_action": current.get("user_action").cloned().unwrap_or(Value::Null),
+        // Light checks since the last full analysis: this is one.
+        "checks": [],
+        // The other accounts' pending requests (this one's is withdrawn by the merge).
+        "full_analysis_requests": current.get("full_analysis_requests").cloned().unwrap_or(json!({})),
     });
 
     // C-1: Write to in-memory cache (no direct file I/O, flushed at end of run)
@@ -1530,18 +1544,7 @@ pub fn save_line_statement(
             reasoning,
             &now[..10],
         );
-        let by_ticker = &store["by_ticker"];
-        let canonical_key = canonical_line_memory_key(&ticker, resolved_symbol);
-        written_key = if by_ticker.get(&canonical_key).is_some() { // LINT-ALLOW: canonical-key helper itself
-            canonical_key
-        } else if bare_entry_of_line(by_ticker, &ticker, &canonical_key).is_some() {
-            ticker.clone()
-        } else {
-            match sole_entry_of_ticker(by_ticker, &ticker) {
-                Some((key, _)) if resolved_symbol.is_none() => key.clone(),
-                _ => canonical_key,
-            }
-        };
+        written_key = written_line_key(&store["by_ticker"], &ticker, resolved_symbol);
         let entry = &mut store["by_ticker"][&written_key];
         if !entry.is_object() {
             *entry = json!({ "schema_version": 2, "ticker": ticker });
@@ -1556,6 +1559,41 @@ pub fn save_line_statement(
     line_memory_flush_now();
     crate::debug_log(&format!("save_line_statement: {ticker} (key={written_key})"));
     Ok(())
+}
+
+/// Key under which something the user says or asks about a line is written:
+/// its canonical entry, its bare one, else the only entry of its ticker.
+fn written_line_key(by_ticker: &Value, ticker: &str, resolved_symbol: Option<&str>) -> String {
+    let canonical_key = canonical_line_memory_key(ticker, resolved_symbol);
+    if by_ticker.get(&canonical_key).is_some() { // LINT-ALLOW: canonical-key helper itself
+        canonical_key
+    } else if bare_entry_of_line(by_ticker, ticker, &canonical_key).is_some() {
+        ticker.to_string()
+    } else {
+        match sole_entry_of_ticker(by_ticker, ticker) {
+            Some((key, _)) if resolved_symbol.is_none() => key.clone(),
+            _ => canonical_key,
+        }
+    }
+}
+
+/// Ask for (or withdraw) a full analysis of a line at the next run of
+/// `run_id`'s account. Returns whether one is now asked for.
+pub fn request_full_analysis(run_id: &str, ticker: &str, requested: bool) -> Result<bool> {
+    let run_state = crate::run_state::load_run_for_view(run_id)?;
+    let ticker = ticker.trim().to_uppercase();
+    let account = as_str(run_state.get("account"));
+    if ticker.is_empty() || account.is_empty() {
+        return Err(anyhow::anyhow!("request_full_analysis:line_or_account_missing"));
+    }
+    let resolved = lookup_resolved_symbol_from_state_value(&run_state, &ticker);
+    let today = crate::now_iso_string()[..10].to_string();
+    line_memory_patch(|store| {
+        let key = written_line_key(store.get("by_ticker").unwrap_or(&Value::Null), &ticker, resolved.as_deref());
+        crate::stable_lines::set_full_analysis_request(store, &key, &account, requested.then_some(today.as_str()));
+    });
+    line_memory_flush_now();
+    Ok(requested)
 }
 
 /// Save what the user said about an account while discussing its synthesis.
@@ -2696,8 +2734,8 @@ fn codex_line_isin_and_news(state: &Value, ticker: &str) -> (String, Value) {
 /// kind present in the batch (held positions, watchlist proposals), rendered
 /// from the same `LineSchemaFrame` as the native and repair line builders so
 /// the signal vocabulary is identical across engines (parity contract).
-fn batch_line_kind_rules(tickers: &[(String, String, String)]) -> String {
-    let has = |watchlist: bool| tickers.iter().any(|(_, _, lt)| (lt == "watchlist") == watchlist);
+fn batch_line_kind_rules(lines: &[BatchLine]) -> String {
+    let has = |watchlist: bool| lines.iter().any(|l| (l.line_type == "watchlist") == watchlist);
     let mut blocks = Vec::new();
     for (watchlist, title) in [
         (false, "Lignes detenues (line_id \"position:...\")"),
@@ -2726,30 +2764,42 @@ fn batch_line_kind_rules(tickers: &[(String, String, String)]) -> String {
     blocks.join("\n\n")
 }
 
-pub(crate) fn build_batch_prompt(run_id: &str, tickers: &[(String, String, String)]) -> String {
-    let lines_list = tickers
+/// One line of a codex batch, with its `get_line_data` payload.
+pub(crate) struct BatchLine {
+    pub ticker: String,
+    pub nom: String,
+    pub line_type: String,
+    pub data: Value,
+}
+
+/// Prompt of a codex batch. The lines' data are in the message: a tool round
+/// to load them would resend the whole conversation. The instructions come
+/// first and do not depend on the batch, so the provider's prefix cache serves
+/// them from one batch to the next.
+pub(crate) fn build_batch_prompt(run_id: &str, lines: &[BatchLine]) -> String {
+    let lines_list = lines
         .iter()
-        .map(|(t, n, lt)| format!("  - {lt}:{t} ({n})"))
+        .map(|l| format!("  - {}:{} ({})", l.line_type, l.ticker, l.nom))
         .collect::<Vec<_>>()
         .join("\n");
-    let line_kind_rules = batch_line_kind_rules(tickers);
+    let lines_data = lines
+        .iter()
+        .map(|l| format!("--- {}:{} ---\n{}", l.line_type, l.ticker, serde_json::to_string(&l.data).unwrap_or_default()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let line_kind_rules = batch_line_kind_rules(lines);
 
     format!(
-        r#"Tu es Alfred, un conseiller financier bienveillant. Analyse ces {count} lignes pour le run "{run_id}".
+        r#"Tu es Alfred, un conseiller financier bienveillant. Analyse les lignes de la section "Lignes a analyser".
 
-Lignes a analyser :
-{lines_list}
-
-Pour CHAQUE ligne ci-dessus :
-1. Appelle `get_line_data(run_id="{run_id}", line_id="type:TICKER")` avec le line_id exact de la liste
-   (ex: "position:MC") pour obtenir les donnees Alfred de la ligne. OBLIGATOIRE avant toute analyse :
-   validate_recommendation refuse une ligne dont tu n'as pas charge les donnees.
-2. Analyse et produis un JSON de recommandation avec :
+Pour CHAQUE ligne :
+1. Lis ses donnees (section "Donnees des lignes", meme line_id), analyse et produis un JSON de recommandation avec :
    - line_id: "type:ticker" (ex: "position:MC")
    - ticker, type, nom
    - signal (+ verdict_validation pour une ligne watchlist) : selon le type de ligne, voir "Vocabulaire par type de ligne"
    - conviction: faible | moderee | forte (voir CONVICTION ci-dessous)
    - {attractiveness_line}
+   - {key_level_line}
    - {conformity_line}
    - synthese: minimum 150 caracteres (explique comme a un ami)
    - memory_narrative: 4-8 phrases, narratif historique qui relie les runs precedents, les nouveaux signaux, et l'historique des operations (transactions/orders)
@@ -2764,28 +2814,27 @@ Pour CHAQUE ligne ci-dessus :
    - deep_news_staleness: fresh|recent|stale
    - reanalyse_after: date ISO, reanalyse_reason
    - sector_analysis: 2-3 phrases sur le positionnement sectoriel (COT, tendances macro)
-3. Appelle `validate_recommendation(run_id="{run_id}", recommendation=...)`.
-   Si ok=false, corrige les issues et re-appelle jusqu'a ok=true
-   (issue line_data_not_loaded : fais l'appel indique dans required_action, puis refais l'analyse).
-4. BUDGET WEB: maximum 1 recherche web par ligne. Utilise-la uniquement si
-   deep_news_quality_score < 30 et les donnees de get_line_data sont vraiment insuffisantes.
+2. Appelle `validate_recommendation(run_id=..., recommendation=...)` (run_id : voir "Lignes a analyser").
+   Avance par DEUX lignes : ecris deux fiches, valide-les dans la meme reponse (un appel par fiche), puis passe
+   aux deux suivantes. Si ok=false, corrige les issues de cette fiche et re-appelle jusqu'a ok=true.
+   Une fiche ne reprend que les chiffres de SA ligne : validate_recommendation refuse le cours ou le prix de
+   revient d'une autre ligne.
+3. BUDGET WEB: maximum 1 recherche web par ligne. Utilise-la uniquement si
+   deep_news_quality_score < 30 et les donnees de la ligne sont vraiment insuffisantes.
    Prefere TOUJOURS analyser avec les donnees disponibles.
-5. Si tu fais une recherche web et lis un article, appelle `persist_deep_news` pour enrichir
+4. Si tu fais une recherche web et lis un article, appelle `persist_deep_news` pour enrichir
    le cache collectif (les prochains runs reutiliseront ce resume sans recherche web).
-6. Si un article dans les news est du bruit (pub, generique, non pertinent), appelle
+5. Si un article dans les news est du bruit (pub, generique, non pertinent), appelle
    `ban_deep_news` pour le filtrer dans les prochains runs.
-7. Si fondamentaux manquants trouves, appelle `persist_extracted_fundamentals`.
-8. Appelle `persist_shared_insights` avec tes analyses generiques.
-
-Vocabulaire par type de ligne :
-{line_kind_rules}
+6. Si fondamentaux manquants trouves, appelle `persist_extracted_fundamentals`.
+7. Appelle `persist_shared_insights` avec tes analyses generiques.
 
 {conviction_rubric}
 
-`get_line_data` renvoie `portfolio_context` (strategie de l'investisseur, liquidites, poids de la ligne) :
-juge chaque ligne par rapport a cette strategie et a l'argent disponible, pas isolement.
+`portfolio_context` (strategie de l'investisseur, liquidites, poids de la ligne) : juge chaque ligne par rapport
+a cette strategie et a l'argent disponible, pas isolement.
 
-`line_memory.user_action` (dans get_line_data) porte ce que l'utilisateur a dit de la ligne, date : `note`, `previous_notes`,
+`line_memory.user_action` porte ce que l'utilisateur a dit de la ligne, date : `note`, `previous_notes`,
 et `reasoning` (conclusion de votre derniere discussion). {user_words_rule}
 
 Regles :
@@ -2797,15 +2846,22 @@ Regles :
 - deep_news_memory_summary doit etre un narratif evolutif (ce qui change / ce qui persiste), pas une copie de deep_news_summary.
 - Les articles marques "RESUME APPROFONDI (cache)" sont deja resumes — utilise-les directement.
 - Les articles marques "A APPROFONDIR" n'ont pas de resume — lis-les via recherche web.
-- Si `activity` contient des operations recentes, commente les decisions passees (timing, prix d'achat vs cours actuel, renforcements pertinents ou non). Utilise-les pour calibrer ta recommandation."#,
-        count = tickers.len(),
-        run_id = run_id,
-        lines_list = lines_list,
-        line_kind_rules = line_kind_rules,
+- Si `activity` contient des operations recentes, commente les decisions passees (timing, prix d'achat vs cours actuel, renforcements pertinents ou non). Utilise-les pour calibrer ta recommandation.
+
+Vocabulaire par type de ligne :
+{line_kind_rules}
+
+=== Lignes a analyser ===
+run_id="{run_id}"
+{lines_list}
+
+=== Donnees des lignes (deja chargees : n'appelle pas get_line_data) ===
+{lines_data}"#,
         user_words_rule = crate::user_memory::USER_WORDS_RULE,
         conviction_rubric = crate::strategy_context::CONVICTION_RUBRIC,
         attractiveness_line = crate::strategy_context::ATTRACTIVENESS_SCHEMA_LINE,
         conformity_line = crate::strategy_context::STRATEGY_CONFORMITY_SCHEMA_LINE,
+        key_level_line = crate::card_figures::KEY_LEVEL_SCHEMA_LINE,
     )
 }
 
@@ -3304,11 +3360,10 @@ impl McpBatchDispatchQueue {
 
         let progress_run_id = run_id.clone();
         let progress_data_dir = data_dir.clone();
-        let progress_tickers = batch_tickers.clone();
         let budget = batch_wait_budget(batch_tickers.len());
         let line_gate = self.line_gate.clone();
 
-        self.spawn_batch(batch_tickers.clone(), budget, move || {
+        self.spawn_batch(batch_tickers, budget, move || {
             if is_native {
                 // Native backend: parallel per-line — LLM returns JSON, we validate+persist
                 let dd = std::path::PathBuf::from(&progress_data_dir);
@@ -3337,7 +3392,7 @@ impl McpBatchDispatchQueue {
                 // A line whose data cannot be loaded fails here, before any
                 // LLM call: the model must never analyse it without its data.
                 let line_data_vec: Vec<(String, String, String, Result<Value>)> = tickers.iter().map(|(ticker, nom, line_type)| {
-                    let line_data = load_native_line_data(&dd, &progress_run_id, ticker, line_type).map(|mut line_data| {
+                    let line_data = load_line_data(&dd, &progress_run_id, ticker, line_type).map(|mut line_data| {
                         if !calibration_envelope.is_null() {
                             if let Some(obj) = line_data.as_object_mut() {
                                 obj.insert("calibration_stats".to_string(), calibration_envelope.clone());
@@ -3399,23 +3454,45 @@ impl McpBatchDispatchQueue {
                     _ => Ok(ok_tickers),
                 }
             } else {
-                // Codex backend: batch prompt (model calls get_line_data via MCP tools)
-                let prompt = build_batch_prompt(&progress_run_id, &tickers);
-                let timeout_ms = batch_attempt_timeout_ms(progress_tickers.len());
+                // Codex backend: one conversation per batch, data in the first
+                // message. A line whose data cannot be loaded fails alone.
+                let pdd = std::path::PathBuf::from(&progress_data_dir);
+                let mut load_error = None;
+                let lines: Vec<BatchLine> = tickers
+                    .into_iter()
+                    .filter_map(|(ticker, nom, line_type)| match load_line_data(&pdd, &progress_run_id, &ticker, &line_type) {
+                        Ok(data) => Some(BatchLine { ticker, nom, line_type, data }),
+                        Err(e) => {
+                            mark_lines_failed(&progress_run_id, &[ticker], &e.to_string());
+                            load_error = Some(e);
+                            None
+                        }
+                    })
+                    .collect();
+                let batch_tickers: Vec<String> = lines.iter().map(|l| l.ticker.clone()).collect();
+                if let Some(e) = load_error.filter(|_| lines.is_empty()) {
+                    drop(relay_handle);
+                    return Err(e);
+                }
+                crate::line_provenance::record_served_together(&pdd, &progress_run_id, &batch_tickers);
+                let prompt = build_batch_prompt(&progress_run_id, &lines);
+                let timeout_ms = batch_attempt_timeout_ms(batch_tickers.len());
 
                 // Batch-level labels (thinking, tool calls, writing…) are shown on
-                // the batch's lead line; per-line steps come from the MCP tools
+                // the batch's lead line; per-line steps come from the tools
                 // themselves (loading context / validating / …), which carry
                 // their own ticker.
-                let lead_ticker = progress_tickers.first().cloned().unwrap_or_default();
+                let lead_ticker = batch_tickers.first().cloned().unwrap_or_default();
                 let prid = progress_run_id.clone();
-                let pdd = std::path::PathBuf::from(&progress_data_dir);
 
-                let batch_lines = progress_tickers.clone();
+                let batch_lines = batch_tickers.clone();
+                let searches = crate::line_provenance::BatchSearches::new(
+                    lines.iter().map(|l| (l.ticker.clone(), l.nom.clone())).collect(),
+                );
                 // Shared by every attempt: a retried batch's tokens and
                 // progress are recorded too.
                 let progress_cb: crate::llm_backend::SharedProgressFn = std::sync::Arc::new(move |_bytes, _lines, label| {
-                    if crate::line_provenance::record_web_search_label(&pdd, &prid, &batch_lines, label) { return; }
+                    if searches.record(&pdd, &prid, label) { return; }
                     if crate::llm_backend::is_telemetry_label(label) {
                         crate::run_stats::append_batch_telemetry_event(&pdd, &prid, &batch_lines, label);
                         return;
@@ -4241,6 +4318,10 @@ pub fn maybe_run_zero_price_repair_at_startup() {
 mod tests {
     use super::*;
 
+    fn batch_line(ticker: &str, line_type: &str) -> BatchLine {
+        BatchLine { ticker: ticker.into(), nom: format!("{ticker} SA"), line_type: line_type.into(), data: json!({ "ticker": ticker }) }
+    }
+
     /// Every `tool(name=…)` call the codex batch prompt documents must use the
     /// tool's real argument names, with all required ones present. Run
     /// of 2026-12-26: the prompt said `get_line_data(…, ticker=…)` while the
@@ -4249,10 +4330,7 @@ mod tests {
     fn batch_prompt_tool_calls_match_the_tool_schemas() {
         let prompt = build_batch_prompt(
             "run-x",
-            &[
-                ("MC".into(), "LVMH".into(), "position".into()),
-                ("ASML".into(), "ASML".into(), "watchlist".into()),
-            ],
+            &[batch_line("MC", "position"), batch_line("ASML", "watchlist")],
         );
         let schemas = crate::mcp_server::tool_definitions_openai();
         let mut checked = 0;
@@ -4277,11 +4355,21 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 2, "the prompt documents get_line_data and validate_recommendation calls");
-        assert!(
-            prompt.contains("get_line_data(run_id=\"run-x\", line_id="),
-            "the data-loading call names the line by its line_id"
-        );
+        assert!(checked >= 1, "the prompt documents the validate_recommendation call");
+    }
+
+    /// The data of each line is in the first message, exactly as
+    /// `get_line_data` serves it, and what comes before is the same for every
+    /// batch of the same kinds (prefix cache).
+    #[test]
+    fn batch_prompt_carries_the_line_data_after_a_shared_prefix() {
+        let a = build_batch_prompt("run-a", &[batch_line("MC", "position")]);
+        let b = build_batch_prompt("run-b", &[batch_line("AI", "position"), batch_line("OR", "position")]);
+        assert!(a.contains("--- position:MC ---\n{\"ticker\":\"MC\"}"), "{a}");
+        assert!(b.contains("--- position:OR ---\n{\"ticker\":\"OR\"}"));
+        let shared = a.split("=== Lignes a analyser ===").next().unwrap();
+        assert!(b.starts_with(shared), "instructions do not depend on the batch");
+        assert!(shared.contains("DEUX lignes"));
     }
 
     /// Native parity of the data-loading contract: a line whose data cannot be
@@ -4290,7 +4378,7 @@ mod tests {
     #[test]
     fn native_line_data_load_error_is_a_line_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = load_native_line_data(dir.path(), "no-such-run", "MC", "position")
+        let err = load_line_data(dir.path(), "no-such-run", "MC", "position")
             .expect_err("a run without state cannot provide line data");
         assert!(err.to_string().starts_with("line_data_unavailable:"), "{err}");
     }
@@ -4598,7 +4686,7 @@ mod tests {
 
             let batch = build_batch_prompt(
                 "r",
-                &[("MC".to_string(), "LVMH".to_string(), line_type.to_string())],
+                &[batch_line("MC", line_type)],
             );
             let rules = batch.split("Vocabulaire par type de ligne :").nth(1).expect("rules section");
             assert_eq!(signal_set_in(rules), expected, "{line_type}: codex batch prompt");
@@ -4627,16 +4715,13 @@ mod tests {
 
     #[test]
     fn codex_batch_prompt_renders_only_the_line_kinds_present() {
-        let held = build_batch_prompt("r", &[("MC".into(), "LVMH".into(), "position".into())]);
+        let held = build_batch_prompt("r", &[batch_line("MC", "position")]);
         assert!(!held.contains("ENTRER"), "no watchlist frame for a held-only batch");
         assert!(!held.contains("verdict_validation:"));
 
         let mixed = build_batch_prompt(
             "r",
-            &[
-                ("MC".into(), "LVMH".into(), "position".into()),
-                ("ASML".into(), "ASML".into(), "watchlist".into()),
-            ],
+            &[batch_line("MC", "position"), batch_line("ASML", "watchlist")],
         );
         assert!(mixed.contains(crate::llm_prompts::WATCHLIST_FRAMING_INTRO));
         assert!(mixed.contains("ENTRER | ACHAT_SUR_REPLI | SURVEILLER | ECARTER"));

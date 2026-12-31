@@ -78,15 +78,15 @@ pub(crate) struct RowAmounts {
 
 impl RowAmounts {
     /// `amount(field)` reads a Finary amount field; a missing one is derived
-    /// from the others. Held shares without a buying price (missing or 0) have
+    /// from the others (and from the quantity, when stated). Shares without a buying price (missing or 0) have
     /// an unknown cost, whatever gain comes with them.
-    fn read(quantity: f64, amount: impl Fn(&str) -> Option<f64>, gain_pct: Option<f64>) -> Self {
-        let cost = amount("buying_price").filter(|cost| *cost > 0.0 || quantity <= 0.0);
+    fn read(quantity: Option<f64>, amount: impl Fn(&str) -> Option<f64>, gain_pct: Option<f64>) -> Self {
+        let cost = amount("buying_price").filter(|cost| *cost > 0.0 || quantity.is_some_and(|q| q <= 0.0));
         let value = amount("current_value")
-            .unwrap_or_else(|| amount("current_price").unwrap_or(0.0) * quantity);
+            .unwrap_or_else(|| amount("current_price").unwrap_or(0.0) * quantity.unwrap_or(0.0));
         let price = amount("current_price")
-            .unwrap_or(if quantity > 0.0 { value / quantity } else { 0.0 });
-        let gain = cost.map(|cost| amount("current_upnl").unwrap_or(value - cost * quantity));
+            .unwrap_or(quantity.filter(|q| *q > 0.0).map_or(0.0, |q| value / q));
+        let gain = cost.zip(amount("current_upnl").or_else(|| Some(value - cost? * quantity?))).map(|(_, gain)| gain);
         let gain_pct = cost.map(|cost| {
             gain_pct.unwrap_or(if cost > 0.0 { (price / cost - 1.0) * 100.0 } else { 0.0 })
         });
@@ -137,7 +137,7 @@ fn row_eur_rate(row: &Value) -> Option<f64> {
 /// Value a `/users/me/securities` row in EUR. A display amount Finary left
 /// out is converted at the row's own rate; without a rate the line is
 /// unconverted — a native amount is never passed off as EUR.
-pub(crate) fn value_security_row(row: &Value, quantity: f64) -> ValuedRow {
+pub(crate) fn value_security_row(row: &Value, quantity: Option<f64>) -> ValuedRow {
     let native_pct = finite(row.get("current_upnl_percent"));
     let native = RowAmounts::read(quantity, |field| finite(row.get(field)), native_pct);
     let currency = row.get("security").and_then(|s| currency_code(s, "currency"));
@@ -215,13 +215,15 @@ pub(crate) fn merge_same_account_twins(rows: Vec<(String, Value)>) -> Vec<Value>
 }
 
 fn merge_twins(a: &Value, b: &Value) -> Value {
-    let (qty_a, qty_b) = (number(a, "quantite"), number(b, "quantite"));
-    if qty_b == 0.0 {
+    let empty = |row: &Value| finite(row.get("quantite")) == Some(0.0);
+    if empty(b) {
         return a.clone();
     }
-    if qty_a == 0.0 {
+    if empty(a) {
         return b.clone();
     }
+    let (qty_a, qty_b) = (number(a, "quantite"), number(b, "quantite"));
+    let quantity_known = finite(a.get("quantite")).is_some() && finite(b.get("quantite")).is_some();
     // The larger row names the line (ticker, name).
     let (main, other) = if number(b, "valeur_actuelle") > number(a, "valeur_actuelle") { (b, a) } else { (a, b) };
     let mut line = main.clone();
@@ -234,7 +236,7 @@ fn merge_twins(a: &Value, b: &Value) -> Value {
             0.0
         }
     };
-    line["quantite"] = json!(quantity);
+    line["quantite"] = json!(quantity_known.then_some(quantity));
     // A line partly without EUR price has no EUR value as a whole.
     let unconverted = unconverted_quote_currency(a).or_else(|| unconverted_quote_currency(b));
     let amounts = if unconverted.is_some() {

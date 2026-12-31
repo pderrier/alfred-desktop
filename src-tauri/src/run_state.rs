@@ -307,40 +307,23 @@ pub fn cleanup_orphaned_runs() {
     }
 }
 
-/// Load pending_recommandations + line_status from the most recent completed run
-/// (excluding current_run_id). Used by refresh_synthesis and retry_failed modes.
-pub fn load_previous_run_data(current_run_id: &str) -> (Vec<serde_json::Value>, serde_json::Value) {
-    // Find the current run's account to filter by
-    let current_account = load_run_by_id(current_run_id).ok()
-        .and_then(|r| r.get("account").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_default();
-
-    let runs = load_run_history(20).unwrap_or_default();
-    for run_summary in &runs {
+/// The account's most recent run that has recommendations (`current_run_id`
+/// excepted): the cards a run may keep, and the run `retry_failed` completes.
+pub fn load_previous_run(current_run_id: &str, current_account: &str) -> Option<serde_json::Value> {
+    for run_summary in load_run_history(20).unwrap_or_default() {
         let rid = run_summary.get("run_id").and_then(|v| v.as_str()).unwrap_or_default();
         if rid == current_run_id || rid.is_empty() { continue; }
-        // Filter by same account
         let summary_account = run_summary.get("account").and_then(|v| v.as_str()).unwrap_or("");
         if !current_account.is_empty() && summary_account != current_account { continue; }
-        if let Ok(full_run) = load_run_by_id(rid) {
-            let recs = full_run.get("pending_recommandations")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if !recs.is_empty() {
-                crate::debug_log(&format!(
-                    "[load_previous] found {} recs from run {rid} (account={summary_account})",
-                    recs.len()
-                ));
-                let line_status = full_run.get("line_status").cloned().unwrap_or_else(|| json!({}));
-                return (recs, line_status);
-            }
+        let Ok(run) = load_run_by_id(rid) else { continue };
+        let recs = run.get("pending_recommandations").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+        if recs > 0 {
+            crate::debug_log(&format!("[load_previous] {recs} recs from run {rid}"));
+            return Some(run);
         }
     }
-    crate::debug_log(&format!(
-        "[load_previous] no previous run with recs found for account={current_account}"
-    ));
-    (Vec::new(), json!({}))
+    crate::debug_log(&format!("[load_previous] no previous run with recs for {current_run_id}"));
+    None
 }
 
 pub fn load_run_history(limit: usize) -> Result<Vec<serde_json::Value>> {
@@ -920,6 +903,12 @@ pub fn reopen_line_for_reanalysis(run_id: &str, ticker: &str, progress: &str) {
     crate::run_progress::note_lines(run_id);
 }
 
+/// A line whose card was kept after a light check: done (coverage, resume,
+/// counters), and `checked` so it is never counted as analysed in this run.
+pub fn mark_line_checked(run_id: &str, ticker: &str, recommendation: &serde_json::Value) {
+    publish_line_status(run_id, ticker, json!({ "status": "done", "checked": true, "recommendation": recommendation }));
+}
+
 /// Cache + push a line status. The cache enforces monotonicity (a done line
 /// is never downgraded); a rejected write is not pushed to the UI either.
 fn publish_line_status(run_id: &str, ticker: &str, value: serde_json::Value) {
@@ -991,6 +980,8 @@ where
         "latest_export": latest_export,
         "agent_guidelines": agent_guidelines,
         "run_mode": run_mode,
+        // The user asked for every line to be analysed in full.
+        "force_full_analysis": safe_options.get("force_full_analysis").and_then(|v| v.as_bool()).unwrap_or(false),
         "market": {},
         "news": {},
         "codex_enrichments": {},

@@ -658,7 +658,6 @@ use crate::storage::read_json_file;
                     "liquidites": 990.35
                 }
             })),
-            None,
             |_method, _host, _port, path, body, _timeout_ms| {
                 if path == "/market/spot?ticker=MC&name=LVMH&isin=FR0000121014" {
                     return Ok(json!({
@@ -1197,7 +1196,7 @@ use crate::storage::read_json_file;
     /// Record that the model received `ticker`'s data in `run_id` — the exact
     /// fact `tool_get_line_data` writes (without its network enrichment).
     fn record_line_loaded(data_dir: &std::path::Path, run_id: &str, ticker: &str) {
-        crate::line_provenance::record_received(data_dir, run_id, ticker, &json!({}));
+        crate::line_provenance::record_received(data_dir, run_id, &json!({ "ticker": ticker }));
     }
 
     fn validate_rec(data_dir: &std::path::Path, run_id: &str, rec: &serde_json::Value) -> serde_json::Value {
@@ -2025,7 +2024,6 @@ use crate::storage::read_json_file;
                     "liquidites": 990.35
                 }
             })),
-            None,
             native_parallelism_test_request,
         )
         .expect("native analysis workflow should succeed");
@@ -2074,6 +2072,202 @@ use crate::storage::read_json_file;
         let latest_report = reports_dir.join("latest.json");
         assert!(latest_report.exists(), "reports/latest.json should exist");
 
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    /// What the news-reading turn of [`stable_lines_mock`] answers for every article.
+    static NEWS_CATEGORY: Mutex<&'static str> = Mutex::new("bruit");
+    static ANALYSED_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static NEWS_TURNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The model of the stable-line runs: a batch writes its cards in the
+    /// sidecar like the MCP child, the news turn classifies every article.
+    fn stable_lines_mock(prompt: &str) -> anyhow::Result<serde_json::Value> {
+        if prompt.starts_with("Tu relis, pour Alfred, les nouvelles") {
+            NEWS_TURNS.fetch_add(1, Ordering::SeqCst);
+            let mut lines: Vec<serde_json::Value> = Vec::new();
+            for line in prompt.lines() {
+                if let Some(rest) = line.strip_prefix("=== L") {
+                    lines.push(json!({ "ligne": format!("L{}", rest.split(' ').next().unwrap()), "nouvelles": [], "constat": "Rien de neuf." }));
+                } else if let Some((id, _)) = line.split_once(" | ").filter(|(id, _)| id.starts_with('A') && id.len() < 4) {
+                    let news = json!({ "id": id, "categorie": *NEWS_CATEGORY.lock().unwrap() });
+                    lines.last_mut().unwrap()["nouvelles"].as_array_mut().unwrap().push(news);
+                }
+            }
+            return Ok(json!({ "lignes": lines }));
+        }
+        let run_id = mock_run_id(prompt);
+        let state_dir = std::path::PathBuf::from(std::env::var("ALFRED_STATE_DIR").unwrap());
+        for ticker in ["MC", "SU"] {
+            if !prompt.contains(&format!("- position:{ticker} (")) {
+                continue;
+            }
+            ANALYSED_LINES.lock().unwrap().push(ticker.to_string());
+            let entry = json!({ "type": "recommendation", "line_id": format!("position:{ticker}"), "recommendation": {
+                "line_id": format!("position:{ticker}"), "ticker": ticker, "type": "position", "nom": ticker,
+                "signal": "CONSERVER", "conviction": "moderee", "synthese": format!("{ticker}: conserver."),
+                "action_recommandee": "Conserver.", "reanalyse_after": "2999-01-01",
+            }});
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().create(true).append(true)
+                .open(crate::run_state::mcp_results_path(&state_dir, &run_id))?;
+            writeln!(file, "{entry}")?;
+        }
+        Ok(json!({ "ok": true, "mock": true }))
+    }
+
+    static NEWS_EDITION: AtomicUsize = AtomicUsize::new(0);
+
+    /// [`native_parallelism_test_request`] with an article of its own per run.
+    fn stable_lines_request(
+        method: &str, host: &str, port: u16, path: &str, body: Option<&str>, timeout_ms: Option<u64>,
+    ) -> anyhow::Result<serde_json::Value> {
+        if path.contains("ticker=WLX&") {
+            return Ok(if path.starts_with("/market") {
+                json!({ "ok": true, "market": { "price": 50.0, "currency": "EUR", "pe_ratio": 12.0, "revenue_growth": 0.1,
+                    "profit_margin": 0.1, "debt_to_equity": 0.3, "source": "boursorama:spot" } })
+            } else {
+                json!({ "ok": true, "news": { "items": [{ "title": "Consensus", "source": "X", "url": "https://example.test/wlx" }] } })
+            });
+        }
+        let mut answer = native_parallelism_test_request(method, host, port, path, body, timeout_ms)?;
+        if let Some(url) = answer.pointer_mut("/news/items/0/url") {
+            *url = json!(format!("{}-{}", url.as_str().unwrap(), NEWS_EDITION.load(Ordering::SeqCst)));
+        }
+        Ok(answer)
+    }
+
+    /// Run the workflow and return the persisted run.
+    fn run_stable_lines(state_dir: &std::path::Path, options: serde_json::Value) -> serde_json::Value {
+        ANALYSED_LINES.lock().unwrap().clear();
+        NEWS_TURNS.store(0, Ordering::SeqCst);
+        NEWS_EDITION.fetch_add(1, Ordering::SeqCst);
+        let mut run_options = json!({ "portfolio_source": "csv", "account": "TEST", "agent_guidelines": "Prudence." });
+        run_options.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let initialized = initialize_analysis_run_state_with_control_plane_with(Some(&run_options), |method, _, _, path, _, _| {
+            Ok(if method == "GET" && path == "/bootstrap" {
+                json!({ "user": { "id": "u" }, "device": { "id": "d", "platform": "linux" }, "entitlements": { "plan": "dev" } })
+            } else {
+                json!({ "provider_base_url": "http://127.0.0.1:4504", "allowed_models": ["m"], "expires_at": "2999-01-01T00:00:00.000Z" })
+            })
+        })
+        .expect("run initialised");
+        let run_id = initialized["run_id"].as_str().unwrap().to_string();
+        run_options["run_id"] = json!(run_id);
+        let position = |ticker: &str, nom: &str, isin: &str, price: f64| json!({
+            "ticker": ticker, "nom": nom, "isin": isin, "quantite": 1, "prix_actuel": price,
+            "valeur_actuelle": price, "prix_revient": price, "compte": "TEST",
+        });
+        run_options["uploaded_snapshot"] = json!({
+            "positions": [
+                position("MC", "LVMH", "FR0000121014", 800.0),
+                position("SU", "Schneider Electric", "FR0000121972", 210.0),
+            ],
+            "transactions": [], "orders": [], "valeur_totale": 1010.0, "plus_value_totale": 0.0, "liquidites": 0.0,
+        });
+        crate::native_collection::execute_native_local_analysis_workflow_with(Some(run_options), stable_lines_request)
+            .expect("workflow succeeds");
+        // What the end of a run does (synthesis, or the worker of a stopped run).
+        crate::run_state_cache::flush_to_disk();
+        crate::native_mcp_analysis::line_memory_flush_now();
+        ANALYSED_LINES.lock().unwrap().sort();
+        serde_json::from_str(&fs::read_to_string(state_dir.join(format!("{run_id}.json"))).unwrap()).unwrap()
+    }
+
+    /// The whole path of a stable line, on the workflow every mode runs.
+    #[test]
+    fn a_stable_line_is_checked_and_not_analysed_again() {
+        let _guard = env_lock();
+        crate::codex::set_codex_mock(Some(stable_lines_mock));
+        crate::native_mcp_analysis::line_memory_reset_for_tests();
+        let base_dir = std::env::temp_dir().join(format!("alfred-stable-lines-{}-{}", std::process::id(), now_epoch_ms()));
+        let state_dir = base_dir.join("runtime-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(base_dir.join("reports/history")).unwrap();
+        std::env::set_var("ALFRED_STATE_DIR", &state_dir);
+        std::env::set_var("ALFRED_REPORTS_DIR", base_dir.join("reports"));
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        let analysed = || ANALYSED_LINES.lock().unwrap().clone();
+        let card = |run: &serde_json::Value, ticker: &str| {
+            run["pending_recommandations"].as_array().unwrap().iter().find(|c| c["ticker"] == ticker).cloned().expect("card")
+        };
+        let signals = |ticker: &str| {
+            let store = crate::native_collection::read_line_memory_store().unwrap();
+            let entry = crate::native_mcp_analysis::read_line_memory_entry(&store, ticker, None);
+            entry["signal_history"].as_array().map_or(0, Vec::len)
+        };
+
+        // First run: no earlier card, both lines are analysed and say so.
+        *NEWS_CATEGORY.lock().unwrap() = "bruit";
+        let first = run_stable_lines(&state_dir, json!({}));
+        assert_eq!(analysed(), ["MC", "SU"]);
+        let full = card(&first, "MC")["analyse_complete"].clone();
+        assert_eq!(full["run_id"], first["run_id"]);
+        assert_eq!((&full["prix"], &full["quantite"]), (&json!(800.0), &json!(1.0)));
+        assert!(full["contexte"].is_string());
+        let signals_before = signals("MC");
+
+        // Second run: a new article, irrelevant. Nothing is analysed.
+        for options in [json!({}), json!({ "run_mode": "refresh_synthesis" })] {
+            let second = run_stable_lines(&state_dir, options.clone());
+            assert_eq!(analysed(), Vec::<String>::new(), "{options}");
+            assert_eq!(NEWS_TURNS.load(Ordering::SeqCst), 1, "one turn for all the lines");
+            let kept = card(&second, "MC");
+            assert_eq!(kept["analyse_complete"], full, "a check never moves the full analysis");
+            assert_eq!(kept["verification"]["run_id"], second["run_id"]);
+            assert_eq!(kept["verification"]["articles_lus"], 1);
+            assert_eq!(second["line_status"]["MC"]["checked"], true);
+            let counts = crate::run_progress::count_lines(&second);
+            assert_eq!((counts.finished, counts.checked), (2, 2));
+            assert!(crate::report::missing_line_ids(&second).is_empty(), "covered");
+            assert_eq!(signals("MC"), signals_before, "a check is not a signal");
+        }
+
+        // A watchlist line follows the same rule, in the mode that reuses the
+        // last list; it holds no share.
+        let last = crate::run_state::load_previous_run("", "TEST").unwrap();
+        let mut watched = card(&last, "MC");
+        for (key, value) in [("line_id", "watchlist:WLX"), ("ticker", "WLX"), ("type", "watchlist"), ("nom", "Wlx SA")] {
+            watched[key] = json!(value);
+        }
+        watched["analyse_complete"]["prix"] = json!(50.0);
+        watched["analyse_complete"]["quantite"] = json!(0.0);
+        crate::patch_run_state_direct_with(last["run_id"].as_str().unwrap(), |state| {
+            state["watchlist"] = json!({ "items": [{ "ticker": "WLX", "nom": "Wlx SA" }] });
+            state["pending_recommandations"].as_array_mut().unwrap().push(watched.clone());
+        })
+        .unwrap();
+        crate::run_state_cache::flush_to_disk();
+        let refreshed = run_stable_lines(&state_dir, json!({ "run_mode": "refresh_synthesis" }));
+        assert_eq!(analysed(), Vec::<String>::new());
+        assert_eq!(card(&refreshed, "WLX")["verification"]["run_id"], refreshed["run_id"]);
+        assert_eq!(crate::run_progress::count_lines(&refreshed).checked, 3);
+
+        // The user asks for everything again.
+        run_stable_lines(&state_dir, json!({ "force_full_analysis": true }));
+        assert_eq!(analysed(), ["MC", "SU"]);
+
+        // … or for one line.
+        let last = run_stable_lines(&state_dir, json!({}));
+        assert_eq!(analysed(), Vec::<String>::new());
+        crate::native_mcp_analysis::request_full_analysis(last["run_id"].as_str().unwrap(), "SU", true).unwrap();
+        let forced = run_stable_lines(&state_dir, json!({}));
+        assert_eq!(analysed(), ["SU"]);
+        assert!(card(&forced, "SU").get("verification").is_none(), "analysed in full");
+        run_stable_lines(&state_dir, json!({}));
+        assert_eq!(analysed(), Vec::<String>::new(), "a request is served once");
+
+        // News that matter, then an unusable answer.
+        for category in ["resultats", "important"] {
+            *NEWS_CATEGORY.lock().unwrap() = category;
+            run_stable_lines(&state_dir, json!({}));
+            assert_eq!(analysed(), ["MC", "SU"], "{category}");
+        }
+        // A strategy change.
+        *NEWS_CATEGORY.lock().unwrap() = "bruit";
+        run_stable_lines(&state_dir, json!({ "agent_guidelines": "Offensif." }));
+        assert_eq!(analysed(), ["MC", "SU"]);
+        crate::codex::set_codex_mock(Some(codex_test_mock));
         let _ = fs::remove_dir_all(&base_dir);
     }
 
@@ -2172,7 +2366,6 @@ use crate::storage::read_json_file;
                     "liquidites": 990.35
                 }
             })),
-            None,
             native_parallelism_test_request,
         )
         .expect("native analysis workflow should succeed");
@@ -2248,7 +2441,6 @@ use crate::storage::read_json_file;
                     "liquidites": 500
                 }
             })),
-            None,
             native_parallelism_test_request,
         )
         .expect("account-scoped workflow should succeed");
@@ -2324,7 +2516,6 @@ use crate::storage::read_json_file;
                     "liquidites": 990.35
                 }
             })),
-            None,
             native_parallelism_test_request,
         )
         .expect("native analysis workflow should succeed");
@@ -2683,7 +2874,7 @@ use crate::storage::read_json_file;
         assert_eq!(
             progress["lines"],
             json!({ "total": 4, "positions": 3, "watchlist": 1, "waiting": 1, "collecting": 0,
-                    "analyzing": 1, "finished": 2, "failed": 1 })
+                    "analyzing": 1, "finished": 2, "failed": 1, "checked": 0 })
         );
         assert!(payload["result"].get("line_progress").is_none(), "one count source: the progress model");
     }
@@ -3487,7 +3678,6 @@ use crate::storage::read_json_file;
                     "transactions": [], "orders": [], "valeur_totale": 800, "plus_value_totale": 100, "liquidites": 0
                 }
             })),
-            None,
             native_parallelism_test_request,
         );
 
@@ -3548,7 +3738,6 @@ use crate::storage::read_json_file;
                 "account": "EXPORT_CSV",
                 "csv_upload": { "csv_text": csv_text }
             })),
-            None,
             |_url, _method, _timeout, _body, _auth, _retries| Ok(json!({"error": "mock"})),
         );
 
@@ -3575,7 +3764,6 @@ use crate::storage::read_json_file;
                 "account": "EXPORT_CSV",
                 "csv_upload": { "csv_text": csv_text }
             })),
-            None,
             |_url, _method, _timeout, _body, _auth, _retries| Ok(json!({"error": "mock"})),
         );
 
@@ -3642,7 +3830,6 @@ use crate::storage::read_json_file;
                 "account": "CSV_heuristic",
                 "csv_upload": { "csv_text": csv_text }
             })),
-            None,
             |_url, _method, _timeout, _body, _auth, _retries| Ok(json!({"error": "mock"})),
         );
 
@@ -3667,7 +3854,6 @@ use crate::storage::read_json_file;
                 "account": "EXPORT_CSV",
                 "csv_upload": { "csv_text": "" }
             })),
-            None,
             |_url, _method, _timeout, _body, _auth, _retries| Ok(json!({"error": "mock"})),
         );
 

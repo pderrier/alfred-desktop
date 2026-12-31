@@ -21,6 +21,7 @@ export const LINE_STATES = Object.freeze({
   analyze: { icon: "✦", label: "Analyse en cours" },
   retry: { icon: "↻", label: "Nouvelle tentative" },
   done: { icon: "✓", label: "Terminée" },
+  checked: { icon: "✓", label: "Vérifiée, analyse conservée" },
   fail: { icon: "!", label: "Échec" },
 });
 
@@ -91,6 +92,8 @@ export function reduceLine(prev, raw, { at = Date.now(), authoritative = false }
     error: next === "fail" ? String((typeof raw === "object" && raw?.error) || base.error || "") : "",
     startedAt: base.startedAt ?? (next !== "wait" ? at : null),
   };
+  // Card kept after a light check (`{status: "done", checked: true}`).
+  if (next === "done") entry.checked = base.checked || raw?.checked === true;
   if (rec?.signal) entry.signal = String(rec.signal);
   if (rec?.conviction) entry.conviction = String(rec.conviction);
   let transition = null;
@@ -127,13 +130,13 @@ export function matchesFilter(state, filter) {
 // `run_progress.rs`: `{ run_id, seq, stage, reprise_lines, lines }` with
 // stage `collect → lines → synthesis → done | failed` (monotonic) and
 // `lines = { total, positions, watchlist, waiting, collecting, analyzing,
-// finished, failed }`. Every indicator reads it; none derives its own stage
+// finished, failed, checked }`. Every indicator reads it; none derives its own stage
 // or count from raw line events.
 
 /** Stages of the strip, in order (+ `failed`, terminal). */
 export const STAGES = Object.freeze(["collect", "lines", "synthesis", "done"]);
 
-const EMPTY_LINES = Object.freeze({ total: 0, positions: 0, watchlist: 0, waiting: 0, collecting: 0, analyzing: 0, finished: 0, failed: 0 });
+const EMPTY_LINES = Object.freeze({ total: 0, positions: 0, watchlist: 0, waiting: 0, collecting: 0, analyzing: 0, finished: 0, failed: 0, checked: 0 });
 
 /** Line counts of a model (zeros when none yet). */
 export function linesOf(progress) {
@@ -163,11 +166,12 @@ export function collectedOf(lines) {
   return Math.max(0, lines.total - lines.waiting - lines.collecting);
 }
 
-/** « 23/36 lignes (31 positions + 5 watchlist) · 1 en échec » — the live counter ("" before any line). */
+/** « 23/36 lignes (31 positions + 5 watchlist) · 12 vérifiées · 1 en échec » — the live counter ("" before any line). */
 export function liveCountText(progress) {
   const l = linesOf(progress);
   if (!l.total) return "";
-  return `${l.finished}/${lineCountLabel(l)}${l.failed ? ` · ${l.failed} en échec` : ""}`;
+  const checked = l.checked ? ` · ${l.checked} vérifiée${l.checked > 1 ? "s" : ""}` : "";
+  return `${l.finished}/${lineCountLabel(l)}${checked}${l.failed ? ` · ${l.failed} en échec` : ""}`;
 }
 
 /** Counts of the line filters (`LINE_FILTERS` keys), from the model. */
@@ -268,11 +272,12 @@ export const journal = {
     const sig = signalLabel(signal);
     return { at, kind: "evt", tone: "ai", name, text: sig ? `terminé · ✦ ${sig}${conv ? ` (${conv})` : ""}` : "terminé" };
   },
+  lineChecked: (name, at) => ({ at, kind: "evt", tone: "ai", name, text: "vérifiée · rien de neuf, son analyse est conservée" }),
   lineRetry: (name, at) => ({ at, kind: "evt", tone: "warn", name, text: "nouvelle tentative après une réponse incomplète" }),
   lineFailed: (name, at) => ({ at, kind: "evt", tone: "bad", name, text: "en échec · la ligne sera reprise à la prochaine analyse" }),
   collectionDone: (lines, at) => ({ at, kind: "evt", tone: "data", text: `◧ Collecte terminée · ${lineCountLabel(lines)}` }),
   repriseStarted: (count, at) => ({ at, kind: "evt", tone: "warn", text: `↻ Reprise de ${count} ligne${count > 1 ? "s" : ""} non couverte${count > 1 ? "s" : ""} avant la synthèse` }),
-  synthesisStarted: (at) => ({ at, kind: "evt", tone: "ai", text: "✦ Toutes les lignes sont analysées · synthèse du plan en cours" }),
+  synthesisStarted: (at) => ({ at, kind: "evt", tone: "ai", text: "✦ Toutes les lignes sont prêtes · synthèse du plan en cours" }),
   runStopped: (at) => ({ at, kind: "evt", tone: "warn", text: "Analyse arrêtée par toi · les lignes terminées sont conservées" }),
   runFailed: (at) => ({ at, kind: "evt", tone: "bad", text: "L'analyse s'est arrêtée sur une erreur · les lignes terminées sont conservées" }),
   runDone: (at) => ({ at, kind: "evt", tone: "ai", text: "✦ Synthèse prête · résultat disponible" }),
@@ -343,7 +348,7 @@ export function describeActivity(label) {
   if ((m = s.match(/^refining analysis \(step (\d+)\)$/))) return { kind: "think", text: `affine l'analyse (étape ${m[1]})` };
   if ((m = s.match(/^round (\d+)$/))) return { kind: "step", text: `échange n° ${m[1]} avec le modèle` };
   if ((m = s.match(/^retry (\d+)\/(\d+)$/))) return { kind: "retry", text: `nouvelle tentative ${m[1]}/${m[2]}` };
-  if ((m = s.match(/^fixing:\s*(.+)$/))) return { kind: "retry", text: `corrige : ${m[1]}` };
+  if (/^fixing:/.test(s)) return { kind: "retry", text: "corrige sa fiche" };
   if ((m = s.match(/^banning noise:\s*(.+)$/))) return { kind: "step", text: `écarte une actualité hors sujet (${m[1]})` };
   const STEPS = {
     "writing recommendation": ["write", "rédige la recommandation"],
@@ -359,6 +364,7 @@ export function describeActivity(label) {
     "sharing insights": ["step", "retient ce qu'il a appris"],
     "caching deep news": ["step", "met en mémoire l'actualité"],
     composing: ["write", "rédige"],
+    "relit les nouvelles": ["step", "relit les nouvelles"],
   };
   const known = STEPS[s];
   return known ? { kind: known[0], text: known[1] } : { kind: "step", text: s };

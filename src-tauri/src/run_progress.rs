@@ -66,6 +66,8 @@ pub struct LineCounts {
     /// Done + failed: the line will not move any more in this pass.
     pub finished: usize,
     pub failed: usize,
+    /// Of the finished ones: card kept after a light check, not analysed again.
+    pub checked: usize,
 }
 
 /// The derived progress of one run.
@@ -104,7 +106,7 @@ pub enum Signal {
 pub fn stage_of(orchestrator_stage: &str) -> Option<Stage> {
     match orchestrator_stage {
         "starting" | "finary_fetching" | "snapshot_received" | "enriching_market" | "collecting_data" => Some(Stage::Collect),
-        "analyzing_lines" | "analyzing_stale" | COVERAGE_REPRISE_STAGE => Some(Stage::Lines),
+        "analyzing_lines" | COVERAGE_REPRISE_STAGE => Some(Stage::Lines),
         "llm_generating" => Some(Stage::Synthesis),
         "completed" | "completed_degraded" => Some(Stage::Done),
         "failed" => Some(Stage::Failed),
@@ -192,7 +194,10 @@ pub fn count_lines(state: &Value) -> LineCounts {
         }
         let status = crate::run_state_cache::line_status_of(value);
         match crate::run_state_cache::line_status_rank(status) {
-            2 => c.finished += 1,
+            2 => {
+                c.finished += 1;
+                c.checked += usize::from(value.get("checked").and_then(Value::as_bool) == Some(true));
+            }
             1 => {
                 c.finished += 1;
                 c.failed += 1;
@@ -372,7 +377,7 @@ mod tests {
                 "BBB": {"status": "collecting"},
                 "CCC": {"status": "analyzing", "progress": "loading context…"},
                 "DDD": {"status": "repairing"},
-                "EEE": "done",
+                "EEE": {"status": "done", "checked": true},
                 "FFF": {"status": "failed", "error": "x"},
                 "GGG": "completed",
                 "WLA": {"status": "analyzing"},
@@ -380,7 +385,7 @@ mod tests {
             },
         });
         let c = count_lines(&state);
-        assert_eq!(c, LineCounts { total: 10, positions: 8, watchlist: 2, waiting: 2, collecting: 1, analyzing: 3, finished: 4, failed: 2 });
+        assert_eq!(c, LineCounts { total: 10, positions: 8, watchlist: 2, waiting: 2, collecting: 1, analyzing: 3, finished: 4, failed: 2, checked: 1 });
         assert_eq!(count_lines(&json!({})), LineCounts::default());
     }
 
@@ -440,15 +445,15 @@ mod tests {
         let stages: Vec<Value> = every_stage().iter().map(|s| serde_json::to_value(s).unwrap()).collect();
         assert_eq!(Value::Array(stages), fixture["stages"], "stage enum values");
 
-        let lines = |total, positions, watchlist, waiting, collecting, analyzing, finished, failed| LineCounts {
-            total, positions, watchlist, waiting, collecting, analyzing, finished, failed,
+        let lines = |total, positions, watchlist, waiting, collecting, analyzing, finished, failed, checked| LineCounts {
+            total, positions, watchlist, waiting, collecting, analyzing, finished, failed, checked,
         };
         let models = [
-            (Stage::Collect, None, lines(36, 31, 5, 30, 6, 0, 0, 0)),
-            (Stage::Lines, Some(2), lines(36, 31, 5, 0, 0, 2, 34, 1)),
-            (Stage::Synthesis, None, lines(12, 12, 0, 0, 0, 0, 12, 0)),
-            (Stage::Done, None, lines(12, 12, 0, 0, 0, 0, 12, 0)),
-            (Stage::Failed, None, lines(2, 1, 1, 0, 0, 0, 2, 1)),
+            (Stage::Collect, None, lines(36, 31, 5, 30, 6, 0, 0, 0, 0)),
+            (Stage::Lines, Some(2), lines(36, 31, 5, 0, 0, 2, 34, 1, 12)),
+            (Stage::Synthesis, None, lines(12, 12, 0, 0, 0, 0, 12, 0, 0)),
+            (Stage::Done, None, lines(12, 12, 0, 0, 0, 0, 12, 0, 0)),
+            (Stage::Failed, None, lines(2, 1, 1, 0, 0, 0, 2, 1, 0)),
         ];
         let samples = fixture["samples"].as_array().unwrap();
         assert_eq!(samples.len(), models.len());

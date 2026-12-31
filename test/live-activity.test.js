@@ -49,7 +49,7 @@ test("native streaming labels: reasoning preview, byte counter, text tail", () =
 
 test("MCP tool and retry labels; unknown labels shown as they are; empty is nothing", () => {
   assert.deepEqual(describeActivity("loading context…"), { kind: "step", text: "charge les données de la ligne" });
-  assert.deepEqual(describeActivity("fixing: synthese_too_short"), { kind: "retry", text: "corrige : synthese_too_short" });
+  assert.deepEqual(describeActivity("fixing: synthese_too_short"), { kind: "retry", text: "corrige sa fiche" }, "a validator code is not a sentence for the user");
   assert.deepEqual(describeActivity("retry 1/2…"), { kind: "retry", text: "nouvelle tentative 1/2" });
   assert.deepEqual(describeActivity("something new…"), { kind: "step", text: "something new" });
   assert.equal(describeActivity(""), null);

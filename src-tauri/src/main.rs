@@ -20,8 +20,6 @@ mod native_collection;
 mod native_collection_dispatch;
 #[path = "services/native_collection_helpers.rs"]
 mod native_collection_helpers;
-#[path = "services/native_collection_modes.rs"]
-mod native_collection_modes;
 // Finary archived-history accounts / deleted positions / user-hidden accounts.
 #[path = "services/finary_account_visibility.rs"]
 mod finary_account_visibility;
@@ -29,9 +27,12 @@ mod finary_account_visibility;
 mod finary_valuation;
 #[path = "services/operation_match.rs"]
 mod operation_match;
-// P0-58 (2026-05-23) — re-analysis predicate (date / cold / drift / news).
+// Whether a line already analysed is analysed in full again, and the light
+// check of the lines that are not.
 #[path = "services/force_reanalyse.rs"]
 mod force_reanalyse;
+#[path = "services/stable_lines.rs"]
+mod stable_lines;
 #[path = "services/native_line_analysis.rs"]
 mod native_line_analysis;
 // P2-24 (2026-05-23) — cross-portfolio signal accuracy aggregator.
@@ -47,6 +48,7 @@ mod sqlite_migrations;
 mod agentos_artifacts;
 mod alfred_api_client;
 mod analysis_ops;
+mod card_figures;
 mod chat_context;
 mod chat_wizard;
 mod cli;
@@ -66,6 +68,7 @@ mod llm_prompts;
 mod llm_usage;
 mod mcp_progress_relay;
 mod mcp_server;
+mod model_text;
 mod net;
 #[path = "services/macro_briefing.rs"]
 mod macro_briefing;
@@ -766,6 +769,18 @@ async fn get_discussion_memory_local(scope: chat_context::ChatScope) -> Result<s
         .map_err(|e| e.to_string())
 }
 
+/// Ask for (or withdraw) a full analysis of a line at the next run.
+#[tauri::command]
+async fn request_full_analysis_local(run_id: String, ticker: String, requested: bool) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_mcp_analysis::request_full_analysis(&run_id, &ticker, requested)
+            .map(|requested| serde_json::json!({ "ok": true, "requested": requested }))
+    })
+    .await
+    .map_err(|e| format!("request_full_analysis_failed:join:{e}"))?
+    .map_err(|e| e.to_string())
+}
+
 /// Save what the user kept of a discussion (line or account memory).
 #[tauri::command]
 async fn save_discussion_memory_local(
@@ -1330,6 +1345,7 @@ fn run_tauri_app() -> anyhow::Result<()> {
             summarize_discussion_local,
             get_discussion_memory_local,
             save_discussion_memory_local,
+            request_full_analysis_local,
             repair_line_memory_local,
             get_stale_positions_local,
             get_signal_scorecard_local,

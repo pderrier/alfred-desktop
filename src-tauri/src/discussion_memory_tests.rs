@@ -105,7 +105,10 @@ fn a_note_saved_from_a_chat_survives_runs_and_reaches_every_prompt() {
     // Line analysis: native prompt section, codex tool view.
     assert!(llm_prompts::build_memory_section(Some(&kept)).contains(NOTE));
     assert_eq!(crate::line_memory_view::llm_view(&kept)["user_action"]["note"], NOTE);
-    let batch = nma::build_batch_prompt("run-2", &[("ACME".into(), "Acme SA".into(), "position".into())]);
+    let batch = nma::build_batch_prompt(
+        "run-2",
+        &[nma::BatchLine { ticker: "ACME".into(), nom: "Acme SA".into(), line_type: "position".into(), data: json!({}) }],
+    );
     assert!(batch.contains("line_memory.user_action") && batch.contains(user_memory::USER_WORDS_RULE));
     // Synthesis, both modes; chat about the line and about the portfolio.
     let second = run("run-2", "Compte Demo A");

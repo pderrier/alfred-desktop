@@ -66,7 +66,8 @@ fn push_ticker_issue(
 /// race (the in-memory cache and direct-to-disk compose writes can momentarily
 /// disagree on `watchlist.items`):
 ///
-/// 1. **Declared inputs** — `portfolio.positions[]` + `watchlist.items[]`. The
+/// 1. **Declared inputs** — `portfolio.positions[]` (sold lines excepted) +
+///    `watchlist.items[]`. The
 ///    canonical source: these are the rows fed to the dispatch worker.
 /// 2. **Corroborated recommendations** — any `pending_recommandations[]` entry
 ///    whose bare ticker also has a `line_status` entry. A recommendation only
@@ -89,7 +90,7 @@ pub fn derive_expected_line_ids(run_state: &serde_json::Value) -> Vec<String> {
     ] {
         for row in rows.unwrap_or(&Vec::new()) {
             let ticker = safe_upper(row.get("ticker"));
-            if ticker.is_empty() {
+            if ticker.is_empty() || crate::native_collection_helpers::is_sold_line(row) {
                 continue;
             }
             let line_id = format!("{line_type}:{ticker}");

@@ -568,6 +568,12 @@ fn tool_get_run_context(data_dir: &Path, params: &Value) -> Result<Value> {
 }
 
 /// Cap news articles: keep cached deep summaries first, then most recent, up to max.
+/// The news a line's analysis is given: 5 articles at most, cached deep
+/// summaries first.
+pub(crate) fn served_news(news: &Value) -> Value {
+    cap_news_articles(news, 5)
+}
+
 fn cap_news_articles(news: &Value, max: usize) -> Value {
     let articles_key = if news.get("items").is_some() { "items" }
         else if news.get("articles").is_some() { "articles" }
@@ -808,14 +814,14 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         .cloned()
         .unwrap_or(Value::Null);
 
-    // News for this ticker — cap at 5 articles, prioritize cached deep summaries
+    // News for this ticker
     let news = {
         let raw = run_state
             .get("news")
             .and_then(|n| n.get(&ticker).or_else(|| n.get(&ticker.to_lowercase())))
             .cloned()
             .unwrap_or(Value::Null);
-        cap_news_articles(&raw, 5)
+        served_news(&raw)
     };
 
     // Shared insights — fetch from API (always fresh, not from run_state)
@@ -936,9 +942,7 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         &cot_data,
         &line_memory,
     );
-    crate::line_provenance::record_received(data_dir, &run_id, &ticker, &collection_quality);
-
-    Ok(json!({
+    let line_data = json!({
         "line_id": line_id,
         "line_type": line_type,
         "ticker": ticker,
@@ -963,7 +967,9 @@ fn tool_get_line_data(data_dir: &Path, params: &Value) -> Result<Value> {
         // Strategy coherence (A1): the investor's strategy, the cash and the
         // line's weight, so the line is judged against the portfolio.
         "portfolio_context": crate::strategy_context::line_portfolio_context(&run_state, &ticker),
-    }))
+    });
+    crate::line_provenance::record_received(data_dir, &run_id, &line_data);
+    Ok(line_data)
 }
 
 /// Build the per-block `collection_quality` sub-object surfaced in the line
@@ -1346,6 +1352,22 @@ fn tool_validate_recommendation(data_dir: &Path, params: &Value) -> Result<Value
         .map(|rs| !as_text(rs.get("agent_guidelines")).trim().is_empty())
         .unwrap_or(false);
     hard_issues.extend(crate::strategy_context::strategy_conformity_issue(&rec, has_guidelines));
+    // Amounts of the card: a level that is a share price, and no price or cost
+    // of another line of the same conversation (`card_figures`).
+    let (own_figures, other_figures) = crate::line_provenance::served_figures(
+        data_dir,
+        &run_id,
+        &crate::line_provenance::recommendation_ticker(&rec),
+    );
+    hard_issues.extend(crate::card_figures::foreign_amount_issues(&rec, &own_figures, &other_figures));
+    let level = crate::card_figures::checked_level(&own_figures, &rec);
+    if !matches!(level, crate::card_figures::KeyLevel::Price(..)) {
+        // Also once the retries are spent: only a share price is ever stored.
+        rec["niveau_cle"] = Value::Null;
+    }
+    if let crate::card_figures::KeyLevel::Invalid(issue) = level {
+        hard_issues.push(issue);
+    }
 
     // Re-derive these locals — they're used by progress events below.
     let synthese = as_text(rec.get("synthese"));
@@ -1800,8 +1822,17 @@ fn tool_get_line_dossier(data_dir: &Path, params: &Value) -> Result<Value> {
 
 // ── Tool dispatch ───────────────────────────────────────────────────────────
 
-/// Every tool by name: the MCP server and the native backend share it.
+/// Run a tool with its arguments and its result free of zero-width characters
+/// (`model_text`). Shared by the MCP server and the native backend.
 fn run_tool(data_dir: &Path, name: &str, arguments: &Value) -> Result<Value> {
+    let mut arguments = arguments.clone();
+    crate::model_text::strip_zero_width(&mut arguments);
+    let mut result = run_named_tool(data_dir, name, &arguments)?;
+    crate::model_text::strip_zero_width(&mut result);
+    Ok(result)
+}
+
+fn run_named_tool(data_dir: &Path, name: &str, arguments: &Value) -> Result<Value> {
     match name {
         "get_run_context" => tool_get_run_context(data_dir, arguments),
         "get_line_data" => tool_get_line_data(data_dir, arguments),

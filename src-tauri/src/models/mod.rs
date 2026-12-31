@@ -17,7 +17,8 @@ pub struct Position {
     /// it for Yahoo/News/Sector/COT/Technicals upstream queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_symbol: Option<String>,
-    pub quantite: f64,
+    /// `None` (JSON null) = the source states no quantity: not a sale (0).
+    pub quantite: Option<f64>,
     pub prix_actuel: f64,
     /// `None` (JSON null) = unknown cost, hence unknown gain: never 0, which
     /// would read as free shares.

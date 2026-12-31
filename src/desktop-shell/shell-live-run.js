@@ -132,7 +132,7 @@ function applyLine(ticker, raw, authoritative) {
   if (entry.state !== "wait" && live.firstStartAt == null) live.firstStartAt = now;
   if (transition === "done") {
     live.latestDone = nameOf(t);
-    live.journal = pushJournal(live.journal, journal.lineDone(nameOf(t), entry.signal, entry.conviction, now));
+    live.journal = pushJournal(live.journal, entry.checked ? journal.lineChecked(nameOf(t), now) : journal.lineDone(nameOf(t), entry.signal, entry.conviction, now));
   }
   if (transition === "retry") live.journal = pushJournal(live.journal, journal.lineRetry(nameOf(t), now));
   if (transition === "fail") live.journal = pushJournal(live.journal, journal.lineFailed(nameOf(t), now));
@@ -320,7 +320,7 @@ function stageHtml(s) {
 }
 
 function lineHtml(ticker, entry) {
-  const st = LINE_STATES[entry.state];
+  const st = LINE_STATES[entry.state === "done" && entry.checked ? "checked" : entry.state];
   const open = canOpenLineDetail(entry);
   let right;
   if (entry.state === "done") {

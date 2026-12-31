@@ -108,7 +108,9 @@ pub fn summary_from_run_state(run_state: &Value) -> Value {
             .and_then(|v| v.as_str()).unwrap_or(""),
         "finished_at": orch.get("finished_at").and_then(|v| v.as_str()),
         "positions_count": portfolio.get("positions")
-            .and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter(|p| !crate::native_collection_helpers::is_sold_line(p)).count())
+            .unwrap_or(0),
         "recommendation_count": reco_count,
         "valeur_totale": portfolio.get("valeur_totale").and_then(|v| v.as_f64()).unwrap_or(0.0),
         "error_code": orch.get("error_code").and_then(|v| v.as_str()),

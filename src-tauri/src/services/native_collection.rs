@@ -13,7 +13,7 @@ use crate::{
 
 use crate::native_collection_helpers::{
     aggregate_cash_by_currency, as_array, as_text, build_collection_state, build_holdings_metadata,
-    build_portfolio_summary, diagnose_run_quality, extract_with_pattern, infer_issue_code,
+    build_portfolio_summary, diagnose_run_quality, extract_with_pattern, infer_issue_code, is_sold_line,
     normalize_csv_snapshot, normalize_finary_snapshot, parse_fr_number, parse_number_with_format,
     ticker_from_resolved, validate_isin, HttpRequestFn, CSV_HIGH_PRICE_WHITELIST,
     CSV_PRICE_OUTLIER_THRESHOLD_EUR,
@@ -338,7 +338,7 @@ fn execute_spec(spec: &CsvParsingSpec, rows: &[Vec<String>], _headers: &[String]
                         nom: if name_raw.is_empty() { ticker.clone() } else { name_raw },
                         isin: if isin_raw.is_empty() { None } else { Some(isin_raw) },
                         resolved_symbol: None,
-                        quantite: quantity,
+                        quantite: Some(quantity),
                         prix_actuel,
                         valeur_actuelle,
                         prix_revient: Some(prix_revient),
@@ -577,7 +577,7 @@ fn parse_positions_text(text: &str, account_name: &str) -> Result<Value> {
                 nom,
                 isin: if isin.trim().is_empty() { None } else { Some(isin) },
                 resolved_symbol: None,
-                quantite,
+                quantite: Some(quantite),
                 prix_actuel: parse_fr_number(&cols[3]),
                 valeur_actuelle,
                 prix_revient: Some(parse_fr_number(&cols[6])),
@@ -1090,7 +1090,7 @@ fn reconcile_transactions(transactions: &[CsvTransaction], account: &str) -> Val
                 nom: if acc.name.is_empty() { acc.ticker.clone() } else { acc.name.clone() },
                 isin: if acc.isin.is_empty() { None } else { Some(acc.isin.clone()) },
                 resolved_symbol: None,
-                quantite: acc.quantity,
+                quantite: Some(acc.quantity),
                 prix_actuel: 0.0,      // Filled by enrichment pipeline
                 prix_revient: Some(prix_revient),
                 valeur_actuelle: 0.0,   // Filled by enrichment pipeline
@@ -2846,7 +2846,7 @@ fn map_security_to_position(row: &Value) -> Value {
     let security = row.get("security").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let account = row.get("account").or_else(|| row.get("bank_account"))
         .and_then(|v| v.as_object()).cloned().unwrap_or_default();
-    let quantity = row.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let quantity = row.get("quantity").and_then(|v| v.as_f64()).filter(|q| q.is_finite());
     let valued = crate::finary_valuation::value_security_row(row, quantity);
     let symbol = security.get("symbol").and_then(|v| v.as_str()).unwrap_or_default().trim();
     let isin = security.get("isin").and_then(|v| v.as_str()).unwrap_or_default();
@@ -2873,6 +2873,9 @@ fn map_security_to_position(row: &Value) -> Value {
         position_type: None,
     }).unwrap_or_default();
     valued.stamp(&mut position);
+    if quantity == Some(0.0) {
+        position[crate::native_collection_helpers::SOLD_LINE_FIELD] = json!(true);
+    }
     position
 }
 
@@ -3380,6 +3383,7 @@ fn apply_collection_result(
     source_details: &Value,
     run_id: &str,
     mcp_dispatch: &mut crate::native_mcp_analysis::McpBatchDispatchQueue,
+    gate: &mut crate::stable_lines::StableLineGate,
     cross_account_context: Option<&Value>,
 ) -> Result<()> {
     let ticker = result.ticker;
@@ -3490,12 +3494,37 @@ fn apply_collection_result(
     // P1-2: granular stage of the per-line collection ticks (early-run
     // « Cours marché » popup); the counts come from the run progress model.
     set_native_run_stage(run_id, "enriching_market")?;
-    let _ = crate::update_line_status(run_id, &ticker, "analyzing");
     let name = result.hydrated_row.get("nom").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let line_type = result.hydrated_row.get("type").and_then(|v| v.as_str()).unwrap_or("position").to_string();
-    mcp_dispatch.push(crate::native_mcp_analysis::McpLinePacket {
-        ticker, nom: name, line_type,
-    })?;
+    route_collected_line(
+        run_id,
+        crate::native_mcp_analysis::McpLinePacket { ticker, nom: name, line_type },
+        &result.hydrated_row,
+        result.articles,
+        gate,
+        mcp_dispatch,
+    )
+}
+
+/// Send a collected line to the analysis, unless its card may still stand (the
+/// gate holds it until its news are read).
+fn route_collected_line(
+    run_id: &str,
+    packet: crate::native_mcp_analysis::McpLinePacket,
+    row: &Value,
+    articles: Vec<Value>,
+    gate: &mut crate::stable_lines::StableLineGate,
+    mcp_dispatch: &mut crate::native_mcp_analysis::McpBatchDispatchQueue,
+) -> Result<()> {
+    let line = crate::stable_lines::CollectedLine {
+        resolved_symbol: Some(as_text(row.get("resolved_symbol"))).filter(|s| !s.is_empty()),
+        quantity: row.get("quantite").and_then(|v| v.as_f64()),
+        articles,
+        packet,
+    };
+    let Some(packet) = gate.route(line) else { return Ok(()) };
+    let _ = crate::update_line_status(run_id, &packet.ticker, "analyzing");
+    mcp_dispatch.push(packet)?;
     Ok(())
 }
 
@@ -3523,6 +3552,7 @@ fn apply_watchlist_collection_result(
     source_details: &Value,
     run_id: &str,
     mcp_dispatch: &mut crate::native_mcp_analysis::McpBatchDispatchQueue,
+    gate: &mut crate::stable_lines::StableLineGate,
     cross_account_context: Option<&Value>,
 ) -> Result<()> {
     let wl_ticker = result.ticker.clone();
@@ -3553,19 +3583,19 @@ fn apply_watchlist_collection_result(
         cross_account_context,
     );
     crate::native_line_analysis::persist_native_collection_state(run_id, &partial_collection_state)?;
-    let _ = crate::update_line_status(run_id, &wl_ticker, "analyzing");
     let nom = as_text(result.hydrated_row.get("nom"));
-    mcp_dispatch.push(crate::native_mcp_analysis::McpLinePacket {
-        ticker: wl_ticker,
-        nom,
-        line_type: "watchlist".to_string(),
-    })?;
-    Ok(())
+    route_collected_line(
+        run_id,
+        crate::native_mcp_analysis::McpLinePacket { ticker: wl_ticker, nom, line_type: "watchlist".to_string() },
+        &result.hydrated_row,
+        result.articles,
+        gate,
+        mcp_dispatch,
+    )
 }
 
 pub(crate) fn execute_native_local_analysis_workflow_with(
     options: Option<Value>,
-    llm_token: Option<&str>,
     request_fn: HttpRequestFn,
 ) -> Result<Value> {
     let payload = options.unwrap_or_else(|| json!({}));
@@ -3717,17 +3747,18 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
     let run_mode = as_text(run_state.get("run_mode"));
     let run_mode = if run_mode.is_empty() { "full_run".to_string() } else { run_mode };
 
-    // ── refresh_synthesis mode: skip line analysis, inject previous recommendations ──
-    if run_mode == "refresh_synthesis" {
-        return crate::native_collection_modes::execute_refresh_synthesis_mode(
-            &run_id, &snapshot, &positions, &portfolio_source, &source_ingestion_status, &source_details,
-            &payload, llm_token, request_fn,
-        );
-    }
+    // The cards of the account's last run: what `retry_failed` completes, and
+    // what the stable lines of any other run keep.
+    let previous_run = crate::run_state::load_previous_run(&run_id, &target_account);
+    // `refresh_synthesis` = the same run on the watchlist of the last one: no
+    // suggestion, no confirmation.
+    let refresh_only = run_mode == "refresh_synthesis";
 
     // ── retry_failed mode: re-analyze only failed/aborted lines ──
     let positions = if run_mode == "retry_failed" {
-        let (prev_recs, prev_line_status) = crate::run_state::load_previous_run_data(&run_id);
+        let of_previous = |key: &str| previous_run.as_ref().and_then(|p| p.get(key)).cloned();
+        let prev_recs = of_previous("pending_recommandations").unwrap_or_else(|| json!([]));
+        let prev_line_status = of_previous("line_status").unwrap_or_else(|| json!({}));
         // Inject existing good recommendations into new run state
         let _ = patch_run_state_direct_with(&run_id, |rs| {
             if let Some(obj) = rs.as_object_mut() {
@@ -3843,9 +3874,18 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         request_fn,
     );
     let mut collection_completed = 0usize;
+    let mut gate = crate::stable_lines::StableLineGate::new(
+        &run_state,
+        previous_run.as_ref(),
+        &data_dir,
+        Arc::clone(&line_memory_store),
+        run_state.get("force_full_analysis").and_then(|v| v.as_bool()).unwrap_or(false),
+        &now_iso_string(),
+    )?;
 
-    // Initialize all positions as "waiting"
-    for row in &positions {
+    // Initialize all positions as "waiting" (a sold line is not analysed: no
+    // status, so no count includes it)
+    for row in positions.iter().filter(|row| !is_sold_line(row)) {
         let ticker = as_text(row.get("ticker"));
         if !ticker.is_empty() {
             let _ = crate::update_line_status(&run_id, &ticker, "waiting");
@@ -3879,10 +3919,11 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         .to_string();
     let wl_held_tickers: Vec<String> = positions
         .iter()
+        .filter(|p| !is_sold_line(p))
         .map(|p| as_text(p.get("ticker")))
         .filter(|t| !t.is_empty())
         .collect();
-    let watchlist_handle = std::thread::spawn(move || {
+    let watchlist_handle = (!refresh_only).then(|| std::thread::spawn(move || {
         let portfolio_summary = json!({
             "valeur_totale": wl_snapshot.get("valeur_totale").cloned().unwrap_or_else(|| json!(0.0)),
             "liquidites": wl_snapshot.get("liquidites").cloned().unwrap_or_else(|| json!(0.0)),
@@ -3939,7 +3980,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         } else {
             Some((candidates, wl_account, wl_feedback))
         }
-    });
+    }));
 
     // Collect + analyze positions
     for (index, row) in positions.iter().enumerate() {
@@ -3947,6 +3988,14 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
             return Err(anyhow!("run_aborted:analysis stopped by user"));
         }
         let ticker = as_text(row.get("ticker"));
+        // Nothing held any more: the row stays in the portfolio, as fetched.
+        if is_sold_line(row) {
+            crate::debug_log(&format!("[collection] {ticker}: no share held (stated by Finary) — not analysed"));
+            positions_by_index[index] = Some(row.clone());
+            incremental_positions.push(row.clone());
+            collection_completed += 1;
+            continue;
+        }
         // P0-77b — honour the CSV confirm modal's `enrichment_disabled`
         // flag. Rows marked "skip" or "cash_equivalent" by the user must
         // bypass collection (no market lookup, no news, no LLM analysis)
@@ -4002,6 +4051,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 &source_details,
                 &run_id,
                 &mut mcp_dispatch,
+                &mut gate,
                 Some(&cross_account_context),
             )?;
             if crate::run_state_cache::should_flush() {
@@ -4031,6 +4081,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
             &source_details,
             &run_id,
             &mut mcp_dispatch,
+            &mut gate,
             Some(&cross_account_context),
         )?;
         if crate::run_state_cache::should_flush() {
@@ -4038,21 +4089,35 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         }
     }
 
+    // Every position is collected: read the news of the held ones.
+    for packet in gate.settle()? {
+        mcp_dispatch.push(packet)?;
+    }
+
     // Positions done — join watchlist thread, run the mid-run confirmation
     // gate (D2), then inject the CONFIRMED items into the same pipeline.
-    if let Ok(Some((candidate_items, account, account_feedback))) = watchlist_handle.join() {
-        // Watchlist Curation v2 (D2) — confirmation gate. We are at the natural
-        // pause point: positions are analysed, watchlist line analysis has not
-        // started. Emit the candidate list to the UI, then block up to ~45 s
-        // for the user's confirmed set. On timeout we proceed with the
-        // candidates as-is; on cancel we abort cleanly; on confirmation we use
-        // the submitted set (already persisted by `run_watchlist_confirm`).
-        let watchlist_items = resolve_watchlist_confirmation(
-            &run_id,
-            &account,
-            &account_feedback,
-            candidate_items,
-        )?;
+    let watchlist_items = match watchlist_handle.map(|handle| handle.join()) {
+        Some(Ok(Some((candidate_items, account, account_feedback)))) => {
+            // Watchlist Curation v2 (D2) — confirmation gate. We are at the natural
+            // pause point: positions are analysed, watchlist line analysis has not
+            // started. Emit the candidate list to the UI, then block up to ~45 s
+            // for the user's confirmed set. On timeout we proceed with the
+            // candidates as-is; on cancel we abort cleanly; on confirmation we use
+            // the submitted set (already persisted by `run_watchlist_confirm`).
+            resolve_watchlist_confirmation(&run_id, &account, &account_feedback, candidate_items)?
+        }
+        Some(_) => Vec::new(),
+        // refresh_synthesis: the last run's list, minus what was bought since.
+        None => as_array(previous_run.as_ref().and_then(|p| p.pointer("/watchlist/items")))
+            .into_iter()
+            .filter(|item| {
+                let ticker = as_text(item.get("ticker"));
+                !positions.iter().any(|p| !is_sold_line(p) && as_text(p.get("ticker")).eq_ignore_ascii_case(&ticker))
+            })
+            .cloned()
+            .collect(),
+    };
+    {
         let wl_count = watchlist_items.len();
         if wl_count == 0 {
             // User unchecked everything (or empty after confirmation) — nothing
@@ -4081,7 +4146,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 "isin": as_text(item.get("isin")), "type": "watchlist",
                 "quantite": 0, "prix_actuel": 0, "valeur_actuelle": 0,
                 "prix_revient": 0, "plus_moins_value": 0, "plus_moins_value_pct": 0,
-                "compte": account,
+                "compte": target_account,
             });
             let resolved = as_text(item.get("resolved_symbol"));
             if !resolved.is_empty() {
@@ -4106,6 +4171,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                     &source_details,
                     &run_id,
                     &mut mcp_dispatch,
+                    &mut gate,
                     Some(&cross_account_context),
                 )?;
                 if crate::run_state_cache::should_flush() {
@@ -4131,6 +4197,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                     &source_details,
                     &run_id,
                     &mut mcp_dispatch,
+                    &mut gate,
                     Some(&cross_account_context),
                 )?;
                 if crate::run_state_cache::should_flush() {
@@ -4138,6 +4205,10 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
                 }
             }
         }
+    }
+
+    for packet in gate.settle()? {
+        mcp_dispatch.push(packet)?;
     }
 
     // Flush remaining batched lines and wait for all MCP turns to complete
@@ -4175,6 +4246,7 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         "result": {
             "ok": true,
             "run_id": run_id,
+            "run_mode": run_mode,
             "collection": {
                 "ok": true,
                 "run_id": run_id,
@@ -4197,8 +4269,6 @@ pub(crate) fn execute_native_local_analysis_workflow_with(
         }
     }))
 }
-
-// Refresh+synthesis mode implementation moved to native_collection_modes.rs
 
 fn native_request_fn(
     method: &str,
@@ -4298,11 +4368,8 @@ fn urlencoding_decode(input: &str) -> String {
     result
 }
 
-pub fn execute_native_local_analysis_workflow(
-    options: Option<Value>,
-    llm_token: Option<&str>,
-) -> Result<Value> {
-    execute_native_local_analysis_workflow_with(options, llm_token, native_request_fn)
+pub fn execute_native_local_analysis_workflow(options: Option<Value>) -> Result<Value> {
+    execute_native_local_analysis_workflow_with(options, native_request_fn)
 }
 
 // ── Test-only public wrappers ──────────────────────────────────────
@@ -5634,6 +5701,28 @@ mod finary_currency_tests {
         assert!(near(&snap["valeur_totale"], 300.0), "120 + 180 EUR");
         assert!(near(&snap["accounts"][0]["total_value"], 300.0));
         assert!(near(&snap["accounts"][0]["total_gain"], 10.0), "-80 + 90 EUR");
+    }
+
+    /// A sale is a quantity Finary states as 0; a quantity it does not give
+    /// used to read as 0 too.
+    #[test]
+    fn only_a_stated_zero_quantity_is_a_sold_line() {
+        let mut unknown = row(CTO, "UNK", "FR0000000002", "EUR", 3.0, 10.0, 12.0, None);
+        unknown.as_object_mut().unwrap().remove("quantity");
+        let snap = snapshot(vec![
+            row(CTO, "SOLD", "FR0000000001", "EUR", 0.0, 10.0, 12.0, None),
+            unknown,
+            row(CTO, "HELD", "FR0000000003", "EUR", 3.0, 10.0, 12.0, None),
+            row(CTO, "OLD", "FR0000000004", "EUR", 0.0, 10.0, 12.0, None),
+            row(CTO, "NEW", "FR0000000004", "EUR", 2.0, 10.0, 12.0, None),
+        ]);
+        let lines = as_array(snap.get("positions"));
+        let sold: Vec<bool> = lines.iter().map(is_sold_line).collect();
+        assert_eq!(sold, [true, false, false, false], "a twin still held is not sold: {lines:?}");
+        assert!(lines[1]["quantite"].is_null(), "{}", lines[1]);
+        assert!(near(&lines[1]["valeur_actuelle"], 36.0), "Finary's own value: {}", lines[1]);
+        let expected = crate::report::derive_expected_line_ids(&json!({ "portfolio": { "positions": lines } }));
+        assert_eq!(expected, ["position:HELD", "position:NEW", "position:UNK"]);
     }
 
     #[test]

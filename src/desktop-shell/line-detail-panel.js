@@ -79,7 +79,7 @@ function factsPane(rec) {
     : "";
   const divergence = spotDivergenceText(rec.details?.position);
   const divergenceHtml = divergence ? `<p class="hint">${escapeHtml(SPOT_DIVERGENCE_LABEL)} : ${escapeHtml(divergence)}</p>` : "";
-  return `<div class="cols">${facts.join("")}</div>${divergenceHtml}${extra}${newsHtml}${issuesHtml}`;
+  return `${divergenceHtml}<div class="cols">${facts.join("")}</div>${extra}${newsHtml}${issuesHtml}`;
 }
 
 function histPane(rec) {
@@ -104,36 +104,37 @@ function histPane(rec) {
 
 const PANES = { synth: synthPane, analysis: analysisPane, facts: factsPane, hist: histPane };
 
-/** « Analyse complète du … · vérifiée le … », why the analysis was kept, and the way to ask for a new one. */
+/** « Analyse complète du … · vérifiée le … » and why the analysis was kept. */
 export function analysisDatesHtml(rec) {
   const day = (iso) => longDate(iso) || iso;
   const dates = [
     rec.fullAnalysisDate ? `Analyse complète du ${day(rec.fullAnalysisDate)}` : "",
     rec.check ? `vérifiée le ${day(rec.check.date)}` : "",
   ].filter(Boolean).join(" · ");
-  const why = rec.check ? `Alfred a gardé son analyse. ${[rec.check.reason, rec.check.note].filter(Boolean).join(" ")}` : "";
-  return `<div class="ctrl" data-analysis-dates="${escapeHtml(rec.ticker || "")}">
-      <p class="hint">${dates ? `<b>${escapeHtml(dates)}</b>` : ""}${why ? ` ${escapeHtml(why)}` : ""}</p>
-      <button class="btn" type="button" data-act="full-analysis" aria-pressed="false">${FULL_ANALYSIS_LABELS.ask}</button>
-    </div>`;
+  if (!dates) return "";
+  const why = rec.check ? ` Alfred a gardé son analyse. ${[rec.check.reason, rec.check.note].filter(Boolean).join(" ")}` : "";
+  return `<p class="hint"><b>${escapeHtml(dates)}</b>${escapeHtml(why)}</p>`;
 }
 
 const FULL_ANALYSIS_LABELS = {
   ask: "Demander une analyse complète",
-  asked: "✓ Analyse complète demandée au prochain lancement",
+  asked: "✓ Demandée pour la prochaine analyse (clique pour annuler)",
 };
 
-function paintFullAnalysisRequest(host, requested) {
+/** The user's request for a full analysis of the line at the next run. */
+export function fullAnalysisButtonHtml(rec, requested = false) {
+  return `<button class="btn" type="button" data-act="full-analysis" data-line="${escapeHtml(rec.ticker || "")}" aria-pressed="${requested}">${requested ? FULL_ANALYSIS_LABELS.asked : FULL_ANALYSIS_LABELS.ask}</button>`;
+}
+
+function paintFullAnalysisRequest(host, rec, requested) {
   const button = host.querySelector('[data-act="full-analysis"]');
-  if (!button) return;
-  button.setAttribute("aria-pressed", String(requested));
-  button.textContent = requested ? FULL_ANALYSIS_LABELS.asked : FULL_ANALYSIS_LABELS.ask;
+  // The panel may have moved to another line meanwhile.
+  if (button?.dataset.line === (rec.ticker || "")) button.outerHTML = fullAnalysisButtonHtml(rec, requested);
 }
 
 async function fillFullAnalysisRequest(host, rec) {
   const saved = await readSavedMemory(lineChatScope(rec));
-  if (host.querySelector("[data-analysis-dates]")?.dataset.analysisDates !== (rec.ticker || "")) return;
-  paintFullAnalysisRequest(host, saved?.full_analysis_requested === true);
+  paintFullAnalysisRequest(host, rec, saved?.full_analysis_requested === true);
 }
 
 async function toggleFullAnalysisRequest(host, rec, button) {
@@ -143,7 +144,7 @@ async function toggleFullAnalysisRequest(host, rec, button) {
   try {
     const requested = button.getAttribute("aria-pressed") !== "true";
     const result = await invoke("request_full_analysis_local", { runId: rec.runId, ticker: rec.ticker, requested });
-    paintFullAnalysisRequest(host, result?.requested === true);
+    paintFullAnalysisRequest(host, rec, result?.requested === true);
   } catch {
     button.textContent = "Ta demande n'a pas pu être enregistrée, réessaie";
   } finally {
@@ -224,9 +225,9 @@ export function renderLineDetail(host, rec, ctx) {
     <div class="reco tone-${signalTone(rec.signal)}">
       <div class="who"><span class="src a"><i>✦</i>Ce qu'Alfred te propose</span><span class="based">S'appuie sur ${based}</span></div>
       <p class="q">${escapeHtml(rec.summary || "")}</p>
-      <div class="act">${action ? `<p>${escapeHtml(action)}</p>` : "<p></p>"}${orderBtn}<button class="btn" type="button" data-act="discuss">En discuter</button></div>
+      ${analysisDatesHtml(rec)}
+      <div class="act">${action ? `<p>${escapeHtml(action)}</p>` : "<p></p>"}<span class="ctrl">${orderBtn}<button class="btn" type="button" data-act="discuss">En discuter</button>${fullAnalysisButtonHtml(rec)}</span></div>
     </div>
-    ${analysisDatesHtml(rec)}
     <div class="tabs" role="tablist">${TABS.map(([k, l]) => `<button class="tab" role="tab" type="button" data-tab="${k}" aria-selected="${activeTab === k}">${l}</button>`).join("")}</div>
     <div class="pane" role="tabpanel">${PANES[activeTab](rec)}</div>`;
 

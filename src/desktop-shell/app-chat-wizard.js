@@ -71,7 +71,7 @@ export function openChatWizard(config) {
         </div>
         <div class="cw-messages" style="flex:1;overflow-y:auto;padding:1rem 1.2rem;display:flex;flex-direction:column;gap:0.6rem;min-height:12rem"></div>
         <div style="display:flex;gap:0.5rem;padding:0.8rem 1.2rem;border-top:1px solid rgba(73,100,126,0.3);align-items:flex-end">
-          <textarea class="cw-input" rows="2" placeholder="Écris à Alfred…" style="flex:1;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:none;font-family:inherit"></textarea>
+          <textarea class="cw-input" rows="2" placeholder="Écris à Alfred…" style="flex:1;background:var(--surface);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);padding:0.5rem 0.7rem;font-size:0.85rem;resize:none;font-family:inherit"></textarea>
           <button class="cw-send-btn cmd-btn" style="white-space:nowrap;padding:0.5rem 1rem">Envoyer</button>
         </div>
         <div class="cw-actions" style="display:none;padding:0 1.2rem 1rem;gap:0.5rem;justify-content:flex-end">
@@ -309,7 +309,7 @@ export function openCashMatchingWizard(rows) {
       return `
         <div class="cm-row" style="display:flex;flex-direction:column;gap:0.3rem">
           <label for="cm-select-${index}" style="font-size:0.85rem;font-weight:600;color:var(--sea-text,#e0e8f0)">${escapeHtml(CASH_WIZARD_COPY.question(name))}</label>
-          <select class="cm-select" id="cm-select-${index}" data-row="${index}" style="padding:0.5rem 0.7rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);font-size:0.85rem;font-family:inherit">
+          <select class="cm-select" id="cm-select-${index}" data-row="${index}" style="padding:0.5rem 0.7rem;background:var(--surface);border:1px solid rgba(73,100,126,0.4);border-radius:8px;color:var(--sea-text,#e0e8f0);font-size:0.85rem;font-family:inherit">
             <option value=""${suggestion ? "" : " selected"} disabled>Choisis…</option>
             ${options}
             <option value="${CASH_NONE}">${escapeHtml(CASH_WIZARD_COPY.none)}</option>

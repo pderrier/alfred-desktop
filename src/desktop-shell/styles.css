@@ -1366,6 +1366,15 @@ main {
   color: var(--sea-muted);
 }
 
+.wizard-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.wizard-check input { width: auto; margin: 0; }
+
 /* ── Settings ──────────────────────────────────────────────────── */
 
 .settings-card {

@@ -174,13 +174,13 @@ function buildModalHtml({ account, candidates, feedback }) {
           <button class="wl-add-btn cmd-btn ghost-btn" type="button">+ Ajouter une valeur</button>
           <div class="wl-add-row hidden" style="margin-top:0.5rem">
             <input type="text" class="wl-add-input" placeholder="Ticker(s) — ex: AAPL, MC.PA"
-              style="width:100%;padding:0.35rem 0.5rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-family:monospace;font-size:0.85rem">
+              style="width:100%;padding:0.35rem 0.5rem;background:var(--surface);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-family:monospace;font-size:0.85rem">
           </div>
         </div>
         <label style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.82rem;color:var(--sea-text,#e0e8f0)">
           Directives pour ce compte (optionnel) :
           <textarea class="wl-feedback-input" rows="2" placeholder="ex: ce compte est ETF/fonds, pas de stock-picking"
-            style="width:100%;padding:0.4rem 0.5rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-size:0.82rem;resize:vertical">${escapeHtml(feedback)}</textarea>
+            style="width:100%;padding:0.4rem 0.5rem;background:var(--surface);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-size:0.82rem;resize:vertical">${escapeHtml(feedback)}</textarea>
         </label>
       </div>
       <p class="wl-confirm-error hidden" role="alert" style="margin:0;padding:0.55rem 1.2rem 0;font-size:0.78rem;color:var(--sea-danger,#ff6b6b)"></p>

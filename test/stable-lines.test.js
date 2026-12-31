@@ -21,7 +21,8 @@ register(
   import.meta.url
 );
 
-const { analysisDatesHtml } = await import("../src/desktop-shell/line-detail-panel.js");
+const { analysisDatesHtml, fullAnalysisButtonHtml } = await import("../src/desktop-shell/line-detail-panel.js");
+const { keptAnalysisMark } = await import("../src/desktop-shell/result-view-model.js");
 const { buildReportViewModel, buildRunAnalysisOptions } = await import("../src/desktop-shell/report-view-model.js");
 
 const view = (cards, positions = []) => buildReportViewModel({
@@ -35,11 +36,13 @@ test("a kept line says when it was analysed, when it was checked and why it was 
     verification: { date: "2026-06-05", raison: "Cours +0,8 % depuis l'analyse complète, aucun nouvel article.", constat: "Rien <de> neuf." },
   }]);
   assert.equal(rec.fullAnalysisDate, "2026-06-01");
+  assert.match(keptAnalysisMark(rec), /^analyse du 1(er)? juin$/);
   const html = analysisDatesHtml(rec);
   assert.match(html, /Analyse complète du 1.* · vérifiée le 5/);
   assert.match(html, /Alfred a gardé son analyse\. Cours \+0,8 %/);
   assert.match(html, /Rien &lt;de&gt; neuf\./);
-  assert.match(html, /Demander une analyse complète/);
+  assert.match(fullAnalysisButtonHtml(rec), /aria-pressed="false">Demander une analyse complète</);
+  assert.match(fullAnalysisButtonHtml(rec, true), /aria-pressed="true">✓ Demandée pour la prochaine analyse \(clique pour annuler\)</);
 });
 
 test("a line analysed in full in this run shows one date; an older run shows none", () => {
@@ -48,8 +51,9 @@ test("a line analysed in full in this run shows one date; an older run shows non
     { line_id: "position:BOLT", ticker: "BOLT", signal: "CONSERVER" },
   ]);
   assert.equal(full.check, null);
+  assert.equal(keptAnalysisMark(full), "", "the mark is for kept cards only");
   assert.doesNotMatch(analysisDatesHtml(full), /vérifiée|gardé/);
-  assert.doesNotMatch(analysisDatesHtml(old), /complète du/);
+  assert.equal(analysisDatesHtml(old), "");
 });
 
 test("a sold line is not shown as waiting for an analysis", () => {

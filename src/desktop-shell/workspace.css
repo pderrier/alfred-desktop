@@ -293,6 +293,7 @@ input, select, textarea { background: var(--surface); color: var(--fg); border: 
 .ico-legend span { display: inline-flex; gap: 5px; align-items: center; }
 .sigcell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
 .conv { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.conv.kept { white-space: normal; }
 .alloc { display: flex; height: 6px; border-radius: 3px; overflow: hidden; margin: 0 16px 12px; background: var(--line); }
 .alloc div { height: 100%; }
 .alloc .buy { background: var(--good); } .alloc .sell { background: var(--trim); } .alloc .neutral { background: var(--faint); } .alloc .cash { background: var(--data); }
@@ -310,6 +311,8 @@ input, select, textarea { background: var(--surface); color: var(--fg); border: 
 .reco .q { font-size: 15px; line-height: 1.55; margin: 0; max-width: 65ch; }
 .reco .act { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--line); }
 .reco .act p { margin: 0; flex: 1 1 240px; font-weight: 500; min-width: 0; }
+.reco .act .ctrl { margin-left: auto; justify-content: flex-end; }
+.reco .hint { margin: 0; }
 .tabs { display: flex; gap: 2px; padding: 14px 18px 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .tab { background: none; border: none; color: var(--muted); padding: 8px 12px; font-weight: 600; border-bottom: 2px solid transparent; white-space: nowrap; border-radius: 0; }
 .tab:hover:not([disabled]) { background: none; color: var(--fg); }

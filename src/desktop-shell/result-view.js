@@ -13,7 +13,7 @@ import {
   signalChipHtml, signalTone, convictionLabel, countSignals, toggleSignalFilter, filterBySignal, signalFilterBarHtml,
 } from "/desktop-shell/signal-view.js";
 import { coverageDotsHtml, coverageIconHtml, COVERAGE_KINDS, COVERAGE_STATE_LABELS } from "/desktop-shell/line-provenance-model.js";
-import { splitSynthesis, buildPlanFacts, buildBasedOnBadges, orderPositions, positionFigures } from "/desktop-shell/result-view-model.js";
+import { splitSynthesis, buildPlanFacts, buildBasedOnBadges, orderPositions, positionFigures, keptAnalysisMark } from "/desktop-shell/result-view-model.js";
 import {
   buildOrderRows, defaultSelection, selectedRows, orderHeadline, orderAmountLine, buildOrdersEmail,
   buildMailtoUrl, buildOrdersCsv, ordersTotalsNote,
@@ -199,11 +199,12 @@ function renderPositions(model, st) {
     }
     const fig = positionFigures(rec);
     const conv = convictionLabel(rec.conviction);
+    const kept = keptAnalysisMark(rec);
     html += `<button class="prow tone-${signalTone(rec.signal)}" type="button" role="option" data-ticker="${escapeHtml(rec.ticker)}" aria-selected="${rec.ticker === st.selected}">
       <div class="nm"><b>${escapeHtml(rec.ticker)}</b><div>${escapeHtml(rec.name || "")}</div></div>
       <div class="val">${escapeHtml(fig.value)}<small class="${fig.tone}">${escapeHtml(fig.pv)}</small></div>
       ${coverageDotsHtml(rec.lineProvenance)}
-      <div class="sigcell">${signalChipHtml(rec.signal) || '<span class="chip quiet">Non analysée</span>'}${conv ? `<span class="conv">conviction ${escapeHtml(conv)}</span>` : ""}</div>
+      <div class="sigcell">${signalChipHtml(rec.signal) || '<span class="chip quiet">Non analysée</span>'}${conv ? `<span class="conv">conviction ${escapeHtml(conv)}</span>` : ""}${kept ? `<span class="conv kept">${escapeHtml(kept)}</span>` : ""}</div>
     </button>`;
   }
   list.innerHTML = html;

@@ -211,7 +211,7 @@ function renderReviewRow(item) {
       <input type="radio" name="csv-action-${idx}" value="manual_isin">
       Saisir un autre ISIN :
       <input type="text" class="csv-manual-isin" maxlength="12" placeholder="FR0000000000" disabled
-        style="margin-left:0.4rem;padding:0.2rem 0.4rem;background:rgba(10,17,24,0.6);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-family:monospace;font-size:0.85rem;width:8rem">
+        style="margin-left:0.4rem;padding:0.2rem 0.4rem;background:var(--surface);border:1px solid rgba(73,100,126,0.4);border-radius:4px;color:var(--sea-text);font-family:monospace;font-size:0.85rem;width:8rem">
       <span class="csv-isin-status" data-valid="" style="margin-left:0.5rem;font-size:0.75rem"></span>
     </label>
   `;

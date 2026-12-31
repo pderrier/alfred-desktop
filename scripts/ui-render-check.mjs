@@ -62,6 +62,9 @@ function installMock(fixture) {
     get_signal_scorecard_local: () => scorecard,
     get_run_diff_local: () => ({ has_previous: false }),
     get_stale_positions_local: () => ({ stale_count: 0 }),
+    get_discussion_memory_local: () => ({ note: "", date: "", reworded: false, themes: [], full_analysis_requested: false }),
+    request_full_analysis_local: (args) => ({ requested: args.requested }),
+    chat_wizard_send_local: () => ({ response: "Tu détiens 40 titres Epsilon, un peu au-dessus de ton prix de revient. Rien de neuf depuis mon analyse du 5 décembre : je garderais la ligne, et j'attendrais les résultats de février avant d'en racheter." }),
     export_orders_csv_local: () => ({ ok: true, path: "exports/alfred-ordres.csv" }),
   };
   if (fixture.usageLimit) {
@@ -96,11 +99,11 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME || un
 mkdirSync(OUT, { recursive: true });
 const failures = [];
 
-async function openApp(theme, width, height) {
+async function openApp(theme, width, height, fixture = FIXTURE) {
   const page = await browser.newPage({ viewport: { width, height } });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e?.stack || e?.message || e).split("\n").slice(0, 3).join(" ")));
-  await page.addInitScript(installMock, FIXTURE);
+  await page.addInitScript(installMock, fixture);
   await page.goto(`${base}/desktop-shell/index.html`);
   await page.waitForTimeout(800);
   await page.evaluate((t) => {
@@ -108,7 +111,7 @@ async function openApp(theme, width, height) {
     document.querySelectorAll(".legal-consent-overlay, #legal-consent-modal, .alfred-overlay").forEach((n) => n.remove());
     document.documentElement.setAttribute("data-theme", t);
   }, theme);
-  await page.waitForSelector(`[data-account="${FIXTURE.account}"]`, { timeout: 10_000 });
+  await page.waitForSelector(`[data-account="${FIXTURE.account}"]`, { timeout: 10_000 }).catch((e) => { throw new Error(`${e.message}\n${errors.join("\n")}`); });
   return { page, errors };
 }
 
@@ -116,6 +119,80 @@ async function shot(page, name) {
   await page.waitForTimeout(250);
   await page.screenshot({ path: join(OUT, `${name}.png`), fullPage: false });
   console.log("shot", name);
+}
+
+/** Screens of the lines whose card or figures need a word of explanation. */
+async function lineScreens(page, errors, tag) {
+  const detail = page.locator("#line-detail");
+  const open = async (ticker) => {
+    if (await page.locator("#line-detail .det-back").isVisible()) await page.click("#line-detail .det-back");
+    await page.click(`#positions-list .prow[data-ticker="${ticker}"]`);
+    await page.waitForTimeout(150);
+  };
+  const expectText = async (name, pattern) => {
+    const text = (await detail.textContent()).replace(/\s+/g, " ");
+    if (!pattern.test(text)) failures.push(`${name}-${tag}: ${pattern} not in the detail`);
+  };
+  // A card kept after a light check, in the list and in the detail.
+  if (!/analyse du 5 déc\./.test(await page.textContent('#positions-list .prow[data-ticker="EPS"]'))) failures.push(`kept-${tag}: no mark in the list`);
+  await open("EPS");
+  await expectText("kept", /Analyse complète du 5 décembre.*vérifiée le 14 décembre.*Alfred a gardé son analyse/);
+  await shot(page, `14-kept-line-${tag}`);
+  await page.click('#line-detail [data-act="full-analysis"]');
+  await page.waitForSelector('#line-detail [data-act="full-analysis"][aria-pressed="true"]');
+  await shot(page, `14b-kept-line-asked-${tag}`);
+  // Every control of the card stays inside it.
+  {
+    const card = await page.locator("#line-detail .reco").boundingBox();
+    for (const button of await page.locator("#line-detail .reco .act button").all()) {
+      const box = await button.boundingBox();
+      if (box.x < card.x || box.x + box.width > card.x + card.width) failures.push(`kept-${tag}: « ${await button.textContent()} » sticks out of the card`);
+    }
+  }
+  // Finary's price far from the market price.
+  await open("KPC");
+  await expectText("price-gap", /Écart de cours à vérifier/);
+  await shot(page, `15-price-gap-${tag}`);
+  await page.click('#line-detail [data-tab="facts"]');
+  await expectText("price-gap-facts", /mais le marché la cote/);
+  await shot(page, `15b-price-gap-data-${tag}`);
+  await page.click('#line-detail [data-tab="synth"]');
+  // Purchase price unknown: no invented gain.
+  await open("THR");
+  await shot(page, `16-unknown-cost-${tag}`);
+  // A discussion, with an answer.
+  await open("EPS");
+  await page.click('#line-detail .reco [data-act="discuss"]');
+  await page.fill(".cw-input", "Je dois en racheter ?");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => /je garderais la ligne/.test(document.querySelector(".modal-overlay:has(.cw-input)")?.textContent || ""));
+  await shot(page, `18-discussion-${tag}`);
+  await page.click(".cw-close-btn");
+  // Something was said: closing offers to keep it.
+  await page.waitForSelector(".stm-confirm-btn");
+  await page.waitForTimeout(300);
+  await shot(page, `18b-discussion-save-${tag}`);
+  await page.click(".stm-cancel-btn.ghost-btn");
+  await check(page, errors, `lines-${tag}`, "#line-detail .reco");
+}
+
+/** The launch window, on a connected engine. */
+async function launchWindow(theme, width, height, tag) {
+  const usageLimit = { state: "ok", engine: "codex", credential: "chatgpt", resets_at_ms: null, reason: null, savedKey: "" };
+  const { page, errors } = await openApp(theme, width, height, { ...FIXTURE, usageLimit });
+  await page.click("#cmd-run-analysis");
+  await page.waitForSelector("#run-wizard:not(.hidden)");
+  if (!/puis synthèse/.test(await page.textContent("#wizard-analysis-mode-help"))) failures.push(`launch-window-${tag}: no help for the default analysis type`);
+  await page.check("#wizard-force-full");
+  await shot(page, `17-launch-window-${tag}`);
+  // Asked for one run: the box is empty again at the next opening.
+  await page.click("#wizard-close-btn");
+  await page.click("#cmd-run-analysis");
+  if (await page.isChecked("#wizard-force-full")) failures.push(`launch-window-${tag}: the full-analysis box stayed ticked`);
+  await page.selectOption("#wizard-analysis-mode", "refresh_synthesis");
+  await shot(page, `17b-launch-window-refresh-${tag}`);
+  await check(page, errors, `launch-window-${tag}`, "#wizard-force-full");
+  await page.close();
 }
 
 async function check(page, errors, name, selector) {
@@ -151,6 +228,8 @@ for (const theme of ["light", "dark"]) {
   }
   await page.locator("#positions-panel").scrollIntoViewIfNeeded();
   await shot(page, `02-positions-detail-${theme}`);
+  await lineScreens(page, errors, theme);
+  await page.locator('#positions-list .prow').first().click();
   if (theme === "light") {
     for (const [tab, label] of [["analysis", "analyse"], ["facts", "donnees"], ["hist", "historique"]]) {
       await page.click(`#line-detail [data-tab="${tab}"]`);
@@ -172,7 +251,7 @@ for (const theme of ["light", "dark"]) {
   // Live view: drive the live module with a simulated run (no analysis).
   // 10 positions + 1 watchlist line (LMD): every indicator shows the counts of
   // the one run progress model (pushed by Rust as alfred://run-progress).
-  const liveLines = { total: 11, positions: 10, watchlist: 1, waiting: 3, collecting: 0, analyzing: 2, finished: 6, failed: 0 };
+  const liveLines = { total: 11, positions: 10, watchlist: 1, waiting: 3, collecting: 0, analyzing: 2, finished: 6, failed: 0, checked: 2 };
   await page.evaluate(async ({ fixture, liveLines }) => {
     const shell = await import("/desktop-shell/shell-layout.js");
     const tickers = fixture.run.portfolio.positions.map((p) => p.ticker).concat(["LMD"]);
@@ -188,7 +267,7 @@ for (const theme of ["light", "dark"]) {
       shell.updateSingleLineProgress(t, { status: "analyzing", progress: "loading context…" });
       if (i === 3) shell.updateSingleLineProgress(t, { status: "repairing", progress: "fixing: synthese_too_short" });
       const rec = recs.find((r) => r.ticker === t);
-      shell.updateSingleLineProgress(t, { status: "done", recommendation: { signal: rec.signal, conviction: rec.conviction } });
+      shell.updateSingleLineProgress(t, { status: "done", checked: i === 2 || i === 4, recommendation: { signal: rec.signal, conviction: rec.conviction } });
     });
     shell.updateSingleLineProgress(tickers[6], { status: "analyzing", progress: "writing recommendation…" });
     shell.updateSingleLineProgress(tickers[7], { status: "analyzing", progress: "web search (1)…" });
@@ -210,7 +289,7 @@ for (const theme of ["light", "dark"]) {
   // One stage, one count everywhere.
   {
     const expect = {
-      "#live-count": "6/11 lignes (10 positions + 1 watchlist)",
+      "#live-count": "6/11 lignes (10 positions + 1 watchlist) · 2 vérifiées",
       "#live-stages .stg.cur .t": "✦ Analyse des lignes 6/11",
       "#live-filters [data-f='all']": "Toutes · 11",
       "#sidebar-accounts [data-live-text]": "Analyse en cours · 6/11",
@@ -344,8 +423,12 @@ for (const savedKey of ["sk-fictional-key", ""]) {
   await page.waitForTimeout(200);
   await check(page, errors, "narrow", "#line-detail .det-back");
   await shot(page, "07-narrow-detail");
+  await lineScreens(page, errors, "narrow");
   await page.close();
 }
+await launchWindow("light", 1440, 1000, "light");
+await launchWindow("dark", 1440, 1000, "dark");
+await launchWindow("light", 1100, 900, "narrow");
 
 await browser.close();
 server.close();

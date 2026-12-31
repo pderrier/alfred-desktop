@@ -185,6 +185,13 @@ export function spotDivergenceText(position) {
   return `Finary compte l'action à ${eur(gap.prix_finary_eur)}, mais le marché la cote ${eur(gap.prix_marche_eur)} une fois convertie en euros. La valeur et la plus-value de cette ligne viennent de Finary : vérifie-les avant de décider.`;
 }
 
+/** « analyse du 5 déc. » on a card kept from an earlier run, else "". */
+export function keptAnalysisMark(rec) {
+  if (!rec?.check || !rec.fullAnalysisDate) return "";
+  const day = new Date(`${rec.fullAnalysisDate.slice(0, 10)}T12:00:00`);
+  return `analyse du ${day.toLocaleDateString("fr-FR", { day: "numeric", month: "short" })}`;
+}
+
 /** Row figures of a position (value, unrealised %). */
 export function positionFigures(rec) {
   const pos = rec?.details?.position || {};

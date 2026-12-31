@@ -210,12 +210,12 @@
      "ticker": "THR",
      "nom": "Theta Robotique",
      "quantite": 16,
-     "prix_revient": 22.6,
+     "prix_revient": null,
      "prix_actuel": 28.4,
      "compte": "PEA Exemple",
      "valeur_actuelle": 454.4,
-     "plus_moins_value": 92.8,
-     "plus_moins_value_pct": 25.66,
+     "plus_moins_value": null,
+     "plus_moins_value_pct": null,
      "memoire_ligne": {
       "signal_history": [
        {
@@ -294,6 +294,11 @@
        }
       ],
       "memory_narrative": "Ligne entrée au printemps ; le dernier bilan fixait un seuil de prise de bénéfices vers 73 €."
+     },
+     "ecart_cours_marche": {
+      "prix_finary_eur": 76.8,
+      "prix_marche_eur": 51.2,
+      "ratio_finary_sur_marche": 1.5
      }
     }
    ],
@@ -759,6 +764,10 @@
        }
       ]
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -834,6 +843,10 @@
       "queries": [],
       "sources": []
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -909,6 +922,10 @@
       "queries": [],
       "sources": []
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -991,6 +1008,10 @@
        }
       ]
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -1066,6 +1087,18 @@
       "queries": [],
       "sources": []
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-05",
+     "run_id": "r2",
+     "prix": 16.3,
+     "devise": "EUR"
+    },
+    "verification": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f",
+     "raison": "Cours +1,2 % depuis l'analyse complète, 2 nouveaux articles relus, rien qui change l'analyse.",
+     "constat": "Les deux articles reprennent la présentation déjà connue du plan annuel."
     }
    },
    {
@@ -1142,7 +1175,11 @@
       "sources": []
      }
     },
-    "data_quality": "fundamentals_missing"
+    "data_quality": "fundamentals_missing",
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
+    }
    },
    {
     "line_id": "position:ETD",
@@ -1217,6 +1254,10 @@
       "queries": [],
       "sources": []
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -1307,6 +1348,10 @@
        }
       ]
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -1382,6 +1427,10 @@
       "queries": [],
       "sources": []
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    },
    {
@@ -1408,7 +1457,11 @@
      "Résultats annuels en février"
     ],
     "reanalyse_after": "2026-12-28",
-    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications."
+    "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
+    }
    },
    {
     "line_id": "watchlist:LMD",
@@ -1474,6 +1527,10 @@
        }
       ]
      }
+    },
+    "analyse_complete": {
+     "date": "2026-12-14",
+     "run_id": "0a1b2c3d4e5f"
     }
    }
   ],
@@ -1600,6 +1657,10 @@
         }
        ]
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -1675,6 +1736,10 @@
        "queries": [],
        "sources": []
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -1750,6 +1815,10 @@
        "queries": [],
        "sources": []
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -1832,6 +1901,10 @@
         }
        ]
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -1907,6 +1980,18 @@
        "queries": [],
        "sources": []
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-05",
+      "run_id": "r2",
+      "prix": 16.3,
+      "devise": "EUR"
+     },
+     "verification": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f",
+      "raison": "Cours +1,2 % depuis l'analyse complète, 2 nouveaux articles relus, rien qui change l'analyse.",
+      "constat": "Les deux articles reprennent la présentation déjà connue du plan annuel."
      }
     },
     {
@@ -1983,7 +2068,11 @@
        "sources": []
       }
      },
-     "data_quality": "fundamentals_missing"
+     "data_quality": "fundamentals_missing",
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
+     }
     },
     {
      "line_id": "position:ETD",
@@ -2058,6 +2147,10 @@
        "queries": [],
        "sources": []
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -2148,6 +2241,10 @@
         }
        ]
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -2223,6 +2320,10 @@
        "queries": [],
        "sources": []
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     },
     {
@@ -2249,7 +2350,11 @@
       "Résultats annuels en février"
      ],
      "reanalyse_after": "2026-12-28",
-     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications."
+     "reanalyse_reason": "Vérifier la tenue du support et les prochaines publications.",
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
+     }
     },
     {
      "line_id": "watchlist:LMD",
@@ -2315,6 +2420,10 @@
         }
        ]
       }
+     },
+     "analyse_complete": {
+      "date": "2026-12-14",
+      "run_id": "0a1b2c3d4e5f"
      }
     }
    ],

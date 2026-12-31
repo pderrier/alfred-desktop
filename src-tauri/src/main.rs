@@ -28,6 +28,7 @@ mod finary_account_visibility;
 #[path = "services/finary_valuation.rs"]
 mod finary_valuation;
 #[path = "services/operation_match.rs"]
+mod operation_match;
 // P0-58 (2026-05-23) — re-analysis predicate (date / cold / drift / news).
 #[path = "services/force_reanalyse.rs"]
 mod force_reanalyse;

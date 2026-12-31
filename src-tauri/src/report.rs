@@ -529,19 +529,7 @@ fn merge_ticker_issue_maps(
     merged
 }
 
-// ── Draft generation via LLM ──
-
-pub fn generate_draft_via_litellm(run_state: &serde_json::Value, run_id: &str) -> Result<serde_json::Value> {
-    let result = crate::llm::generate_report_draft(run_state, run_id)?;
-    let draft = result.get("draft").cloned().unwrap_or_else(|| result.clone());
-    Ok(json!({
-        "ok": true,
-        "draft": draft,
-        "llm_utilise": result.get("llm_utilise").cloned().unwrap_or_else(|| json!("native"))
-    }))
-}
-
-// ── Report persistence (shared between retry and finalize) ──
+// ── Report persistence (every synthesis path) ──
 
 fn save_report_artifact(
     run_id: &str,
@@ -590,10 +578,8 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
     if pending_recommendations.is_empty() {
         return Err(anyhow!("global_synthesis_retry_not_available:{run_id}"));
     }
-    // generated_draft may wrap fields inside "draft" (from generate_draft_via_litellm)
-    let inner = generated_draft.get("draft").unwrap_or(generated_draft);
-    let synthese = safe_text(inner.get("synthese_marche"));
-    let llm_actions = inner
+    let synthese = safe_text(generated_draft.get("synthese_marche"));
+    let llm_actions = generated_draft
         .get("actions_immediates")
         .and_then(|v| v.as_array())
         .cloned()
@@ -602,7 +588,6 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
     // P2-7 — backfill `limit_price` and `estimated_amount_eur` from rationale.
     // This is the SECOND funnel point (the first is `tool_validate_synthesis`
     // in the MCP path). All non-MCP synthesis flows converge here:
-    //   - UI retry button (codex backend, command_handlers.rs:61)
     //   - synthesis fallback in native_mcp_analysis.rs (LLM failed validation)
     //   - MCP finalize_report (already-backfilled actions pass through idempotent)
     // Calling the helper twice in the MCP success path is intentional and safe:
@@ -627,7 +612,10 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
                 "[order-type] normalized {normalized_count} action_immediate(s) at persist for run {run_id}"
             ));
         }
-        actions = actions_value.as_array().cloned().unwrap_or_default();
+        // Last gate of every path (validated draft, text of an unfinished
+        // turn, order derived from a line): never sell more than is held.
+        let ordered = actions_value.as_array().cloned().unwrap_or_default();
+        actions = crate::strategy_context::drop_oversold_actions(&run_state, ordered);
     }
     let expected_line_ids = derive_expected_line_ids(&run_state);
     let synthesis_errors = validate_synthesis_quality(&synthese);
@@ -708,7 +696,7 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
         "synthese_marche": synthese,
         "actions_immediates": actions,
         // A2 — structured envelope allocation (additive; absent → null).
-        "allocation_enveloppe": inner.get("allocation_enveloppe").cloned().unwrap_or(serde_json::Value::Null),
+        "allocation_enveloppe": generated_draft.get("allocation_enveloppe").cloned().unwrap_or(serde_json::Value::Null),
         "llm_utilise": generated_draft.get("llm_utilise").cloned().unwrap_or_else(|| json!("litellm")),
         "recommandations": enriched_recommendations,
         "theme_concentration": theme_concentration

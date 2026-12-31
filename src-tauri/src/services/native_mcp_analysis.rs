@@ -4077,9 +4077,9 @@ fn codex_synthesis_fallback(run_id: &str, turn_result: &Value) -> Result<Value> 
 
 /// Placeholder synthesis when the model produced none we can use. Says so —
 /// never dressed up as a real synthesis.
-const UNFINALIZED_SYNTHESIS_TEXT: &str = "Synthese globale non finalisee : le modele n'a pas termine \
-la synthese de ce run. Les recommandations par ligne sont completes et restent valables ; \
-relancez la synthese pour obtenir les arbitrages d'ensemble.";
+const UNFINALIZED_SYNTHESIS_TEXT: &str = "Synthèse globale non finalisée : je n'ai pas terminé la \
+synthèse de cette analyse. Les recommandations par ligne sont complètes et restent valables ; \
+relance la synthèse pour obtenir les arbitrages d'ensemble.";
 
 /// The synthesis was NOT finalized by the model (codex turn ended without
 /// `finalize_report`, or native retries exhausted). Compose the report from

@@ -6,7 +6,6 @@ use std::process::Command;
 
 use crate::analysis_ops;
 use crate::finary;
-use crate::report;
 use crate::run_state;
 use crate::runtime_settings;
 use crate::storage_cleanup;
@@ -34,35 +33,21 @@ pub fn run_analysis_start(options: Option<serde_json::Value>) -> Result<serde_js
     analysis_ops::start_analysis(options)
 }
 
+/// « Relancer la synthèse »: the run's own synthesis turn, in every LLM mode
+/// (same restricted tools, validation and commit as a normal run).
 pub fn run_retry_global_synthesis(run_id: String) -> Result<serde_json::Value> {
-    let safe_run_id = run_id.trim().to_string();
-    if safe_run_id.is_empty() {
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
         return Err(anyhow!("run_id_required"));
     }
-
-    let is_native = crate::llm_backend::current_backend_name() != "codex";
-    if is_native {
-        // Native backend: use direct synthesis (same as run_synthesis_turn)
-        let data_dir = crate::paths::resolve_runtime_state_dir()
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".to_string());
-        let result = crate::native_mcp_analysis::run_synthesis_turn(&safe_run_id, &data_dir)?;
-        return Ok(json!({
-            "ok": true,
-            "action": "analysis:retry-global-synthesis-local",
-            "result": result
-        }));
-    }
-
-    // Codex backend: generate draft via LLM + persist
-    let run_state = run_state::load_run_by_id(&safe_run_id)?;
-    let generated_draft = report::generate_draft_via_litellm(&run_state, &safe_run_id)?;
-    let result = report::persist_retry_global_synthesis(&safe_run_id, &generated_draft)?;
+    let data_dir = crate::paths::resolve_runtime_state_dir()
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
     Ok(json!({
         "ok": true,
         "action": "analysis:retry-global-synthesis-local",
-        "result": result
+        "result": crate::native_mcp_analysis::run_synthesis_turn(run_id, &data_dir)?
     }))
 }
 

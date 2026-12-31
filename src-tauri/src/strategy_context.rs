@@ -317,10 +317,23 @@ pub(crate) fn held_facts(position: &Value) -> HeldFacts {
     HeldFacts { quantity, price_eur, value_eur }
 }
 
-/// A plain number without trailing zeros (`120`, `10.5`, `0.2417`).
+/// A price without trailing zeros (`43.86`, `10.5`, `0.2417`).
 fn plain(value: f64) -> String {
     let decimals = if value != 0.0 && value.abs() < 1.0 { 4 } else { 2 };
     let raw = format!("{value:.decimals$}");
+    raw.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Decimals of a printed quantity: finer than any broker's fractions, so a
+/// printed holding stands for the whole holding ([`QUANTITY_TOLERANCE`]).
+const QUANTITY_DECIMALS: usize = 6;
+
+/// Gap accepted per held row between a printed quantity and the stored one.
+const QUANTITY_TOLERANCE: f64 = 1e-6;
+
+/// A number of shares as told to the model (`120`, `2.3456`).
+pub(crate) fn quantity_text(value: f64) -> String {
+    let raw = format!("{value:.QUANTITY_DECIMALS$}");
     raw.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -328,8 +341,8 @@ fn plain(value: f64) -> String {
 fn held_cell(position: &Value) -> String {
     let facts = held_facts(position);
     match (facts.quantity, facts.price_eur) {
-        (Some(quantity), Some(price)) => format!("{} titres a {}€", plain(quantity), plain(price)),
-        (Some(quantity), None) => format!("{} titres", plain(quantity)),
+        (Some(quantity), Some(price)) => format!("{} titres a {}€", quantity_text(quantity), plain(price)),
+        (Some(quantity), None) => format!("{} titres", quantity_text(quantity)),
         _ => "—".to_string(),
     }
 }
@@ -344,7 +357,8 @@ pub(crate) fn oversold_action_issues(run_state: &Value, actions: &[Value]) -> Ve
     for (i, action) in actions.iter().enumerate() {
         let name = text(action.get("ticker")).to_uppercase();
         let quantity = action.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if name.is_empty() || !DISPOSAL_SIGNALS.contains(&text(action.get("action")).to_ascii_uppercase().as_str()) {
+        let order = crate::llm_prompts::canonical_line_signal(text(action.get("action")), false);
+        if name.is_empty() || !order.is_some_and(|order| DISPOSAL_SIGNALS.contains(&order)) {
             continue;
         }
         let held: Option<Vec<f64>> = rows
@@ -352,21 +366,36 @@ pub(crate) fn oversold_action_issues(run_state: &Value, actions: &[Value]) -> Ve
             .filter(|p| ["ticker", "resolved_symbol", "isin"].iter().any(|key| text(p.get(*key)).eq_ignore_ascii_case(&name)))
             .map(|p| held_facts(p).quantity)
             .collect();
-        let Some(held) = held.filter(|quantities| !quantities.is_empty()).map(|q| q.iter().sum::<f64>()) else {
+        let Some(held_rows) = held.filter(|quantities| !quantities.is_empty()) else {
             continue;
         };
+        let held: f64 = held_rows.iter().sum();
         let total = sold.entry(name.clone()).or_insert(0.0);
         *total += quantity;
-        if *total > held + 1e-6 {
+        if *total > held + QUANTITY_TOLERANCE * held_rows.len() as f64 {
             issues.push(format!(
                 "action_{i}_{name}_quantity_exceeds_holding: vente de {} titres pour {} detenus — reprends la \
                  quantite de l'ordre de la ligne",
-                plain(*total),
-                plain(held)
+                quantity_text(*total),
+                quantity_text(held)
             ));
         }
     }
     issues
+}
+
+/// `actions` without those that would sell more than the account holds (see
+/// [`oversold_action_issues`]); the earlier sale of a line keeps its place.
+pub(crate) fn drop_oversold_actions(run_state: &Value, actions: Vec<Value>) -> Vec<Value> {
+    let mut kept: Vec<Value> = Vec::with_capacity(actions.len());
+    for action in actions {
+        kept.push(action);
+        if let Some(issue) = oversold_action_issues(run_state, &kept).pop() {
+            crate::debug_log(&format!("report: action dropped: {issue}"));
+            kept.pop();
+        }
+    }
+    kept
 }
 
 fn fmt_eur(value: Option<f64>) -> String {
@@ -677,10 +706,33 @@ mod tests {
         let issues = oversold_action_issues(&rs, &[sell("big", 251.0)]);
         assert!(issues[0].starts_with("action_0_BIG_quantity_exceeds_holding: vente de 251 titres pour 250 detenus"), "{issues:?}");
         // Two sales of the same line add up too.
-        assert_eq!(oversold_action_issues(&rs, &[sell("BIG", 200.0), sell("BIG", 100.0)]).len(), 1);
+        let sales = [sell("BIG", 200.0), sell("BIG", 100.0), sell("BIG", 50.0)];
+        assert_eq!(oversold_action_issues(&rs, &sales[..2]).len(), 1);
+        // The report keeps the sales that still fit, in order.
+        assert_eq!(drop_oversold_actions(&rs, sales.to_vec()), vec![sales[0].clone(), sales[2].clone()]);
+        let verb = json!({ "ticker": "BIG", "action": "Vendre", "quantity": 900.0 });
+        assert_eq!(oversold_action_issues(&rs, &[verb]).len(), 1, "order verbs are sales too");
         // Unknown quantity, unknown line, purchase: nothing to check.
         let buy = json!({ "ticker": "BIG", "action": "RENFORCEMENT", "quantity": 900.0 });
         assert!(oversold_action_issues(&rs, &[sell("SML", 9.0), sell("NOPE", 9.0), buy]).is_empty());
+    }
+
+    /// The quantity the model reads in the `detenu` cell can always be sold in
+    /// full: the cell never states more than the check accepts.
+    #[test]
+    fn a_full_sale_of_a_fractional_holding_is_accepted() {
+        for quantity in [2.3456, 0.242_17, 0.000_123_456, 12.999_999_7, 0.1 + 0.2, 1234.0] {
+            let position = json!({ "ticker": "FRAC", "quantite": quantity, "prix_actuel": 40.0, "valeur_actuelle": quantity * 40.0 });
+            let printed: f64 = held_cell(&position).split(' ').next().unwrap().parse().unwrap();
+            assert!((printed - quantity).abs() <= 5.1e-7, "{quantity} printed {printed}");
+            let rs = json!({ "portfolio": { "positions": [position] } });
+            let sale = json!({ "ticker": "FRAC", "nom": "Frac", "action": "VENTE", "order_type": "LIMIT", "limit_price": 40.0,
+                "quantity": printed, "estimated_amount_eur": printed * 40.0, "priority": 1, "rationale": "Sortie complete." });
+            assert_eq!(oversold_action_issues(&rs, std::slice::from_ref(&sale)), Vec::<String>::new());
+            assert_eq!(crate::report::validate_immediate_actions(&[sale]).0, Vec::<String>::new(), "fractions are valid orders");
+        }
+        assert_eq!(quantity_text(2.3456), "2.3456");
+        assert_eq!(quantity_text(120.0), "120");
     }
 
     #[test]

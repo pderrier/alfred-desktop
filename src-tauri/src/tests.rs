@@ -1508,6 +1508,69 @@ use crate::storage::read_json_file;
         );
     }
 
+    /// Synthesis model whose text sells more than the account holds, never
+    /// validated nor finalized.
+    fn overselling_text_mock(_prompt: &str) -> anyhow::Result<serde_json::Value> {
+        let order = |ticker: &str, quantity: f64, priority: u32| json!({
+            "ticker": ticker, "nom": ticker, "action": "ALLEGEMENT", "order_type": "LIMIT", "limit_price": 100.0,
+            "quantity": quantity, "estimated_amount_eur": quantity * 100.0, "priority": priority, "rationale": "Alleger la ligne."
+        });
+        Ok(json!({"ok": true, "mcp_turn": true, "agent_text": json!({
+            "synthese_marche": "Synthese ecrite dans le texte du modele, jamais validee.",
+            "actions_immediates": [order("MC", 500.0, 1), order("AI", 2.0, 2)],
+        }).to_string()}))
+    }
+
+    /// Whatever the path (model text, line order), the report never proposes to
+    /// sell more shares than the account holds.
+    #[test]
+    fn a_degraded_report_never_carries_an_oversold_action() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        crate::codex::set_codex_mock(Some(overselling_text_mock));
+        let (base_dir, run_id) = seed_synthesis_run("oversold_text");
+        let path = base_dir.join("runtime-state").join(format!("{run_id}.json"));
+        let mut state = read_json_file(&path).unwrap();
+        for position in state["portfolio"]["positions"].as_array_mut().unwrap() {
+            position["quantite"] = json!(10.0);
+        }
+        state["pending_recommandations"][0]["action_recommandee"] = json!("Alleger 40 titres a 100 EUR.");
+        fs::write(&path, state.to_string()).unwrap();
+
+        let result = crate::native_mcp_analysis::run_synthesis_turn(&run_id, base_dir.to_str().unwrap()).expect("synthesis turn");
+        crate::run_state_cache::flush_to_disk();
+        let persisted = read_json_file(&path).unwrap();
+        crate::codex::set_codex_mock(Some(codex_test_mock));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        assert_eq!(result["orchestration_status"], "completed_degraded", "{result}");
+        let actions = persisted["composed_payload"]["actions_immediates"].as_array().unwrap();
+        let tickers: Vec<&str> = actions.iter().filter_map(|a| a["ticker"].as_str()).collect();
+        assert_eq!(tickers, ["AI"], "{actions:?}");
+    }
+
+    /// « Relancer la synthese » is the run's own synthesis turn: same
+    /// restricted tools, same validation, report committed from finalize.
+    #[test]
+    fn retrying_the_synthesis_goes_through_the_guarded_turn_in_codex_mode() {
+        let _guard = env_lock();
+        let _env_cleanup = EnvCleanup(TEST_ENV_KEYS);
+        crate::codex::set_codex_mock(Some(finalizing_subprocess_mock));
+        let (base_dir, run_id) = seed_synthesis_run("retry_guarded");
+        crate::run_state_cache::load(&base_dir, &run_id).unwrap();
+
+        let result = crate::command_handlers::run_retry_global_synthesis(format!(" {run_id} "));
+        crate::run_state_cache::flush_to_disk();
+        let persisted = read_json_file(&base_dir.join("runtime-state").join(format!("{run_id}.json"))).unwrap();
+        crate::codex::set_codex_mock(Some(codex_test_mock));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        let result = result.expect("retry");
+        assert_eq!(result["result"]["orchestration_status"], "completed", "{result}");
+        assert_eq!(persisted["composed_payload"]["llm_utilise"], "codex-mcp", "written by finalize_report");
+        assert!(persisted["composed_payload"]["synthese_marche"].as_str().unwrap().starts_with("Synthese du modele"));
+    }
+
     /// The auto-derived action of an actionable line is valid by construction:
     /// a limit price named in `action_recommandee` makes it a LIMIT order (run
     /// 01a2b270f2fd: MARKET + limit_price → price_limit_forbidden_for_market),
@@ -1636,7 +1699,7 @@ use crate::storage::read_json_file;
             persisted["composed_payload"]["synthese_marche"]
                 .as_str()
                 .unwrap()
-                .starts_with("Synthese globale non finalisee"),
+                .starts_with("Synthèse globale non finalisée"),
             "explicit placeholder, never presented as a real synthesis"
         );
     }

@@ -167,7 +167,7 @@ pub(crate) fn partition_holdings_accounts(
                     "name": name,
                     "reason": reason.as_str(),
                     "institution_name": acct.get("institution").map(|i| str_field(i, "name")).unwrap_or_default(),
-                    "total_value": acct.get("total_value").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "total_value": crate::finary_valuation::account_eur_value(acct),
                     "securities_count": acct.get("securities").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
                 }));
                 hidden_names.insert(name);

@@ -341,9 +341,9 @@ fn execute_spec(spec: &CsvParsingSpec, rows: &[Vec<String>], _headers: &[String]
                         quantite: quantity,
                         prix_actuel,
                         valeur_actuelle,
-                        prix_revient,
-                        plus_moins_value: pnl,
-                        plus_moins_value_pct: 0.0,
+                        prix_revient: Some(prix_revient),
+                        plus_moins_value: Some(pnl),
+                        plus_moins_value_pct: Some(0.0),
                         compte: if compte.is_empty() { account.to_string() } else { compte },
                         position_type: None,
                     }).unwrap_or_default(),
@@ -580,9 +580,9 @@ fn parse_positions_text(text: &str, account_name: &str) -> Result<Value> {
                 quantite,
                 prix_actuel: parse_fr_number(&cols[3]),
                 valeur_actuelle,
-                prix_revient: parse_fr_number(&cols[6]),
-                plus_moins_value: parse_fr_number(&cols[8]),
-                plus_moins_value_pct: parse_fr_number(&cols[10]),
+                prix_revient: Some(parse_fr_number(&cols[6])),
+                plus_moins_value: Some(parse_fr_number(&cols[8])),
+                plus_moins_value_pct: Some(parse_fr_number(&cols[10])),
                 compte: account_name.to_string(),
                 position_type: None,
             }).unwrap_or_default());
@@ -1092,10 +1092,10 @@ fn reconcile_transactions(transactions: &[CsvTransaction], account: &str) -> Val
                 resolved_symbol: None,
                 quantite: acc.quantity,
                 prix_actuel: 0.0,      // Filled by enrichment pipeline
-                prix_revient,
+                prix_revient: Some(prix_revient),
                 valeur_actuelle: 0.0,   // Filled by enrichment pipeline
-                plus_moins_value: 0.0,  // Filled by enrichment pipeline
-                plus_moins_value_pct: 0.0,
+                plus_moins_value: Some(0.0),  // Filled by enrichment pipeline
+                plus_moins_value_pct: Some(0.0),
                 compte: acct_name.to_string(),
                 position_type: None,
             })
@@ -1487,8 +1487,11 @@ pub fn invalidate_finary_snapshot_cache() -> Result<()> {
         .and_then(|v| v.get_mut(LOCAL_FINARY_SOURCE_ID))
     {
         // Set saved_at to an old date so same_local_day() returns false,
-        // forcing a re-fetch while keeping the snapshot as fallback.
+        // forcing a re-fetch while keeping the snapshot as fallback. The real
+        // date of its data stays readable (`usable_raw_payload_path`).
         if let Some(obj) = entry.as_object_mut() {
+            let saved_at = obj.get("saved_at").cloned().unwrap_or(Value::Null);
+            obj.entry(DATA_SAVED_AT_FIELD).or_insert(saved_at);
             obj.insert("saved_at".to_string(), json!("2000-01-01T00:00:00.000Z"));
         }
     }
@@ -1497,11 +1500,74 @@ pub fn invalidate_finary_snapshot_cache() -> Result<()> {
     Ok(())
 }
 
-/// `true` once the snapshot went through `build_finary_snapshot`'s account
-/// visibility pass. Older snapshots still include Finary archived-history
-/// accounts and must be re-projected before being served.
-fn has_account_visibility_projection(snapshot: &Value) -> bool {
-    snapshot.get("hidden_accounts").is_some()
+/// Entry field: real `saved_at` of a snapshot marked stale by
+/// [`invalidate_finary_snapshot_cache`].
+const DATA_SAVED_AT_FIELD: &str = "data_saved_at";
+
+/// The raw payload is written just before its snapshot is saved: an older one
+/// belongs to a previous fetch (the last raw write failed).
+const RAW_PAYLOAD_MAX_LAG_MS: i64 = 2 * 60 * 1000;
+
+/// The raw payload a cached snapshot can be rebuilt from. `None` when there is
+/// none, or when it is older than the snapshot: rebuilding would replace newer
+/// data with older data.
+fn usable_raw_payload_path(entry: Option<&Value>) -> Option<PathBuf> {
+    let path = resolve_finary_raw_payload_path();
+    let written_at = fs::metadata(&path).and_then(|meta| meta.modified()).ok()?;
+    let written_ms = chrono::DateTime::<chrono::Utc>::from(written_at).timestamp_millis();
+    let saved_ms = entry
+        .and_then(|e| e.get(DATA_SAVED_AT_FIELD).or_else(|| e.get("saved_at")))
+        .and_then(|v| v.as_str())
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.timestamp_millis());
+    if saved_ms.is_some_and(|saved_ms| written_ms + RAW_PAYLOAD_MAX_LAG_MS < saved_ms) {
+        crate::debug_log("finary_sync: raw payload older than the cached snapshot — not used");
+        return None;
+    }
+    Some(path)
+}
+
+/// `true` when the snapshot was built by the current projection
+/// (`FINARY_PROJECTION_VERSION`). One cached by an older version may carry
+/// archived-history accounts or native amounts read as EUR.
+fn is_current_projection(snapshot: &Value) -> bool {
+    use crate::native_collection_helpers::{FINARY_PROJECTION_VERSION, FINARY_PROJECTION_VERSION_FIELD};
+    snapshot.get(FINARY_PROJECTION_VERSION_FIELD).and_then(|v| v.as_u64()) == Some(FINARY_PROJECTION_VERSION)
+}
+
+fn snapshot_positions_count(entry: &Value) -> usize {
+    entry
+        .get("snapshot")
+        .and_then(|s| s.get("positions"))
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len())
+}
+
+/// Latest cached Finary snapshot entry (`snapshot_id`, `saved_at`, `snapshot`)
+/// — the one read path of the runs, the startup sync, the home page and the
+/// account view. An entry cached by an older projection is first rebuilt from
+/// the raw payload, never from the network. Without usable raw payload it is
+/// returned as cached: callers that can fetch check [`is_current_projection`].
+pub(crate) fn latest_finary_snapshot_entry() -> Result<Option<Value>> {
+    let Some(entry) = get_latest_local_finary_snapshot()? else {
+        return Ok(None);
+    };
+    if snapshot_positions_count(&entry) == 0
+        || entry.get("snapshot").is_some_and(is_current_projection)
+        || usable_raw_payload_path(Some(&entry)).is_none()
+    {
+        return Ok(Some(entry));
+    }
+    match reproject_latest_finary_snapshot() {
+        Ok(_) => {
+            crate::debug_log("finary_sync: cached snapshot of an older projection rebuilt from the raw payload");
+            get_latest_local_finary_snapshot()
+        }
+        Err(e) => {
+            crate::debug_log(&format!("finary_sync: rebuilding the cached snapshot failed ({e})"));
+            Ok(Some(entry))
+        }
+    }
 }
 
 /// Record the user's hide/show choice for the Finary accounts `keys`
@@ -1529,17 +1595,21 @@ pub fn set_finary_accounts_hidden(keys: &[String], hidden: bool) -> Result<Value
 /// Rebuild the latest Finary snapshot from the persisted raw payloads with the
 /// current preferences — no Finary call. The latest entry is replaced in place
 /// (same `snapshot_id` / `saved_at`: the Finary data itself did not change).
-/// Without raw payloads (snapshot saved by an older version) a fresh fetch is
+/// Without a usable raw payload ([`usable_raw_payload_path`]) a fresh fetch is
 /// the only correct source.
 fn reproject_latest_finary_snapshot() -> Result<Value> {
-    let raw_path = resolve_finary_raw_payload_path();
-    if !raw_path.exists() {
-        crate::debug_log("finary_visibility: no raw Finary payload on disk — fetching a fresh snapshot");
+    let Some(raw_path) = usable_raw_payload_path(get_latest_local_finary_snapshot()?.as_ref()) else {
+        crate::debug_log("finary_visibility: no usable raw Finary payload on disk — fetching a fresh snapshot");
         let normalized = normalize_finary_snapshot(&fetch_finary_snapshot("__visibility__", request_http_json)?);
         persist_local_finary_snapshot(&normalized)?;
         return Ok(normalized);
-    }
+    };
     let raw: Value = serde_json::from_str(&fs::read_to_string(&raw_path)?)?;
+    // A degraded fetch can leave an empty raw payload behind: never replace a
+    // good snapshot with nothing.
+    if extract_securities(raw.get("investmentsPayload").unwrap_or(&Value::Null)).is_empty() {
+        return Err(anyhow!("finary_raw_payload_empty:no securities row to rebuild the snapshot from"));
+    }
     let prefs = crate::runtime_settings::get_user_preferences();
     let normalized = normalize_finary_snapshot(&build_finary_snapshot("__visibility__", &raw, &prefs));
     let mut store = read_source_snapshot_store()?;
@@ -1585,25 +1655,21 @@ pub(crate) fn read_line_memory_store() -> Result<Value> {
 /// Returns the snapshot (cached or fresh).
 pub fn fetch_finary_snapshot_standalone() -> Result<Value> {
     // Check if we already have a cached snapshot with positions
-    if let Ok(Some(existing)) = get_latest_local_finary_snapshot() {
-        let count = existing.get("snapshot")
-            .and_then(|s| s.get("positions"))
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+    if let Ok(Some(entry)) = latest_finary_snapshot_entry() {
+        let count = snapshot_positions_count(&entry);
         if count > 0 {
-            let cached = existing.get("snapshot").cloned().unwrap_or(existing);
-            if has_account_visibility_projection(&cached) {
+            let cached = entry.get("snapshot").cloned().unwrap_or_default();
+            if is_current_projection(&cached) {
                 crate::debug_log(&format!("finary_sync: using cached snapshot ({count} positions)"));
                 return Ok(cached);
             }
-            // Built by a version without account visibility: it still carries
-            // Finary archived-history accounts and deleted positions.
+            // Older projection and no raw payload to rebuild it from: only a
+            // fresh fetch can correct it.
             return match reproject_latest_finary_snapshot() {
                 Ok(snapshot) => Ok(snapshot),
                 Err(e) => {
                     crate::debug_log(&format!(
-                        "finary_sync: re-projecting pre-visibility snapshot failed ({e}) — serving it until the next sync"
+                        "finary_sync: re-projecting an outdated snapshot failed ({e}) — serving it until the next sync"
                     ));
                     Ok(cached)
                 }
@@ -1649,9 +1715,20 @@ fn resolve_finary_raw_payload_path() -> PathBuf {
 /// positions, accounts, totals, global cash, cash mapping / wizard groups,
 /// `holdings_accounts` or `portfolio_summary` (→ cross-account context).
 /// Deleted empty "Position supprimée" lines are dropped the same way.
+///
+/// Every amount is EUR (`finary_valuation`), and the rows Finary returns for
+/// one ISIN of one account form one line.
 pub(crate) fn build_finary_snapshot(run_id: &str, raw: &Value, prefs: &Value) -> Value {
     use crate::finary_account_visibility::{
         is_deleted_empty_position, partition_holdings_accounts, visibility_overrides,
+    };
+    use crate::finary_valuation::{
+        account_eur_cash, derive_eur_rates, finary_display_currency, merge_same_account_twins,
+        row_account_identity, stamp_eur_amount, EUR_RATES_FIELD,
+    };
+    use crate::native_collection_helpers::{
+        position_eur_value, valued_positions_gain, valued_positions_total,
+        FINARY_PROJECTION_VERSION, FINARY_PROJECTION_VERSION_FIELD,
     };
     let empty = json!({});
     let investments = raw.get("investmentsPayload").unwrap_or(&empty);
@@ -1667,54 +1744,42 @@ pub(crate) fn build_finary_snapshot(run_id: &str, raw: &Value, prefs: &Value) ->
     let securities = extract_securities(investments);
     let mut hidden_account_rows = 0usize;
     let mut deleted_rows = 0usize;
-    let positions: Vec<Value> = securities
+    let rows: Vec<(String, Value)> = securities
         .iter()
         .filter(|row| {
             let hidden = partition.hides_security_row(row);
             hidden_account_rows += usize::from(hidden);
             !hidden
         })
-        .map(map_security_to_position)
-        .filter(|pos| {
+        .map(|row| (row_account_identity(row), map_security_to_position(row)))
+        .filter(|(_, pos)| {
             let deleted = is_deleted_empty_position(pos);
             deleted_rows += usize::from(deleted);
             !deleted
         })
         .collect();
+    let positions = merge_same_account_twins(rows);
     crate::debug_log(&format!(
         "finary_visibility: {} hidden accounts ({} securities rows dropped), {} deleted empty positions dropped, {} positions kept",
         partition.hidden.len(), hidden_account_rows, deleted_rows, positions.len()
     ));
 
-    let total_value: f64 = positions.iter().map(|p| p.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0)).sum();
-    let total_gain: f64 = positions.iter().map(|p| p.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0)).sum();
+    let total_value = valued_positions_total(&positions);
+    let total_gain = valued_positions_gain(&positions);
     // Build accounts summary from positions
     let mut account_map: HashMap<String, (f64, f64)> = HashMap::new();
     for pos in &positions {
         let compte = pos.get("compte").and_then(|v| v.as_str()).unwrap_or("Unknown");
         let entry = account_map.entry(compte.to_string()).or_insert((0.0, 0.0));
-        entry.0 += pos.get("valeur_actuelle").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        entry.1 += pos.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if let Some(value) = position_eur_value(pos) {
+            entry.0 += value;
+            entry.1 += pos.get("plus_moins_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
     }
     let cash_result = build_cash_mapping(holdings_accounts, prefs);
     let investment_name_to_cash = cash_result.mapping;
     // Global cash = ALL EUR fiats across ALL holdings accounts (skip non-EUR to avoid JPY/USD face values)
-    let cash: f64 = holdings_accounts.iter().map(|acct| {
-        acct.get("fiats")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter(|fiat| {
-                let code = fiat.get("currency").and_then(|v| v.get("code")).and_then(|v| v.as_str()).unwrap_or("EUR");
-                code == "EUR"
-            })
-            .map(|fiat| {
-                fiat.get("current_value").or_else(|| fiat.get("amount")).or_else(|| fiat.get("quantity"))
-                    .and_then(|v| v.as_f64()).unwrap_or(0.0)
-            })
-            .sum::<f64>()
-    }).sum();
+    let cash: f64 = holdings_accounts.iter().map(account_eur_cash).sum();
 
     let snapshot_accounts: Vec<Value> = account_map.iter().map(|(name, (value, gain))| {
         // P0-81: `cash_known` distinguishes a mapped cash balance (even 0€) from
@@ -1739,12 +1804,20 @@ pub(crate) fn build_finary_snapshot(run_id: &str, raw: &Value, prefs: &Value) ->
     let portfolio_summary = build_portfolio_summary(&holdings_metadata);
     let cash_by_currency = aggregate_cash_by_currency(&holdings_metadata);
 
+    let display_currency = finary_display_currency(&securities, &all_holdings_accounts);
+    let operations = |payload: &Value| {
+        let mut rows = extract_result_list(payload);
+        rows.iter_mut().for_each(|row| stamp_eur_amount(row, display_currency));
+        rows
+    };
+
     let mut snapshot = json!({
         "run_id": run_id,
+        FINARY_PROJECTION_VERSION_FIELD: FINARY_PROJECTION_VERSION,
         "positions": positions,
         "accounts": snapshot_accounts,
-        "transactions": extract_result_list(transactions),
-        "orders": extract_result_list(orders),
+        "transactions": operations(transactions),
+        "orders": operations(orders),
         "total_value": total_value,
         "total_gain": total_gain,
         "cash": cash,
@@ -1754,6 +1827,7 @@ pub(crate) fn build_finary_snapshot(run_id: &str, raw: &Value, prefs: &Value) ->
         // truth → unknown, so the synthesis prompt must not read it as "0€".
         "liquidites_known": !holdings_accounts.is_empty(),
         "cash_by_currency": cash_by_currency,
+        EUR_RATES_FIELD: derive_eur_rates(&securities),
         "holdings_accounts": holdings_metadata,
         "portfolio_summary": portfolio_summary,
         // Account visibility (parallel fields — `accounts` keeps its UI shape):
@@ -1816,7 +1890,7 @@ fn log_raw_holdings_accounts(holdings: &Value, holdings_accounts: &[Value]) {
             let amt = f.get("amount").and_then(|v| v.as_f64());
             let qty = f.get("quantity").and_then(|v| v.as_f64());
             let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-            let currency = f.get("currency").and_then(|v| v.get("code")).and_then(|v| v.as_str()).unwrap_or("?");
+            let currency = crate::finary_valuation::fiat_currency(f);
             let fid = f.get("id").and_then(|v| v.as_i64());
             format!("{fname}({currency}) id={fid:?}: cv={cv:?} amt={amt:?} qty={qty:?}")
         }).collect();
@@ -1955,24 +2029,7 @@ fn build_cash_mapping_with_links(
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        let fiats_sum: f64 = acct.get("fiats")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter(|fiat| {
-                // Only count EUR fiats — non-EUR values are in local currency, not converted
-                let code = fiat.get("currency").and_then(|v| v.get("code")).and_then(|v| v.as_str()).unwrap_or("EUR");
-                code == "EUR"
-            })
-            .map(|fiat| {
-                fiat.get("current_value")
-                    .or_else(|| fiat.get("amount"))
-                    .or_else(|| fiat.get("quantity"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0)
-            })
-            .sum();
+        let fiats_sum = crate::finary_valuation::account_eur_cash(acct);
         let slug = acct.get("slug").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         entries.push(HoldingsEntry { idx, name, slug, connection_id, correlation_id, institution_name, securities_count, fiats_sum });
     }
@@ -2790,15 +2847,7 @@ fn map_security_to_position(row: &Value) -> Value {
     let account = row.get("account").or_else(|| row.get("bank_account"))
         .and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let quantity = row.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let buying_price = row.get("buying_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let current_value = row.get("current_value").and_then(|v| v.as_f64())
-        .unwrap_or_else(|| row.get("current_price").and_then(|v| v.as_f64()).unwrap_or(0.0) * quantity);
-    let current_price = row.get("current_price").and_then(|v| v.as_f64())
-        .unwrap_or_else(|| if quantity > 0.0 { current_value / quantity } else { 0.0 });
-    let gain = row.get("current_upnl").and_then(|v| v.as_f64())
-        .unwrap_or_else(|| current_value - buying_price * quantity);
-    let gain_pct = row.get("current_upnl_percent").and_then(|v| v.as_f64())
-        .unwrap_or_else(|| if buying_price > 0.0 { ((current_price / buying_price) - 1.0) * 100.0 } else { 0.0 });
+    let valued = crate::finary_valuation::value_security_row(row, quantity);
     let symbol = security.get("symbol").and_then(|v| v.as_str()).unwrap_or_default().trim();
     let isin = security.get("isin").and_then(|v| v.as_str()).unwrap_or_default();
     let nom = security.get("name").and_then(|v| v.as_str()).unwrap_or(symbol);
@@ -2809,20 +2858,22 @@ fn map_security_to_position(row: &Value) -> Value {
         // Derive a short ticker from the security name instead of using raw ISIN
         derive_ticker_from_name(nom, isin)
     };
-    serde_json::to_value(crate::models::Position {
+    let mut position = serde_json::to_value(crate::models::Position {
         ticker,
         nom: nom.to_string(),
         isin: if isin.is_empty() { None } else { Some(isin.to_string()) },
         resolved_symbol: None,
         quantite: quantity,
-        prix_actuel: current_price,
-        prix_revient: buying_price,
-        valeur_actuelle: current_value,
-        plus_moins_value: gain,
-        plus_moins_value_pct: gain_pct,
+        prix_actuel: valued.eur.price,
+        prix_revient: valued.eur.cost,
+        valeur_actuelle: valued.eur.value,
+        plus_moins_value: valued.eur.gain,
+        plus_moins_value_pct: valued.eur.gain_pct,
         compte: if compte.is_empty() { "Unknown".to_string() } else { compte.to_string() },
         position_type: None,
-    }).unwrap_or_default()
+    }).unwrap_or_default();
+    valued.stamp(&mut position);
+    position
 }
 
 fn patch_source_ingestion_failed(run_id: &str, portfolio_source: &str, error: &anyhow::Error) -> Result<()> {
@@ -3128,7 +3179,19 @@ fn resolve_native_snapshot(
         })));
     }
 
-    let latest_cached = get_latest_local_finary_snapshot()?;
+    // Only a snapshot with positions can stand in for a fetch. One still built
+    // by an older projection could not be rebuilt: its amounts may be native
+    // ones read as EUR, so no run may use it, not even as a fallback.
+    let latest_cached = latest_finary_snapshot_entry()?.filter(|entry| snapshot_positions_count(entry) > 0);
+    let outdated = latest_cached
+        .as_ref()
+        .is_some_and(|entry| !entry.get("snapshot").is_some_and(is_current_projection));
+    let latest_cached = latest_cached.filter(|_| !outdated);
+    let outdated_error = |error: anyhow::Error| {
+        // One code only in the message: the UI hint is keyed on the last one.
+        crate::debug_log(&format!("finary_sync: outdated cached snapshot refused, fetch failed: {error}"));
+        anyhow!("finary_snapshot_outdated:cached data of an older version, and Finary could not be reached")
+    };
     let run_on_latest = options
         .and_then(|value| value.get("run_on_latest_finary_snapshot"))
         .and_then(|value| value.as_bool())
@@ -3141,15 +3204,8 @@ fn resolve_native_snapshot(
     if !run_on_latest {
         if let Some(entry) = latest_cached.as_ref() {
             let saved_at = as_text(entry.get("saved_at"));
-            let cached_positions = entry.get("snapshot")
-                .and_then(|s| s.get("positions"))
-                .and_then(|p| p.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            // Only reuse same-day cache if it has positions — skip empty snapshots
             // force_finary_refresh bypasses same-day cache (user explicitly requested resync)
-            let projected = entry.get("snapshot").map(has_account_visibility_projection).unwrap_or(false);
-            if !force_refresh && !saved_at.is_empty() && same_local_day(&saved_at) && cached_positions > 0 && projected {
+            if !force_refresh && !saved_at.is_empty() && same_local_day(&saved_at) {
                 let snapshot = entry.get("snapshot").cloned().unwrap_or_else(|| json!({}));
                 return Ok((snapshot, "success".to_string(), json!({
                     "used_latest_snapshot": true,
@@ -3169,15 +3225,7 @@ fn resolve_native_snapshot(
                 })))
             }
             Err(error) => {
-                // Only fall back to cached snapshot if it has positions
-                let usable_cached = latest_cached.filter(|entry| {
-                    entry.get("snapshot")
-                        .and_then(|s| s.get("positions"))
-                        .and_then(|p| p.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false)
-                });
-                if let Some(entry) = usable_cached {
+                if let Some(entry) = latest_cached {
                     let snapshot = entry.get("snapshot").cloned().unwrap_or_else(|| json!({}));
                     let saved_at = as_text(entry.get("saved_at"));
                     Ok((snapshot, "degraded".to_string(), json!({
@@ -3185,14 +3233,14 @@ fn resolve_native_snapshot(
                         "latest_snapshot_saved_at": saved_at,
                         "degradation_reason": infer_issue_code(&error)
                     })))
+                } else if outdated {
+                    Err(outdated_error(error))
                 } else {
                     Err(error)
                 }
             }
         }
-    } else if let Some(entry) = latest_cached.filter(|e| {
-        e.get("snapshot").and_then(|s| s.get("positions")).and_then(|p| p.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
-    }) {
+    } else if let Some(entry) = latest_cached {
         let saved_at = as_text(entry.get("saved_at"));
         let snapshot = entry.get("snapshot").cloned().unwrap_or_else(|| json!({}));
         Ok((snapshot, "degraded".to_string(), json!({
@@ -3201,7 +3249,7 @@ fn resolve_native_snapshot(
             "degradation_reason": "latest_finary_snapshot_requested"
         })))
     } else {
-        // No cached snapshot available — try a fresh fetch as last resort
+        // No usable cached snapshot — try a fresh fetch as last resort
         crate::debug_log("finary_sync: no cached snapshot for run_on_latest — falling back to fresh fetch");
         match fetch_finary_snapshot(run_id, request_fn) {
             Ok(snapshot) => {
@@ -3213,6 +3261,7 @@ fn resolve_native_snapshot(
                     "degradation_reason": null
                 })))
             }
+            Err(error) if outdated => Err(outdated_error(error)),
             Err(_) => Err(anyhow!("source_snapshot_not_found:finary_local_default"))
         }
     }
@@ -3251,6 +3300,68 @@ fn record_position_data_quality_issue(
         "reason": reason,
         "detail": detail,
     }));
+}
+
+/// Check the Finary EUR price of a resolved line against its fresh market spot
+/// (`finary_valuation::check_spot_divergence`): the line is marked for the
+/// model and the UI, and the issue recorded. Returns `true` on a divergence —
+/// the line then keeps its Finary value.
+pub(crate) fn record_spot_divergence(
+    position: &mut Value,
+    market: &Value,
+    snapshot: &Value,
+    collection_issues: &mut Vec<Value>,
+    run_id: &str,
+) -> bool {
+    if !crate::native_collection_helpers::has_canonical_resolution(position) {
+        return false;
+    }
+    let rates = snapshot.get(crate::finary_valuation::EUR_RATES_FIELD);
+    let Some(issue) = crate::finary_valuation::check_spot_divergence(position, market, rates) else {
+        return false;
+    };
+    let (ticker, name, isin) =
+        (as_text(position.get("ticker")), as_text(position.get("nom")), as_text(position.get("isin")));
+    record_position_data_quality_issue(collection_issues, run_id, &ticker, &name, &isin, issue);
+    true
+}
+
+/// Re-value a collected line from its market spot when the spot can be trusted
+/// for it, and record what makes its value doubtful otherwise (rules: see the
+/// call site in `apply_collection_result`).
+fn sync_collected_position(
+    position: &mut Value,
+    market: &Value,
+    snapshot: &Value,
+    collection_issues: &mut Vec<Value>,
+    run_id: &str,
+    ticker: &str,
+    name: &str,
+) {
+    use crate::native_collection_helpers::{
+        has_canonical_resolution, market_quote_currency, spot_sync_issue, sync_position_from_market,
+        PositionDataIssue, POSITION_CURRENCY,
+    };
+    let isin = as_text(position.get("isin"));
+    let diverges = record_spot_divergence(position, market, snapshot, collection_issues, run_id);
+    let issue = if diverges && market_quote_currency(market) == Some(POSITION_CURRENCY) {
+        None // Finary's value kept, the divergence is already recorded.
+    } else if has_canonical_resolution(position) {
+        let outcome = sync_position_from_market(position, market);
+        if let Some(note) = outcome.diagnostic_note() {
+            crate::debug_log(&format!("[collection] {ticker} (isin={isin}): {note} — own price kept"));
+        }
+        spot_sync_issue(&outcome, market)
+    } else {
+        Some(PositionDataIssue {
+            reason: "enrichment_skipped_unresolved",
+            detail: "ISIN resolver failed — CSV price preserved to prevent market false-match",
+            extra: json!({}),
+        })
+    };
+    if let Some(issue) = issue {
+        record_position_data_quality_issue(collection_issues, run_id, ticker, name, &isin, issue);
+    }
 }
 
 fn apply_collection_result(
@@ -3343,36 +3454,12 @@ fn apply_collection_result(
         // leaves the position's own price in place. A doubtful line value is
         // surfaced here; an unstated currency over the line's own price is a
         // diagnostic (debug log), not a data-quality issue.
+        //
+        // Divergence check (Finary runs) — done on the Finary price, before any
+        // re-valuation: an EUR spot far from it signals a doubtful price, it
+        // does not replace it.
         if let Some(slot) = positions_by_index[result.index].as_mut() {
-            let issue_isin = as_text(slot.get("isin"));
-            let skipped = if crate::native_collection_helpers::has_canonical_resolution(slot) {
-                let outcome = crate::native_collection_helpers::sync_position_from_market(
-                    slot,
-                    &result.market_row,
-                );
-                if let Some(note) = outcome.diagnostic_note() {
-                    crate::debug_log(&format!(
-                        "[collection] {ticker} (isin={issue_isin}): {note} — own price kept"
-                    ));
-                }
-                crate::native_collection_helpers::spot_sync_issue(&outcome, &result.market_row)
-            } else {
-                Some(crate::native_collection_helpers::PositionDataIssue {
-                    reason: "enrichment_skipped_unresolved",
-                    detail: "ISIN resolver failed — CSV price preserved to prevent market false-match",
-                    extra: json!({}),
-                })
-            };
-            if let Some(issue) = skipped {
-                record_position_data_quality_issue(
-                    collection_issues,
-                    run_id,
-                    &ticker,
-                    &name,
-                    &issue_isin,
-                    issue,
-                );
-            }
+            sync_collected_position(slot, &result.market_row, snapshot, collection_issues, run_id, &ticker, &name);
         }
     }
     incremental_positions.clear();
@@ -5285,7 +5372,7 @@ mod account_visibility_tests {
             assert!(snap.get(key).is_some(), "build_finary_snapshot must emit {key}");
             assert_eq!(normalized[key], snap[key], "{key} must survive normalization");
         }
-        assert!(has_account_visibility_projection(&normalized));
+        assert!(is_current_projection(&normalized));
     }
 
     struct IsolatedStore {
@@ -5302,6 +5389,8 @@ mod account_visibility_tests {
             fs::create_dir_all(store_path.parent().unwrap()).unwrap();
             std::env::set_var("ALFRED_DATA_DIR", base.display().to_string());
             std::env::set_var("ALFRED_SOURCE_SNAPSHOTS_PATH", store_path.as_os_str());
+            // No session: a fetch fails before any network call.
+            std::env::set_var("FINARY_SESSION_DIR", base.join("no-session"));
             IsolatedStore { base, store_path, _guard: guard }
         }
     }
@@ -5310,6 +5399,7 @@ mod account_visibility_tests {
         fn drop(&mut self) {
             std::env::remove_var("ALFRED_SOURCE_SNAPSHOTS_PATH");
             std::env::remove_var("ALFRED_DATA_DIR");
+            std::env::remove_var("FINARY_SESSION_DIR");
             let _ = fs::remove_dir_all(&self.base);
         }
     }
@@ -5349,6 +5439,113 @@ mod account_visibility_tests {
         assert_eq!(crate::runtime_settings::get_user_preferences()["account_visibility"][PEA_KEY], "visible");
     }
 
+    /// A snapshot cached today by a version that read native amounts as EUR
+    /// is rebuilt from the raw payload wherever it is read, without a fetch.
+    #[test]
+    fn snapshot_cached_by_an_older_projection_is_rebuilt_from_raw_everywhere() {
+        let iso = IsolatedStore::new("outdated-projection");
+        let mut raw = prod_shaped_raw();
+        raw["investmentsPayload"]["result"] = json!([{
+            "security": { "name": "Foreign Corp", "symbol": "FGN", "isin": "US0000000001",
+                "currency": { "code": "MXN" }, "display_currency": { "code": "EUR" } },
+            "account": { "name": PEA }, "quantity": 40.0,
+            "buying_price": 100.0, "current_price": 60.0, "current_value": 2400.0,
+            "display_buying_price": 5.0, "display_current_price": 3.0, "display_current_value": 120.0
+        }]);
+        write_json_file(&resolve_finary_raw_payload_path(), &raw).unwrap();
+        let today = now_iso_string();
+        let cached = json!({
+            "positions": [{ "ticker": "FGN", "compte": PEA, "valeur_actuelle": 2400.0 }],
+            "accounts": [{ "name": PEA, "total_value": 2400.0 }],
+            "hidden_accounts": []
+        });
+        let write_cached = || write_json_file(&iso.store_path, &json!({
+            "latest_by_source": { LOCAL_FINARY_SOURCE_ID: {
+                "snapshot_id": "snap_old", "saved_at": today, "snapshot": cached
+            }}
+        })).unwrap();
+
+        write_cached();
+        let positions = crate::command_handlers::run_account_positions(PEA.to_string()).unwrap();
+        assert_eq!(positions["positions"][0]["valeur_actuelle"].as_f64(), Some(120.0), "account view");
+
+        write_cached();
+        // The home page block alone: the full overview also probes live services.
+        let home = crate::run_state::load_latest_finary_snapshot_meta();
+        assert_eq!(home["accounts"][0]["total_value"].as_f64(), Some(120.0), "home page");
+
+        write_cached();
+        assert_eq!(fetch_finary_snapshot_standalone().unwrap()["valeur_totale"].as_f64(), Some(120.0), "startup sync");
+
+        for options in [json!({}), json!({ "run_on_latest_finary_snapshot": true })] {
+            write_cached();
+            let (snapshot, _, details) = resolve_native_snapshot(
+                "run", &json!({ "portfolio_source": "finary" }), Some(&options), request_http_json,
+            ).unwrap();
+            assert_eq!(snapshot["valeur_totale"].as_f64(), Some(120.0), "run with {options}");
+            assert_eq!(details["latest_snapshot_saved_at"], json!(today), "same Finary data, same date");
+        }
+    }
+
+    fn cached_entry(saved_at: &str, projection: Option<u64>) -> Value {
+        let mut snapshot = json!({ "positions": [{ "ticker": "NEW", "compte": PEA, "valeur_actuelle": 900.0 }] });
+        if let Some(version) = projection {
+            snapshot[crate::native_collection_helpers::FINARY_PROJECTION_VERSION_FIELD] = json!(version);
+        }
+        json!({ "latest_by_source": { LOCAL_FINARY_SOURCE_ID: {
+            "snapshot_id": "snap_new", "saved_at": saved_at, "snapshot": snapshot
+        }}})
+    }
+
+    fn minutes_from_now(minutes: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339()
+    }
+
+    /// The last raw write failed: the raw file on disk is the previous fetch.
+    #[test]
+    fn a_raw_payload_older_than_the_cached_snapshot_never_replaces_it() {
+        let iso = IsolatedStore::new("stale-raw");
+        write_json_file(&resolve_finary_raw_payload_path(), &prod_shaped_raw()).unwrap();
+        let cached_ticker = || {
+            let entry = latest_finary_snapshot_entry().unwrap().unwrap();
+            as_text(entry["snapshot"]["positions"][0].get("ticker"))
+        };
+
+        write_json_file(&iso.store_path, &cached_entry(&minutes_from_now(60), None)).unwrap();
+        assert_eq!(cached_ticker(), "NEW", "newer data kept");
+        // Marked stale to force a sync: its data is as recent as before.
+        invalidate_finary_snapshot_cache().unwrap();
+        invalidate_finary_snapshot_cache().unwrap();
+        assert_eq!(cached_ticker(), "NEW", "newer data kept once invalidated");
+        // Hiding an account cannot rebuild from it either (no session: no fetch).
+        assert!(set_finary_accounts_hidden(&[PEA_KEY.to_string()], true).is_err());
+        assert_eq!(cached_ticker(), "NEW");
+
+        // Same fetch: the snapshot is saved moments after its raw payload.
+        write_json_file(&iso.store_path, &cached_entry(&minutes_from_now(1), None)).unwrap();
+        assert_ne!(cached_ticker(), "NEW", "rebuilt from its own raw payload");
+    }
+
+    #[test]
+    fn a_run_refuses_an_outdated_snapshot_it_can_neither_rebuild_nor_refresh() {
+        let iso = IsolatedStore::new("outdated-no-raw");
+        let run = |options: Value| resolve_native_snapshot(
+            "run", &json!({ "portfolio_source": "finary" }), Some(&options), request_http_json,
+        );
+        let modes = [json!({}), json!({ "force_finary_refresh": true }), json!({ "run_on_latest_finary_snapshot": true })];
+        for options in &modes {
+            write_json_file(&iso.store_path, &cached_entry(&now_iso_string(), None)).unwrap();
+            let error = run(options.clone()).expect_err("native amounts are not run on");
+            assert_eq!(infer_issue_code(&error), "finary_snapshot_outdated", "{error}");
+        }
+        // The current projection still stands in for a failed fetch.
+        let current = crate::native_collection_helpers::FINARY_PROJECTION_VERSION;
+        for options in &modes {
+            write_json_file(&iso.store_path, &cached_entry(&now_iso_string(), Some(current))).unwrap();
+            assert!(run(options.clone()).is_ok(), "{options}");
+        }
+    }
+
     #[test]
     fn account_visibility_pref_merges_per_account_and_null_resets() {
         let _iso = IsolatedStore::new("prefs");
@@ -5364,5 +5561,340 @@ mod account_visibility_tests {
     fn hiding_without_keys_is_rejected() {
         let err = set_finary_accounts_hidden(&["  ".to_string()], true).unwrap_err();
         assert!(err.to_string().contains("account_visibility_keys_missing"));
+    }
+}
+
+#[cfg(test)]
+mod finary_currency_tests {
+    //! Finary quotes a holding in its SECURITY's currency and gives the EUR
+    //! conversion in parallel `display_*` fields. Every position value is EUR
+    //! (`POSITION_CURRENCY`), so the snapshot must be built from the latter.
+    //! Fixtures are fictional (round numbers: 1 MXN = 0.05 EUR, 1 USD = 0.9 EUR).
+    use super::*;
+    use crate::native_collection_helpers::{position_eur_value, UNCONVERTED_QUOTE_FIELD};
+
+    const CTO: &str = "Courtier Exemple";
+
+    /// One `/users/me/securities` row. `rate`: EUR per unit of `currency`,
+    /// `None` when Finary sends no `display_*` conversion.
+    fn row(account: &str, symbol: &str, isin: &str, currency: &str, qty: f64, cost: f64, price: f64, rate: Option<f64>) -> Value {
+        let mut row = json!({
+            "security": { "name": format!("{symbol} Corp"), "symbol": symbol, "isin": isin,
+                "currency": { "code": currency } },
+            "account": { "id": format!("id-{account}"), "name": account },
+            "quantity": qty, "buying_price": cost, "current_price": price,
+            "current_value": qty * price, "current_upnl": qty * (price - cost),
+            "current_upnl_percent": if cost > 0.0 { json!((price / cost - 1.0) * 100.0) } else { Value::Null }
+        });
+        if let Some(rate) = rate {
+            row["security"]["display_currency"] = json!({ "code": "EUR" });
+            row["display_buying_price"] = json!(cost * rate);
+            row["display_current_price"] = json!(price * rate);
+            row["display_current_value"] = json!(qty * price * rate);
+            row["display_current_upnl"] = json!(qty * (price - cost) * rate);
+            row["display_current_upnl_percent"] = row["current_upnl_percent"].clone();
+        }
+        row
+    }
+
+    fn raw(rows: Vec<Value>) -> Value {
+        json!({
+            "accountsPayload": { "result": [] },
+            "investmentsPayload": { "result": rows },
+            "transactionsPayload": { "result": [] },
+            "ordersPayload": { "result": [] }
+        })
+    }
+
+    /// The snapshot as persisted and read by the run, the home and the UI.
+    fn snapshot(rows: Vec<Value>) -> Value {
+        normalize_finary_snapshot(&build_finary_snapshot("run", &raw(rows), &json!({})))
+    }
+
+    fn near(actual: &Value, expected: f64) -> bool {
+        actual.as_f64().is_some_and(|v| (v - expected).abs() < 1e-6)
+    }
+
+    #[test]
+    fn foreign_listing_is_valued_in_eur_with_its_native_quote_kept_aside() {
+        // 40 shares on a Mexican listing: 60 MXN = 3 EUR, cost 100 MXN = 5 EUR.
+        let snap = snapshot(vec![
+            row(CTO, "MXA", "US0000000001", "MXN", 40.0, 100.0, 60.0, Some(0.05)),
+            row(CTO, "USB", "US0000000002", "USD", 2.0, 50.0, 100.0, Some(0.9)),
+        ]);
+        let mx = &snap["positions"][0];
+        assert!(near(&mx["prix_actuel"], 3.0), "{mx}");
+        assert!(near(&mx["prix_revient"], 5.0), "{mx}");
+        assert!(near(&mx["valeur_actuelle"], 120.0), "never 2 400 'EUR': {mx}");
+        assert!(near(&mx["plus_moins_value"], -80.0), "{mx}");
+        assert!(near(&mx["plus_moins_value_pct"], -40.0), "{mx}");
+        assert_eq!(mx["devise_cotation"], "MXN");
+        assert!(near(&mx["cours_devise_cotation"], 60.0), "{mx}");
+        assert!(mx.get(UNCONVERTED_QUOTE_FIELD).is_none());
+        assert!(near(&snap["valeur_totale"], 300.0), "120 + 180 EUR");
+        assert!(near(&snap["accounts"][0]["total_value"], 300.0));
+        assert!(near(&snap["accounts"][0]["total_gain"], 10.0), "-80 + 90 EUR");
+    }
+
+    #[test]
+    fn foreign_row_missing_some_display_fields_is_converted_at_its_own_rate() {
+        let mut partial = row(CTO, "USB", "US0000000002", "USD", 2.0, 50.0, 100.0, Some(0.9));
+        for key in ["display_buying_price", "display_current_value", "display_current_upnl"] {
+            partial.as_object_mut().unwrap().remove(key);
+        }
+        let pos = &snapshot(vec![partial])["positions"][0];
+        assert!(near(&pos["prix_revient"], 45.0), "{pos}");
+        assert!(near(&pos["valeur_actuelle"], 180.0), "{pos}");
+        assert!(near(&pos["plus_moins_value"], 90.0), "{pos}");
+    }
+
+    #[test]
+    fn foreign_row_without_eur_conversion_is_unconverted_never_native_as_eur() {
+        let mut usd_display = row(CTO, "USB", "US0000000002", "USD", 2.0, 50.0, 100.0, Some(1.0));
+        usd_display["security"]["display_currency"]["code"] = json!("USD");
+        for foreign in [row(CTO, "USB", "US0000000002", "USD", 2.0, 50.0, 100.0, None), usd_display] {
+            let snap = snapshot(vec![foreign, row(CTO, "FRC", "FR0000000003", "EUR", 1.0, 8.0, 10.0, None)]);
+            let pos = &snap["positions"][0];
+            assert_eq!(pos[UNCONVERTED_QUOTE_FIELD], "USD", "{pos}");
+            assert_eq!(position_eur_value(pos), None);
+            for key in ["prix_actuel", "valeur_actuelle"] {
+                assert_eq!(pos[key].as_f64(), Some(0.0), "{key} holds no native number: {pos}");
+            }
+            for key in ["prix_revient", "plus_moins_value", "plus_moins_value_pct"] {
+                assert!(pos[key].is_null(), "{key} is unknown, not 0: {pos}");
+            }
+            assert!(near(&pos["cours_devise_cotation"], 100.0), "the native quote stays readable");
+            assert!(near(&snap["valeur_totale"], 10.0), "out of the totals");
+        }
+    }
+
+    #[test]
+    fn eur_rows_and_rows_without_currency_are_unchanged() {
+        let expected = json!({
+            "ticker": "FRC", "nom": "FRC Corp", "isin": "FR0000000003",
+            "quantite": 4.0, "prix_actuel": 10.0, "valeur_actuelle": 40.0, "prix_revient": 8.0,
+            "plus_moins_value": 8.0, "plus_moins_value_pct": 25.0, "compte": CTO
+        });
+        let eur = row(CTO, "FRC", "FR0000000003", "EUR", 4.0, 8.0, 10.0, Some(1.0));
+        let mut no_display = row(CTO, "FRC", "FR0000000003", "EUR", 4.0, 8.0, 10.0, None);
+        assert_eq!(snapshot(vec![eur])["positions"][0], expected);
+        assert_eq!(snapshot(vec![no_display.clone()])["positions"][0], expected);
+        no_display["security"].as_object_mut().unwrap().remove("currency");
+        assert_eq!(snapshot(vec![no_display])["positions"][0], expected);
+    }
+
+    #[test]
+    fn empty_twin_of_the_same_isin_and_account_is_dropped() {
+        // Finary returns the held listing and an empty one: whatever their
+        // order, one line survives and it is the held one.
+        let held = row(CTO, "QRX", "US0000000001", "MXN", 40.0, 100.0, 60.0, Some(0.05));
+        let empty = row(CTO, "0QZ", "US0000000001", "USD", 0.0, 0.0, 1.0, Some(0.9));
+        for rows in [vec![empty.clone(), held.clone()], vec![held, empty]] {
+            let snap = snapshot(rows);
+            let positions = snap["positions"].as_array().unwrap();
+            assert_eq!(positions.len(), 1, "{positions:?}");
+            assert_eq!(positions[0]["ticker"], "QRX");
+            assert!(near(&positions[0]["quantite"], 40.0));
+            assert!(near(&positions[0]["valeur_actuelle"], 120.0));
+        }
+    }
+
+    #[test]
+    fn two_held_rows_of_the_same_isin_and_account_are_summed() {
+        // 40 at cost 5 EUR and price 3 EUR; 10 at cost 10 EUR and price 4 EUR.
+        let snap = snapshot(vec![
+            row(CTO, "QRX", "US0000000001", "MXN", 40.0, 100.0, 60.0, Some(0.05)),
+            row(CTO, "0QZ", "us0000000001", "EUR", 10.0, 10.0, 4.0, Some(1.0)),
+        ]);
+        let positions = snap["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 1, "{positions:?}");
+        let pos = &positions[0];
+        assert_eq!(pos["ticker"], "QRX", "the larger line names it");
+        assert!(near(&pos["quantite"], 50.0));
+        assert!(near(&pos["valeur_actuelle"], 160.0));
+        assert!(near(&pos["prix_revient"], 6.0), "(40x5 + 10x10) / 50: {pos}");
+        assert!(near(&pos["prix_actuel"], 3.2));
+        assert!(near(&pos["plus_moins_value"], -140.0));
+        assert!((pos["plus_moins_value_pct"].as_f64().unwrap() - (160.0 / 300.0 - 1.0) * 100.0).abs() < 1e-6);
+        assert!(pos.get("devise_cotation").is_none(), "two quote currencies: no single native quote");
+        assert!(near(&snap["valeur_totale"], 160.0));
+    }
+
+    fn assert_unknown_cost(pos: &Value, value: f64) {
+        assert!(near(&pos["valeur_actuelle"], value), "{pos}");
+        for key in ["prix_revient", "plus_moins_value", "plus_moins_value_pct"] {
+            assert_eq!(pos.get(key), Some(&Value::Null), "{key} unknown, not free shares: {pos}");
+        }
+    }
+
+    #[test]
+    fn held_shares_without_a_buying_price_have_an_unknown_cost() {
+        let priced = row(CTO, "ZED", "US0000000001", "EUR", 40.0, 5.0, 3.0, None);
+        let mut missing = row(CTO, "0QZ", "US0000000001", "EUR", 10.0, 0.0, 4.0, None);
+        missing["buying_price"] = Value::Null;
+        for unpriced in [missing, row(CTO, "0QZ", "US0000000001", "EUR", 10.0, 0.0, 4.0, None)] {
+            let snap = snapshot(vec![unpriced.clone()]);
+            assert_unknown_cost(&snap["positions"][0], 40.0);
+            assert!(near(&snap["plus_value_totale"], 0.0), "no invented gain in the totals");
+            // Merged: the known cost of the other row does not stand for both.
+            for rows in [vec![priced.clone(), unpriced.clone()], vec![unpriced, priced.clone()]] {
+                assert_unknown_cost(&snapshot(rows)["positions"][0], 160.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gain_percentage_of_merged_rows_agrees_with_their_gain() {
+        // Finary's own gain can differ from value - cost (fees): 40 x 5 EUR
+        // stated at -90 EUR, 10 x 10 EUR at -60 EUR.
+        let mut a = row(CTO, "ZED", "US0000000001", "EUR", 40.0, 5.0, 3.0, None);
+        let mut b = row(CTO, "0QZ", "US0000000001", "EUR", 10.0, 10.0, 4.0, None);
+        a["current_upnl"] = json!(-90.0);
+        b["current_upnl"] = json!(-60.0);
+        let pos = &snapshot(vec![a, b])["positions"][0];
+        assert!(near(&pos["plus_moins_value"], -150.0), "{pos}");
+        assert!(near(&pos["plus_moins_value_pct"], -50.0), "-150 on 300 invested: {pos}");
+    }
+
+    #[test]
+    fn same_isin_in_two_accounts_and_lone_sold_rows_are_never_merged() {
+        let mut same_name = row(CTO, "FRC", "FR0000000003", "EUR", 1.0, 8.0, 10.0, None);
+        same_name["account"]["id"] = json!("another-account-with-the-same-name");
+        let snap = snapshot(vec![
+            row(CTO, "FRC", "FR0000000003", "EUR", 4.0, 8.0, 10.0, None),
+            row("PEA Exemple", "FRC", "FR0000000003", "EUR", 2.0, 8.0, 10.0, None),
+            same_name,
+            row(CTO, "SOLD", "US0000000009", "USD", 0.0, 0.0, 5.0, Some(0.9)),
+        ]);
+        assert_eq!(snap["positions"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn non_eur_cash_is_not_counted_as_eur() {
+        // Finary's fiat rows state their currency as `fiat.code`.
+        let mut payload = raw(vec![]);
+        let fiat = |code: &str, amount: f64| json!({ "current_value": amount, "fiat": { "code": code } });
+        payload["accountsPayload"]["result"] = json!([
+            { "name": "Compte yens", "slug": "yens", "fiats": [fiat("JPY", 9000.0)], "securities": [] },
+            { "name": "Compte euros", "slug": "euros", "fiats": [fiat("EUR", 100.0)], "securities": [] }
+        ]);
+        let snap = build_finary_snapshot("run", &payload, &json!({}));
+        assert_eq!(snap["cash"].as_f64(), Some(100.0));
+        assert_eq!(snap["cash_by_currency"], json!({ "EUR": 100.0, "JPY": 9000.0 }));
+        assert_eq!(snap["portfolio_summary"]["total_cash_eur"].as_f64(), Some(100.0));
+    }
+
+    /// A holdings account as Finary sends it today: amounts in the account's
+    /// currency, their EUR conversion in `display_*`, no `total_value`.
+    fn holdings_account(name: &str, currency: &str, balance: f64, rate: Option<f64>, extra: Value) -> Value {
+        let mut account = json!({
+            "id": format!("id-{name}"), "name": name, "slug": name, "currency": { "code": currency },
+            "balance": balance, "upnl": 0.0, "fiats": [], "securities": [], "loans": []
+        });
+        if let Some(rate) = rate {
+            account["display_currency"] = json!({ "code": "EUR" });
+            account["display_balance"] = json!(balance * rate);
+            account["display_upnl"] = json!(0.0);
+        }
+        for (key, value) in extra.as_object().unwrap() {
+            account[key] = value.clone();
+        }
+        account
+    }
+
+    #[test]
+    fn holdings_totals_are_eur_net_of_loans_and_without_hidden_accounts() {
+        let types = |names: &[&str]| json!({ "institution_provider": {
+            "account_types": names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>() } });
+        let mut payload = raw(vec![]);
+        payload["accountsPayload"]["result"] = json!([
+            holdings_account("titres-dollars", "USD", 1000.0, Some(0.9), json!({
+                "securities": [{ "id": 1 }], "upnl": 100.0, "display_upnl": 90.0,
+                "institution_connection": types(&["stocks"]) })),
+            holdings_account("compte-yens", "JPY", 9000.0, Some(0.006), json!({})),
+            holdings_account("livret", "EUR", 500.0, Some(1.0), json!({
+                "fiats": [{ "current_value": 500.0, "fiat": { "code": "EUR" } }] })),
+            // Finary states the capital left to repay as a positive balance.
+            holdings_account("pret-auto", "EUR", 3000.0, Some(1.0), json!({
+                "bank_account_type": "loan", "loans": [{ "id": 7 }],
+                "institution_connection": types(&["checkings", "loan"]) })),
+            holdings_account("cache", "EUR", 7000.0, Some(1.0), json!({})),
+            holdings_account("francs-sans-conversion", "CHF", 800.0, None, json!({})),
+        ]);
+        let prefs = json!({ "account_visibility": { "cache": "hidden" } });
+        let snap = normalize_finary_snapshot(&build_finary_snapshot("run", &payload, &prefs));
+        let account = |name: &str| snap["holdings_accounts"].as_array().unwrap().iter()
+            .find(|a| a["name"] == name).cloned().unwrap_or(Value::Null);
+
+        assert_eq!(account("titres-dollars")["total_value"], json!(900.0), "not 1 000 'EUR'");
+        assert_eq!(account("titres-dollars")["total_gain"], json!(90.0));
+        assert!(near(&account("compte-yens")["total_value"], 54.0));
+        assert_eq!(account("pret-auto")["kind"], "liability");
+        assert_eq!(account("pret-auto")["total_value"], json!(-3000.0), "a debt, not an asset");
+        assert_eq!(account("cache"), Value::Null, "hidden account excluded");
+        assert_eq!(snap["hidden_accounts"][0]["total_value"], json!(7000.0), "its value stays readable in the list");
+        assert!(account("francs-sans-conversion")["total_value"].is_null(), "no EUR amount: unknown");
+
+        let summary = &snap["portfolio_summary"];
+        assert!(near(&summary["total_value"], 900.0 + 54.0 + 500.0 - 3000.0), "{summary}");
+        assert!(near(&summary["value_by_kind"]["investment"], 900.0));
+        assert!(near(&summary["value_by_kind"]["cash_only"], 500.0));
+        assert!(near(&summary["value_by_kind"]["liability"], -3000.0));
+        assert!(near(&summary["value_by_institution_provider_category"]["loan"], -3000.0));
+        assert!(summary["value_by_institution_provider_category"].get("checkings").is_none());
+
+        let context = crate::native_collection_helpers::build_cross_account_context(&snap, "livret", json!([]));
+        let section = crate::native_collection_helpers::build_cross_account_prompt_section(&context);
+        assert!(section.contains("(EUR): -1546 (dettes deduites)"), "{section}");
+        assert!(section.contains("valeur=non convertie en EUR"), "{section}");
+        assert!(section.contains("kind=liability") && section.contains("valeur=-3000EUR"), "a debt weighs on the advice: {section}");
+    }
+
+    fn collected(mut line: Value, market: Value) -> (Value, Vec<String>) {
+        let snapshot = json!({ "eur_rates": { "EUR": 1.0, "USD": 0.9 } });
+        let mut issues = Vec::new();
+        sync_collected_position(&mut line, &market, &snapshot, &mut issues, "run", "QRX", "QRX Corp");
+        let reasons = issues.iter().map(|issue| as_text(issue["reasons"].get(0))).collect();
+        (line, reasons)
+    }
+
+    #[test]
+    fn collection_keeps_the_finary_value_of_a_diverging_line() {
+        let line = json!({ "ticker": "QRX", "resolved_symbol": "QRX", "quantite": 40.0,
+            "prix_revient": 5.0, "prix_actuel": 3.0, "valeur_actuelle": 120.0 });
+        let spot = |price: f64, currency: &str| json!({ "prix_actuel": price, "currency": currency, "source": "yahoo:spot" });
+
+        let (kept, reasons) = collected(line.clone(), spot(1.0, "EUR"));
+        assert_eq!(kept["valeur_actuelle"], json!(120.0), "an EUR spot does not replace it");
+        assert!(kept["ecart_cours_marche"].is_object(), "served to the model with the line");
+        assert_eq!(reasons, ["spot_price_divergence"]);
+
+        let (kept, reasons) = collected(line.clone(), spot(1.25, "USD"));
+        assert_eq!(kept["valeur_actuelle"], json!(120.0));
+        assert_eq!(reasons, ["spot_price_divergence", "spot_currency_mismatch"]);
+
+        let (synced, reasons) = collected(line.clone(), spot(3.1, "EUR"));
+        assert_eq!(synced["prix_actuel"], json!(3.1), "a close EUR spot still refreshes the line");
+        assert!(reasons.is_empty());
+
+        let mut unresolved = line;
+        unresolved["resolved_symbol"] = Value::Null;
+        assert_eq!(collected(unresolved, spot(1.0, "EUR")).1, ["enrichment_skipped_unresolved"]);
+    }
+
+    #[test]
+    fn unconverted_line_is_only_valued_by_a_stated_eur_spot() {
+        let mut line = json!({ "ticker": "QRX", "resolved_symbol": "QRX", "quantite": 40.0,
+            "prix_revient": null, "prix_actuel": 0.0, "valeur_actuelle": 0.0, "plus_moins_value": null });
+        line[UNCONVERTED_QUOTE_FIELD] = json!("MXN");
+        let (kept, _) = collected(line.clone(), json!({ "prix_actuel": 60.0, "source": "yahoo:spot" }));
+        assert_eq!(kept, line, "a spot of unstated currency is no EUR price");
+        // Whether its cost is null or an older row's 0, it stays unknown.
+        for cost in [Value::Null, json!(0.0)] {
+            line["prix_revient"] = cost;
+            let (valued, _) = collected(line.clone(), json!({ "prix_actuel": 3.0, "currency": "EUR", "source": "yahoo:spot" }));
+            assert_unknown_cost(&valued, 120.0);
+            assert!(valued.get(UNCONVERTED_QUOTE_FIELD).is_none());
+        }
     }
 }

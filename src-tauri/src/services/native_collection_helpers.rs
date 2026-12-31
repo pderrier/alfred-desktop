@@ -128,10 +128,11 @@ pub(crate) fn has_canonical_resolution(position: &Value) -> bool {
 }
 
 /// Currency every position value is expressed in (`prix_actuel`,
-/// `prix_revient`, `valeur_actuelle`, `plus_moins_value`). Finary reports its
-/// securities in the account display currency (EUR) and the CSV reconciler
-/// converts its cost basis to EUR (`reconcile_transactions`), so a market
-/// spot may only re-value a position when it is quoted in this currency.
+/// `prix_revient`, `valeur_actuelle`, `plus_moins_value`). Finary quotes a
+/// security in ITS OWN currency and gives the EUR conversion apart
+/// (`display_*`): `finary_valuation` reads the latter. The CSV reconciler
+/// converts its cost basis to EUR (`reconcile_transactions`). A market spot
+/// may therefore only re-value a position when it is quoted in this currency.
 pub(crate) const POSITION_CURRENCY: &str = "EUR";
 
 /// Quote currency of a market row, as emitted by every alfred-api spot
@@ -149,7 +150,7 @@ pub(crate) fn market_quote_currency(market: &Value) -> Option<&str> {
 
 /// Usable spot price of a market row: the canonical `prix_actuel`, or the
 /// legacy `price` mirror of a raw `/api/market` payload. Finite and > 0 only.
-fn market_spot_price(market: &Value) -> Option<f64> {
+pub(crate) fn market_spot_price(market: &Value) -> Option<f64> {
     market
         .get("prix_actuel")
         .or_else(|| market.get("price"))
@@ -157,9 +158,9 @@ fn market_spot_price(market: &Value) -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Position field marking a line left without an EUR price because its only
-/// spot is quoted in another currency (CSV foreign holding: no FX
-/// conversion yet). Value = the quote currency (`"USD"`). Read by
+/// Position field marking a line left without an EUR price: its only price is
+/// quoted in another currency (CSV foreign holding, or Finary row without an
+/// EUR conversion). Value = the quote currency (`"USD"`). Read by
 /// [`position_eur_value`] (totals, weights, decision context) and by the UI
 /// (« Cours en devise étrangère, non converti »).
 pub(crate) const UNCONVERTED_QUOTE_FIELD: &str = "cours_devise_non_convertie";
@@ -227,7 +228,9 @@ pub(crate) enum SpotSync {
     /// the UI — never valued at 0 nor at cost.
     CurrencyMismatch { quote_currency: String, line_unpriced: bool },
     /// Spot currency not stated and the position already carries its own
-    /// price (Finary) — the position keeps it.
+    /// price (Finary) — the position keeps it. Same for a line known to be
+    /// quoted in a foreign currency ([`UNCONVERTED_QUOTE_FIELD`]): an
+    /// unstated spot is no EUR price, the line stays unconverted.
     CurrencyUnknown,
 }
 
@@ -305,6 +308,9 @@ pub(crate) fn spot_sync_issue(outcome: &SpotSync, market: &Value) -> Option<Posi
 /// - `plus_moins_value`      : valeur_actuelle - quantite * prix_revient
 /// - `plus_moins_value_pct`  : (prix_actuel / prix_revient - 1) * 100, or 0 if PRU is 0
 ///
+/// A line without a known cost (null, or never converted to EUR) gets a value
+/// but keeps an unknown (null) cost and gain: 0 would read as free shares.
+///
 /// Currency gate (2026-12-26): a Copenhagen spot (273.95 DKK) used to
 /// overwrite a Finary EUR line (cost ≈ 39 €), faking a +601 % gain and
 /// inflating the portfolio total. Every field above is EUR, so a spot quoted
@@ -334,27 +340,32 @@ pub(crate) fn sync_position_from_market(position: &mut Value, market: &Value) ->
         .get("prix_actuel")
         .and_then(|v| v.as_f64())
         .is_some_and(|p| p.is_finite() && p > 0.0);
+    let was_unconverted = obj.contains_key(UNCONVERTED_QUOTE_FIELD);
     let outcome = match market_quote_currency(market) {
         Some(POSITION_CURRENCY) => SpotSync::Applied,
         Some(other) => {
             if !has_own_price {
-                obj.insert(UNCONVERTED_QUOTE_FIELD.to_string(), json!(other));
+                obj.entry(UNCONVERTED_QUOTE_FIELD).or_insert_with(|| json!(other));
             }
             return SpotSync::CurrencyMismatch {
                 quote_currency: other.to_string(),
                 line_unpriced: !has_own_price,
             };
         }
-        None if has_own_price => return SpotSync::CurrencyUnknown,
+        None if has_own_price || was_unconverted => return SpotSync::CurrencyUnknown,
         None => SpotSync::AppliedUnverified,
     };
     obj.remove(UNCONVERTED_QUOTE_FIELD);
     let qty = obj.get("quantite").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let pru = obj.get("prix_revient").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let pru = obj
+        .get("prix_revient")
+        .and_then(|v| v.as_f64())
+        .filter(|pru| *pru > 0.0 || !was_unconverted);
     let valeur = qty * price;
-    let pnl = valeur - (qty * pru);
-    let pnl_pct = if pru > 0.0 { (price / pru - 1.0) * 100.0 } else { 0.0 };
+    let pnl = pru.map(|pru| valeur - qty * pru);
+    let pnl_pct = pru.map(|pru| if pru > 0.0 { (price / pru - 1.0) * 100.0 } else { 0.0 });
     obj.insert("prix_actuel".to_string(), json!(price));
+    obj.insert("prix_revient".to_string(), json!(pru));
     obj.insert("valeur_actuelle".to_string(), json!(valeur));
     obj.insert("plus_moins_value".to_string(), json!(pnl));
     obj.insert("plus_moins_value_pct".to_string(), json!(pnl_pct));
@@ -463,30 +474,61 @@ pub(crate) fn diagnose_run_quality(
 
 /// Fields `build_finary_snapshot` adds next to the UI-contract fields that
 /// must survive `normalize_finary_snapshot` (whitelist — contract-tested).
-pub(crate) const FINARY_SNAPSHOT_PARALLEL_FIELDS: [&str; 5] = [
+pub(crate) const FINARY_SNAPSHOT_PARALLEL_FIELDS: [&str; 7] = [
     "holdings_accounts",
     "portfolio_summary",
     "cash_by_currency",
     "hidden_accounts",
     "account_keys",
+    crate::finary_valuation::EUR_RATES_FIELD,
+    FINARY_PROJECTION_VERSION_FIELD,
+];
+
+/// Version of the raw payload → snapshot projection that built a cached
+/// snapshot (`build_finary_snapshot`). A snapshot cached by another version is
+/// rebuilt from the raw payload before being read — bump it whenever the
+/// projection changes what the snapshot says.
+/// 2 = EUR valuation of foreign listings, same-ISIN twins merged (1, implicit
+/// and unstamped = account visibility); 3 = EUR totals of the holdings
+/// accounts, unknown costs.
+pub(crate) const FINARY_PROJECTION_VERSION: u64 = 3;
+pub(crate) const FINARY_PROJECTION_VERSION_FIELD: &str = "projection_version";
+
+/// Optional position fields `normalize_finary_snapshot` keeps (present on
+/// foreign-currency lines only).
+const FINARY_POSITION_OPTIONAL_FIELDS: [&str; 3] = [
+    crate::finary_valuation::QUOTE_CURRENCY_FIELD,
+    crate::finary_valuation::QUOTE_PRICE_FIELD,
+    UNCONVERTED_QUOTE_FIELD,
 ];
 
 pub(crate) fn normalize_finary_snapshot(snapshot: &Value) -> Value {
+    // An explicit null is an unknown amount, kept as such.
+    let known_number = |raw: Option<&Value>| match raw {
+        Some(Value::Null) => Value::Null,
+        raw => json!(to_number(raw)),
+    };
     let positions = as_array(snapshot.get("positions"))
         .iter()
         .map(|row| {
-            json!({
+            let mut position = json!({
                 "ticker": normalize_ticker(row.get("symbol").or_else(|| row.get("ticker"))),
                 "nom": row.get("name").cloned().or_else(|| row.get("nom").cloned()).unwrap_or(Value::Null),
                 "isin": row.get("isin").cloned().unwrap_or(Value::Null),
                 "quantite": to_number(row.get("quantity").or_else(|| row.get("quantite"))),
                 "prix_actuel": to_number(row.get("price").or_else(|| row.get("prix_actuel"))),
                 "valeur_actuelle": to_number(row.get("market_value").or_else(|| row.get("valeur_actuelle"))),
-                "prix_revient": to_number(row.get("cost_basis").or_else(|| row.get("prix_revient"))),
-                "plus_moins_value": to_number(row.get("gain_loss").or_else(|| row.get("plus_moins_value"))),
-                "plus_moins_value_pct": to_number(row.get("gain_loss_pct").or_else(|| row.get("plus_moins_value_pct"))),
+                "prix_revient": known_number(row.get("cost_basis").or_else(|| row.get("prix_revient"))),
+                "plus_moins_value": known_number(row.get("gain_loss").or_else(|| row.get("plus_moins_value"))),
+                "plus_moins_value_pct": known_number(row.get("gain_loss_pct").or_else(|| row.get("plus_moins_value_pct"))),
                 "compte": row.get("account").cloned().or_else(|| row.get("compte").cloned()).unwrap_or_else(|| json!("FINARY"))
-            })
+            });
+            for key in FINARY_POSITION_OPTIONAL_FIELDS {
+                if let Some(value) = row.get(key) {
+                    position[key] = value.clone();
+                }
+            }
+            position
         })
         .collect::<Vec<_>>();
     let mut result = json!({
@@ -1066,7 +1108,7 @@ pub(crate) fn infer_issue_code(error: &anyhow::Error) -> String {
 //
 // The `kind` field is computed structurally — no name/institution regex — so
 // the classification works generically across any Finary deployment:
-//   - `liability`   when `total_value < 0`   (loans are negative-value)
+//   - `liability`   for a loan, or when `total_value < 0`
 //   - `investment`  when `securities_count > 0`
 //   - `cash_only`   when `securities_count == 0 && fiats_sum_eur > 0`
 //   - `other`       otherwise (real estate manual, non-EUR-only, etc.)
@@ -1091,8 +1133,10 @@ fn build_holdings_entry(acct: &Value) -> Value {
         .and_then(|v| v.as_array())
         .map(|a| a.len())
         .unwrap_or(0);
-    let total_value = acct.get("total_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let total_gain = acct.get("total_gain").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    // `null` = no EUR amount given: left out of the aggregates, never 0 nor
+    // the native balance.
+    let total_value = crate::finary_valuation::account_eur_value(acct);
+    let total_gain = crate::finary_valuation::account_eur_gain(acct).unwrap_or(0.0);
 
     // Cash by currency: each `fiat` in `fiats[]` is in its local currency.
     // Keep them separate — the LLM uses this to recommend cash sourcing.
@@ -1100,23 +1144,18 @@ fn build_holdings_entry(acct: &Value) -> Value {
         std::collections::HashMap::new();
     if let Some(fiats) = acct.get("fiats").and_then(|v| v.as_array()) {
         for fiat in fiats {
-            let code = fiat.get("currency")
-                .and_then(|v| v.get("code"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("EUR")
-                .to_string();
-            let amount = fiat.get("current_value")
-                .or_else(|| fiat.get("amount"))
-                .or_else(|| fiat.get("quantity"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            *cash_by_currency.entry(code).or_insert(0.0) += amount;
+            let code = crate::finary_valuation::fiat_currency(fiat).to_string();
+            *cash_by_currency.entry(code).or_insert(0.0) += crate::finary_valuation::fiat_amount(fiat);
         }
     }
     let fiats_sum_eur = cash_by_currency.get("EUR").copied().unwrap_or(0.0);
     let cash_eur = fiats_sum_eur;
 
-    let kind = classify_holding_kind(securities_count, fiats_sum_eur, total_value);
+    let kind = if crate::finary_valuation::is_loan_account(acct) {
+        "liability"
+    } else {
+        classify_holding_kind(securities_count, fiats_sum_eur, total_value.unwrap_or(0.0))
+    };
 
     let institution_provider_categories: Vec<Value> = acct
         .get("institution_connection")
@@ -1179,7 +1218,9 @@ pub(crate) fn classify_holding_kind(
 ///
 /// Tie-break for `value_by_institution_provider_category`: when a holdings
 /// account exposes multiple categories (rare in practice), the account's full
-/// value is attributed to the FIRST category in the `account_types[]` list.
+/// value is attributed to the FIRST category in the `account_types[]` list —
+/// for a liability, to its loan category when listed (the list is the bank's
+/// whole offer: a debt must not be subtracted from its current accounts).
 /// Documented in `docs/finary-snapshot-schema.md`.
 pub(crate) fn build_portfolio_summary(holdings_metadata: &[Value]) -> Value {
     let mut total_value = 0.0_f64;
@@ -1196,6 +1237,7 @@ pub(crate) fn build_portfolio_summary(holdings_metadata: &[Value]) -> Value {
         let cash_eur = entry.get("cash").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("other").to_string();
 
+        let is_liability = kind == "liability";
         total_value += value;
         total_cash_eur += cash_eur;
         *value_by_kind.entry(kind).or_insert(0.0) += value;
@@ -1210,7 +1252,9 @@ pub(crate) fn build_portfolio_summary(holdings_metadata: &[Value]) -> Value {
         }
 
         if let Some(categories) = entry.get("institution_provider_categories").and_then(|v| v.as_array()) {
-            if let Some(first) = categories.first().and_then(|v| v.as_str()) {
+            let names = || categories.iter().filter_map(|v| v.as_str());
+            let loan = names().find(|name| is_liability && matches!(*name, "loan" | "loans"));
+            if let Some(first) = loan.or_else(|| names().next()) {
                 *value_by_category.entry(first.to_string()).or_insert(0.0) += value;
             }
         }
@@ -1323,7 +1367,7 @@ fn compact_other_account(entry: &Value, all_positions: &[Value]) -> Value {
     let institution_name = entry.get("institution_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("other").to_string();
     let categories = entry.get("institution_provider_categories").cloned().unwrap_or_else(|| json!([]));
-    let total_value = entry.get("total_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let total_value = entry.get("total_value").and_then(|v| v.as_f64());
     let cash_by_currency = entry.get("cash_by_currency").cloned().unwrap_or_else(|| json!({}));
 
     let mut compact = serde_json::Map::new();
@@ -1372,7 +1416,8 @@ fn top_positions_for(account_name: &str, all_positions: &[Value]) -> Value {
 ///
 /// Only what can weigh on an arbitration: an account without cash, listed
 /// position or valued financial content (property, empty or closed account)
-/// and a zero total are left out.
+/// and a zero total are left out. A debt and an account whose EUR value is
+/// unknown are kept.
 ///
 /// Returns empty string when:
 ///   - `context` is null or missing the `other_accounts` array
@@ -1396,12 +1441,14 @@ pub(crate) fn build_cross_account_prompt_section(context: &Value) -> String {
 
     let mut lines = vec![String::new(), "## Contexte cross-account (pour arbitrage uniquement)".to_string()];
     let totals = context.get("portfolio_totals").cloned().unwrap_or_else(|| json!({}));
-    for (label, key) in [
-        ("Valeur totale portefeuille (EUR)", "total_value"),
-        ("Cash total mobilisable (EUR)", "total_cash_eur"),
+    let has_debts = totals.pointer("/value_by_kind/liability").is_some();
+    let net_of_debts = if has_debts { " (dettes deduites)" } else { "" };
+    for (label, key, note) in [
+        ("Valeur totale portefeuille (EUR)", "total_value", net_of_debts),
+        ("Cash total mobilisable (EUR)", "total_cash_eur", ""),
     ] {
         if let Some(amount) = totals.get(key).and_then(|v| v.as_f64()).filter(|v| shows(*v)) {
-            lines.push(format!("- {label}: {amount:.0}"));
+            lines.push(format!("- {label}: {amount:.0}{note}"));
         }
     }
     for (label, key) in [
@@ -1487,9 +1534,12 @@ fn cross_account_line(entry: &Value) -> Option<String> {
             format!("{ticker}({:.0}%)", p.get("weight_pct").and_then(|v| v.as_f64()).unwrap_or(0.0))
         })
         .collect();
+    // Stated without a EUR amount: unknown, not empty.
+    let unconverted = entry.get("total_value_eur").is_some_and(Value::is_null);
+    let debt = value.is_some() && kind == "liability";
     // A property has a value but no provider category.
     let financial_value = value.filter(|v| *v > 0.0 && !categories.is_empty());
-    if cash.is_none() && tops.is_empty() && financial_value.is_none() {
+    if cash.is_none() && tops.is_empty() && financial_value.is_none() && !debt && !unconverted {
         return None;
     }
     let mut line = format!(
@@ -1500,6 +1550,8 @@ fn cross_account_line(entry: &Value) -> Option<String> {
     );
     if let Some(value) = value {
         line.push_str(&format!(" valeur={value:.0}EUR"));
+    } else if unconverted {
+        line.push_str(" valeur=non convertie en EUR");
     }
     if let Some(cash) = cash {
         line.push_str(&format!(" cash={cash}"));

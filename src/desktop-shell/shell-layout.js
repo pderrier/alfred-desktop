@@ -11,7 +11,7 @@ import { escapeHtml } from "/desktop-shell/ui-display-utils.js";
 import { openDeleteRunModal } from "/desktop-shell/app-delete-run-modal.js";
 import { partitionSidebarAccounts, HIDDEN_REASON_LABELS } from "/desktop-shell/account-visibility-model.js";
 import { describeAccountStatus } from "/desktop-shell/sidebar-model.js";
-import { eur, signedEur, pct, toneOf } from "/desktop-shell/result-view-model.js";
+import { eur, signedEur, snapshotRowFigures, toneOf } from "/desktop-shell/result-view-model.js";
 import {
   CASH_NONE,
   buildCashWizardRows,
@@ -441,10 +441,9 @@ export function renderAccountView(accountName, dashboardPayload, snapshotPositio
   const list = $("account-positions-list");
   $("account-positions-empty").classList.toggle("hidden", positions.length > 0);
   list.innerHTML = positions.map((p) => {
-    const pv = Number(p.plus_moins_value_pct);
-    const v = Number(p.valeur_actuelle ?? p.valorisation);
+    const fig = snapshotRowFigures(p);
     return `<div class="prow"><div class="nm"><b>${escapeHtml(p.ticker || "")}</b><div>${escapeHtml(p.nom || "")}</div></div>
-      <div class="val">${escapeHtml(Number.isFinite(v) ? eur(v, 0) : "—")}<small class="${toneOf(pv)}">${escapeHtml(pct(Number.isFinite(pv) ? pv : null))}</small></div></div>`;
+      <div class="val">${escapeHtml(fig.value)}<small class="${fig.tone}">${escapeHtml(fig.pv)}</small></div></div>`;
   }).join("");
 }
 

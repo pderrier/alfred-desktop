@@ -619,18 +619,11 @@ fn cap_news_articles(news: &Value, max: usize) -> Value {
 
 /// Extract recent transactions and orders for a specific ticker from the run snapshot.
 /// Only includes transactions belonging to the account being analyzed.
-/// Matches by ticker, ISIN, or position name (e.g. ticker=ALSTI, name="STIF SA" matches "ACHAT COMPTANT - STIF").
+/// Only the line's own operations: see `operation_match::operation_concerns`.
 /// Returns a compact array of {date, action, amount, name} — max 10 items, newest first.
 fn build_line_activity(run_state: &Value, ticker: &str, isin: &str, position_name: &str) -> Value {
     let mut items: Vec<Value> = Vec::new();
-    let ticker_lower = ticker.to_lowercase();
-    let isin_lower = isin.to_lowercase();
-    // Extract significant words from position name (>= 3 chars) for fuzzy matching
-    let name_words: Vec<String> = position_name.to_lowercase()
-        .split_whitespace()
-        .filter(|w| w.len() >= 3 && !["sa", "se", "nv", "plc", "inc", "spa", "group", "groupe"].contains(w))
-        .map(String::from)
-        .collect();
+    let line = crate::operation_match::LineIdentity { ticker, isin, name: position_name };
 
     // The account being analyzed (e.g. "Plan Epargne en Action")
     let run_account = run_state.get("account").and_then(|v| v.as_str()).unwrap_or("");
@@ -649,35 +642,18 @@ fn build_line_activity(run_state: &Value, ticker: &str, isin: &str, position_nam
 
             let name = tx.get("name").or(tx.get("display_name"))
                 .and_then(|v| v.as_str()).unwrap_or("");
-            let simplified = tx.get("simplified_name").and_then(|v| v.as_str()).unwrap_or("");
-            let name_lower = format!("{name} {simplified}").to_lowercase();
-
-            // Match by ticker, ISIN, or position name words in the transaction name
-            let matches = (!ticker_lower.is_empty() && name_lower.contains(&ticker_lower))
-                || (!isin_lower.is_empty() && name_lower.contains(&isin_lower))
-                || name_words.iter().any(|w| {
-                    // Check if a name word appears as a distinct token in the transaction
-                    name_lower.split(&['-', ' ', ',', '(', ')'][..])
-                        .any(|part| part.trim() == w.as_str())
-                })
-                || name_lower.split(&['-', ' ', ','][..])
-                    .any(|part| {
-                        let p = part.trim();
-                        (!ticker_lower.is_empty() && p == ticker_lower)
-                            || (!isin_lower.is_empty() && p == isin_lower)
-                    });
-
-            if matches {
+            if crate::operation_match::operation_concerns(tx, &line) {
                 let date = tx.get("display_date").or(tx.get("date"))
                     .and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let value = tx.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let action = if value > 0.0 { "vente" } else { "achat" };
-                items.push(json!({
+                let action = crate::operation_match::transaction_action(name, value);
+                let mut item = json!({
                     "date": date,
                     "action": action,
-                    "amount_eur": value.abs(),
                     "name": truncate_activity_name(name, 60),
-                }));
+                });
+                add_operation_amounts(&mut item, tx, value);
+                items.push(item);
             }
         }
     }
@@ -696,20 +672,21 @@ fn build_line_activity(run_state: &Value, ticker: &str, isin: &str, position_nam
             let security_name = order.get("security")
                 .and_then(|s| s.get("name").or(s.get("symbol")))
                 .and_then(|v| v.as_str()).unwrap_or("");
-            let security_lower = security_name.to_lowercase();
-            if security_lower.contains(&ticker_lower) || security_lower.contains(&isin_lower) {
+            // A securities order names its security: the label is not enough.
+            if order.get("security").is_some() && crate::operation_match::operation_concerns(order, &line) {
                 let date = order.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let side = order.get("side").and_then(|v| v.as_str()).unwrap_or("buy");
                 let quantity = order.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let price = order.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                items.push(json!({
+                let mut item = json!({
                     "date": date,
                     "action": side,
                     "quantity": quantity,
                     "price": price,
-                    "amount_eur": quantity * price,
                     "name": truncate_activity_name(security_name, 60),
-                }));
+                });
+                add_operation_amounts(&mut item, order, quantity * price);
+                items.push(item);
             }
         }
     }
@@ -725,8 +702,17 @@ fn build_line_activity(run_state: &Value, ticker: &str, isin: &str, position_nam
     json!(items)
 }
 
+/// Amount fields of an activity item: EUR, and the native amount with its
+/// currency for an operation stated in another one.
+fn add_operation_amounts(item: &mut Value, operation: &Value, native: f64) {
+    if let Some(object) = item.as_object_mut() {
+        object.extend(crate::finary_valuation::operation_amounts(operation, native));
+    }
+}
+
 fn truncate_activity_name(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_string() } else { format!("{}…", &s[..max]) }
+    // Counted in characters: labels carry accents, a byte cut could split one.
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
 
 /// The run's line ids, for tool errors that must tell the model which lines exist.
@@ -2108,6 +2094,91 @@ mod tests {
         assert!(names.len() >= 10, "every exposed tool is exercised: {names:?}");
         assert!(sidecar.contains("\"type\":\"recommendation\""), "the tools did run (sidecar): {sidecar}");
         assert!(before == after, "the --mcp-server child wrote the run file");
+    }
+
+    // ── build_line_activity: amounts in EUR ────────────────────────
+
+    #[test]
+    fn line_activity_never_labels_a_foreign_amount_as_eur() {
+        fn with(mut base: Value, extra: Value) -> Value {
+            for (key, value) in extra.as_object().unwrap() {
+                base[key] = value.clone();
+            }
+            base
+        }
+        let account = json!({ "display_name": "CTO Demo" });
+        let order = |currency: &str, extra: Value| with(json!({
+            "account": account, "date": "2026-01-02", "side": "buy", "quantity": 4.0, "price": 50.0,
+            "security": { "name": "ACME Corp", "currency": { "code": currency } }
+        }), extra);
+        let tx = |extra: Value| with(json!({
+            "account": account, "display_date": "2026-01-03", "name": "ACHAT - ACME", "value": -100.0
+        }), extra);
+        let run = |orders: Vec<Value>, transactions: Vec<Value>| build_line_activity(
+            &json!({ "account": "CTO Demo", "orders": orders, "transactions": transactions }),
+            "ACME", "US0000000001", "ACME Corp",
+        );
+
+        assert_eq!(run(vec![order("EUR", json!({}))], vec![])[0], json!({
+            "date": "2026-01-02", "action": "buy", "quantity": 4.0, "price": 50.0,
+            "amount_eur": 200.0, "name": "ACME Corp"
+        }), "EUR order unchanged");
+        assert_eq!(run(vec![], vec![tx(json!({}))])[0]["amount_eur"], json!(100.0));
+
+        let converted = run(vec![order("USD", json!({ "value_eur": -180.0 }))], vec![]);
+        assert_eq!(converted[0]["amount_eur"], json!(180.0));
+        assert_eq!(converted[0]["amount_native"], json!(200.0));
+        assert_eq!(converted[0]["currency"], "USD");
+
+        let unknown = run(vec![order("USD", json!({}))], vec![]);
+        assert!(unknown[0].get("amount_eur").is_none(), "no conversion, no EUR amount: {unknown}");
+        assert_eq!(unknown[0]["amount_native"], json!(200.0));
+
+        let usd = run(vec![], vec![tx(json!({ "currency": { "code": "USD" }, "value_eur": -90.0 }))]);
+        assert_eq!(usd[0]["amount_eur"], json!(90.0));
+        assert_eq!(usd[0]["action"], "achat");
+    }
+
+    #[test]
+    fn line_activity_only_holds_operations_of_the_line_security() {
+        let tx = |name: &str, value: f64| json!({
+            "account": { "name": "PEA Demo" }, "date": "2026-01-03", "name": name, "value": value
+        });
+        let transactions: Vec<Value> = [
+            ("ACHAT COMPTANT - TOBRIL", -10.0),
+            ("ACHAT COMPTANT - CAVERNELLI", -10.0),
+            ("ACHAT COMPTANT - TARVEL-BRISSAC", -10.0),
+            ("VENTE COMPTANT - MARDEL OPTIQUE SE", 10.0),
+            ("PAIEMENT DE COUPON - KTPHOTONIQUE", 1.0),
+            ("ACHAT COMPTANT - COLORANE", -10.0),
+            ("ACHAT ETRANGER - KARL FJORDHAL CL.B", -10.0),
+            ("PAIEMENT DE COUPON - QXA", 1.0),
+            ("TAXE TRANSACTIONS FINANCIERES - QXA", -0.1),
+            ("ACHAT COMPTANT - FUZIONGROUP", -10.0),
+            ("ACHAT COMPTANT - NOR FLUIDE", -10.0),
+        ].into_iter().map(|(name, value)| tx(name, value)).collect();
+        // Orders without a `security` (current Finary shape) match no line.
+        let state = json!({ "account": "PEA Demo", "transactions": transactions,
+            "orders": [{ "account": { "name": "PEA Demo" }, "name": "ACHAT COMPTANT - TOBRIL", "value": -10.0 }] });
+        let activity = |ticker: &str, name: &str| -> Vec<(String, String)> {
+            build_line_activity(&state, ticker, "", name)
+                .as_array().unwrap().iter()
+                .map(|item| (as_text(item.get("action")), as_text(item.get("name"))))
+                .collect()
+        };
+        let one = |action: &str, name: &str| vec![(action.to_string(), name.to_string())];
+        assert!(activity("OBR", "Obrecht Loisirs").is_empty());
+        assert!(activity("AV", "Avelange").is_empty());
+        assert!(activity("OR", "L'Oriel").is_empty());
+        assert!(activity("EM", "Eldor Matériaux").is_empty(), "PAIEMENT is not EM");
+        assert!(activity("NOR", "Norbel SE").is_empty(), "a ticker never wins over another security's name");
+        assert_eq!(activity("TB", "Tarvel Brissac"), one("achat", "ACHAT COMPTANT - TARVEL-BRISSAC"));
+        assert_eq!(activity("FZ", "Fuzion"), one("achat", "ACHAT COMPTANT - FUZIONGROUP"));
+        assert_eq!(activity("MO", "Mardel Optique SE"), one("vente", "VENTE COMPTANT - MARDEL OPTIQUE SE"));
+        assert_eq!(activity("QX", "QXA"), [
+            ("coupon".to_string(), "PAIEMENT DE COUPON - QXA".to_string()),
+            ("taxe".to_string(), "TAXE TRANSACTIONS FINANCIERES - QXA".to_string()),
+        ]);
     }
 
     // ── apply_sector_to_market ─────────────────────────────────────

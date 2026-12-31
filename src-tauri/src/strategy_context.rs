@@ -450,9 +450,9 @@ pub(crate) fn recent_account_operations(run_state: &Value) -> Vec<String> {
         })
         .map(|tx| {
             let date = text(tx.get("display_date").or_else(|| tx.get("date"))).chars().take(10).collect::<String>();
-            let value = tx.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let amount = crate::finary_valuation::transaction_amount_text(tx);
             let name: String = text(tx.get("name")).chars().take(48).collect();
-            (date.clone(), format!("- {date} | {:+.0}€ | {name}", value))
+            (date.clone(), format!("- {date} | {amount} | {name}"))
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));

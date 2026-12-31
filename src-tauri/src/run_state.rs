@@ -501,28 +501,20 @@ fn summarize_latest_report(report: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn load_latest_finary_snapshot_meta() -> serde_json::Value {
-    let path = resolve_source_snapshot_store_path();
-    if !path.exists() {
-        return json!({
-            "available": false,
-            "saved_at": serde_json::Value::Null,
-            "positions_count": 0
-        });
+pub(crate) fn load_latest_finary_snapshot_meta() -> serde_json::Value {
+    let unavailable = || json!({
+        "available": false,
+        "saved_at": serde_json::Value::Null,
+        "positions_count": 0
+    });
+    if !resolve_source_snapshot_store_path().exists() {
+        return unavailable();
     }
-    let store = match read_json_file(&path) {
-        Ok(value) => value,
-        Err(_) => {
-            return json!({
-                "available": false,
-                "saved_at": serde_json::Value::Null,
-                "positions_count": 0
-            })
-        }
+    let latest = match crate::native_collection::latest_finary_snapshot_entry() {
+        Ok(entry) => entry,
+        Err(_) => return unavailable(),
     };
-    let entry = store
-        .get("latest_by_source")
-        .and_then(|v| v.get("finary_local_default"));
+    let entry = latest.as_ref();
     let positions_count = entry
         .and_then(|v| v.get("snapshot"))
         .and_then(|v| v.get("positions"))

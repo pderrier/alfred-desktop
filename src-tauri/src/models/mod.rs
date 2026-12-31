@@ -19,10 +19,12 @@ pub struct Position {
     pub resolved_symbol: Option<String>,
     pub quantite: f64,
     pub prix_actuel: f64,
-    pub prix_revient: f64,
+    /// `None` (JSON null) = unknown cost, hence unknown gain: never 0, which
+    /// would read as free shares.
+    pub prix_revient: Option<f64>,
     pub valeur_actuelle: f64,
-    pub plus_moins_value: f64,
-    pub plus_moins_value_pct: f64,
+    pub plus_moins_value: Option<f64>,
+    pub plus_moins_value_pct: Option<f64>,
     pub compte: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "type")]

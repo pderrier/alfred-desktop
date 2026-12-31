@@ -2,6 +2,8 @@
 //!
 //! - [`checked_level`]: the card's `niveau_cle` is a share price, not the
 //!   value of the line (what the model writes first in a numbered action).
+//! - [`order_price`]: the limit price an order's text names, told apart from
+//!   the other amounts of the text.
 //! - [`foreign_amount_issues`]: when several lines are analysed in one
 //!   conversation, a card must not quote the price or the cost basis of
 //!   another one.
@@ -18,6 +20,9 @@ pub(crate) const KEY_LEVEL_SCHEMA_LINE: &str = "niveau_cle (OBLIGATOIRE): nombre
 
 /// A level further than this ratio from the share price is not one.
 const MAX_LEVEL_RATIO: f64 = 3.0;
+
+/// An order further than this ratio from the share price is not placed now.
+const MAX_ORDER_RATIO: f64 = 1.5;
 
 /// Relative gap under which two amounts are the same figure.
 const SAME_AMOUNT: f64 = 0.005;
@@ -129,6 +134,70 @@ pub(crate) fn checked_level(figures: &LineFigures, card: &Value) -> KeyLevel {
         ));
     }
     KeyLevel::Price(level, figures.quote_currency.clone())
+}
+
+// ── Price of an order ───────────────────────────────────────────────────────
+
+/// What the text of an order says of its price.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct OrderPrice {
+    pub(crate) price: Option<f64>,
+    /// The price follows the order's own share count (« 3 titres à 48,70 € »).
+    pub(crate) of_the_order: bool,
+    /// Euro amounts of the text that are not worded as a price.
+    pub(crate) other_amounts: Vec<f64>,
+}
+
+/// The share price at which `text` places an order of `quantity` shares. An
+/// amount counts only when it is worded as a price (« à 48,70 € », « cours
+/// limité de … »), when it is plausible for the line ([`checked_level`]) and
+/// when nothing else in the text competes with it. No price is better than a
+/// wrong one: it goes into an order.
+pub(crate) fn order_price(text: &str, quantity: Option<f64>, figures: &LineFigures) -> OrderPrice {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [as_price, as_amount, share_count] = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)\b(?:à|a|at|vers|sous|autour de|(?:cours|prix)(?: limite| limitée?)? (?:de|à|a)|limitée? (?:de|à|a)|limite (?:de|à|a))\s*$",
+            r"(?i)\b(?:apport\w*|montant|total|budget|soit|investi\w*|somme|liquidités?|cash|valeur|enveloppe)\b",
+            r"(?i)\b(\d{1,6})\s+(?:titres?|actions?|parts?|shares?)\b",
+        ]
+        .map(|p| Regex::new(p).expect("valid pattern"))
+    });
+    let plausible = |price: f64| {
+        matches!(checked_level(figures, &serde_json::json!({ "niveau_cle": price })), KeyLevel::Price(..))
+            && figures.prices.iter().any(|unit| {
+                price <= unit * MAX_ORDER_RATIO
+                    && price >= unit / MAX_ORDER_RATIO
+                    && !quantity.is_some_and(|q| q > 1.0 && same_amount(price, unit * q))
+            })
+    };
+    let (mut of_order, mut elsewhere, mut other_amounts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut clause_start = 0;
+    for found in amounts_pattern().captures_iter(text) {
+        let (Some(whole), Some(amount)) = (found.get(0), cents(&found[1]).map(|c| c as f64 / 100.0)) else { continue };
+        let before = &text[clause_start..whole.start()];
+        clause_start = whole.end();
+        if whole.as_str().contains('$') || !["€", "EUR", "eur"].iter().any(|unit| whole.as_str().contains(unit)) {
+            continue;
+        }
+        let clause = before.rsplit([';', '\n']).next().unwrap_or(before);
+        let clause = clause.rsplit(". ").next().unwrap_or(clause);
+        let count = share_count
+            .captures_iter(clause)
+            .last()
+            .filter(|c| c[1].parse::<f64>().ok() == quantity)
+            .and_then(|c| c.get(0));
+        let wording = count.map_or(clause, |c| &clause[c.end()..]);
+        if !as_price.is_match(clause) || as_amount.is_match(wording) {
+            other_amounts.push(amount);
+        } else if plausible(amount) {
+            if count.is_some() { &mut of_order } else { &mut elsewhere }.push(amount);
+        }
+    }
+    let of_the_order = !of_order.is_empty();
+    let mut candidates = if of_the_order { of_order } else { elsewhere };
+    candidates.dedup();
+    OrderPrice { price: candidates.first().copied().filter(|_| candidates.len() == 1), of_the_order, other_amounts }
 }
 
 // ── Amounts of another line ─────────────────────────────────────────────────
@@ -277,6 +346,34 @@ mod tests {
         assert_eq!(level("ACME", Value::Null), KeyLevel::Absent);
         let KeyLevel::Invalid(reason) = level("ACME", json!("bas")) else { panic!("text is not a level") };
         assert!(reason.starts_with("niveau_cle_invalide"));
+    }
+
+    #[test]
+    fn an_order_price_is_worded_as_one_and_plausible() {
+        let state = json!({ "market": { "ACME": { "prix_actuel": 48.70, "currency": "EUR" } } });
+        let figures = LineFigures::of(&state, "ACME");
+        let price = |text: &str, quantity: Option<f64>| order_price(text, quantity, &figures).price;
+        let three = Some(3.0);
+        for (text, expected) in [
+            ("Dès un apport d'au moins 101,35 €, acheter 3 titres à 48,70 € maximum", Some(48.70)),
+            ("Avec un apport limité à 90 €, acheter 3 titres à cours limité de 48,70 € maximum, soit 146,10 €", Some(48.70)),
+            ("Acheter 3 titres pour un montant limité à 70 €", None),
+            ("Acheter 3 titres, limité à 146,10 €", None),
+            ("Porter la ligne à 101,35 €", None),
+            ("Renforcer à 65 € ou à 60 €", None),
+            ("Si le cours revient à 60 €, acheter 3 titres à 62,50 €", Some(62.50)),
+            ("Garder 8 titres à 50 €, vendre 3 titres à 70 €", Some(70.0)),
+            ("Vendre à 70 €. Prix de revient 55 €", Some(70.0)),
+            ("Investir 65 €", None),
+            ("Acheter 3 titres à 48,70 $", None),
+            ("Acheter 3 titres", None),
+        ] {
+            assert_eq!(price(text, three), expected, "{text}");
+        }
+        assert_eq!(price("Vendre vers 1 250,50 €", None), None, "far from the price");
+        assert_eq!(order_price("Acheter 3 titres à 48,70 €", three, &LineFigures::of(&json!({}), "ACME")).price, None, "nothing to check it against");
+        let read = order_price("Dès un apport d'au moins 101,35 €, acheter 3 titres à 48,70 €", three, &figures);
+        assert_eq!((read.of_the_order, read.other_amounts), (true, vec![101.35]));
     }
 
     /// Lines served together, as `get_line_data` serves them.

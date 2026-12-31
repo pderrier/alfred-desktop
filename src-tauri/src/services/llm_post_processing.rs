@@ -16,7 +16,7 @@
 //!    are left `null` even though the `rationale` text mentions an explicit
 //!    price (French decimal comma supported). The LLM provably _can_ fill
 //!    them (lower-priority actions in the same run already do). We backfill
-//!    via regex extraction so downstream consumers (CSV order export, Finary
+//!    via extraction (`card_figures::order_price`) so downstream consumers (CSV order export, Finary
 //!    Orders integration) can rely on these fields being populated when the
 //!    information exists.
 //!
@@ -29,6 +29,8 @@
 //! `docs/llm-mode-parity-contract.md`).
 
 use serde_json::{json, Value};
+
+use crate::card_figures::{order_price, LineFigures};
 
 // ── P2-6: data-quality guard for acquisition-class signals ───────────────────
 
@@ -110,43 +112,6 @@ pub fn enforce_data_quality_guards(rec: &mut Value) -> bool {
 
 // ── P2-7: actions_immediates backfill ────────────────────────────────────────
 
-/// Extract the first EUR-denominated price from a rationale string.
-///
-/// Accepts both French decimal comma (`12,09 EUR`) and decimal point
-/// (`142.50 EUR`). The unit may be `EUR` or `€` and may be glued to the
-/// digits (`12.50€`) or separated by whitespace. A digit followed by `EUR`
-/// without an intermediate space is _not_ matched (avoids hitting random
-/// tokens like `2024EUR` from concatenated text).
-///
-/// Returns `None` if no price is found, the parser fails, or the parsed
-/// value is non-finite.
-pub(crate) fn extract_price_from_rationale(rationale: &str) -> Option<f64> {
-    // The regex is compiled once per call — this runs at most ~5 times per
-    // synthesis, so the cost is negligible. If profiling ever shows up we can
-    // promote to a `OnceLock<Regex>`.
-    //
-    // Two alternatives for the unit:
-    // - `EUR` with a trailing word-boundary so we don't match "EURO" extras
-    //   (the `\b` after a capital `R` is a real word boundary).
-    // - `€` standalone — `\b` would *not* match between a digit and `€`
-    //   (digits are word chars, `€` is not), so we don't add a boundary here.
-    //
-    // This split keeps the "no random token like `2024EUR`" guard intact (a
-    // digit followed by `EUR` without whitespace would still match — but the
-    // model never emits that shape in practice and over-matching here would
-    // only fail-soft into a regenerated `estimated_amount_eur`, never a
-    // wrong order).
-    let re = regex::Regex::new(r"(\d{1,6}(?:[.,]\d{1,4})?)\s*(?:EUR\b|€)").ok()?;
-    let cap = re.captures(rationale)?;
-    let raw = cap.get(1)?.as_str().replace(',', ".");
-    let parsed: f64 = raw.parse().ok()?;
-    if parsed.is_finite() && parsed > 0.0 {
-        Some(parsed)
-    } else {
-        None
-    }
-}
-
 /// Extract the order quantity from a rationale: the number of shares right
 /// after an order verb (« Vendre 4 titres », « proposer à la vente 4 titres »,
 /// « acheter 1 titre »). A share count NOT tied to an order verb (« Garder
@@ -177,23 +142,33 @@ fn read_positive_number(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// Apply the P2-7 backfill in place to a single action_immediate.
+/// Apply the P2-7 backfill in place to a single action_immediate. `figures`
+/// are those of the action's line: an amount of the rationale becomes the
+/// limit price only when it is a price of that share (`order_price`).
 ///
-/// Two pass-through rules:
-/// - If `limit_price` is null/missing AND `rationale` contains an EUR price,
-///   parse it and assign. Never overwrite an existing non-null value.
-/// - If `estimated_amount_eur` is null/missing AND both `limit_price` and
-///   `quantity` are known (post-backfill values count), compute the product.
+/// - `quantity`, `limit_price` and `estimated_amount_eur` are filled when
+///   missing, never overwritten — except a `limit_price` the rationale gives as
+///   something else (« un apport de 101,35 € ») while it names the order's own
+///   price: earlier versions took the first euro amount they met.
 ///
 /// Returns `true` when at least one field was filled (for audit logging).
-pub fn backfill_action_immediate(action: &mut Value) -> bool {
+pub(crate) fn backfill_action_immediate(action: &mut Value, figures: &LineFigures) -> bool {
     let Some(obj) = action.as_object_mut() else {
         return false;
     };
     let mut mutated = false;
-    let rationale_price = extract_price_from_rationale(
-        obj.get("rationale").and_then(|v| v.as_str()).unwrap_or(""),
-    );
+    let rationale = obj.get("rationale").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    // The order's share count, right after an order verb.
+    if read_positive_number(obj.get("quantity")).is_none() {
+        if let Some(qty) = extract_quantity_from_rationale(&rationale) {
+            obj.insert("quantity".to_string(), json!(qty));
+            mutated = true;
+        }
+    }
+    let quantity = read_positive_number(obj.get("quantity"));
+    let named = order_price(&rationale, quantity, figures);
+
     // An explicit MARKET order carries no limit price (the validator rejects
     // `price_limit_forbidden_for_market`): a price in its rationale is the
     // expected execution price, used for the amount estimate only.
@@ -201,40 +176,22 @@ pub fn backfill_action_immediate(action: &mut Value) -> bool {
         .get("order_type")
         .and_then(|v| v.as_str())
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("MARKET"));
-
-    // 1. limit_price: only fill if null/missing (and not a MARKET order).
-    let limit_price_missing = obj
-        .get("limit_price")
-        .map(|v| v.is_null())
-        .unwrap_or(true);
-    if limit_price_missing && !is_market {
-        if let Some(price) = rationale_price {
+    let limit = read_positive_number(obj.get("limit_price"));
+    let misread = named.of_the_order && limit.is_some_and(|l| named.other_amounts.contains(&l) && named.price != Some(l));
+    if !is_market && (obj.get("limit_price").is_none_or(Value::is_null) || misread) {
+        if let Some(price) = named.price {
             obj.insert("limit_price".to_string(), json!(price));
+            if misread {
+                // Computed from the wrong price.
+                obj.remove("estimated_amount_eur");
+            }
             mutated = true;
         }
     }
 
-    // 2. quantity: only fill if null/missing and the rationale names the
-    //    order's share count right after an order verb.
-    if read_positive_number(obj.get("quantity")).is_none() {
-        let rationale = obj.get("rationale").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(qty) = extract_quantity_from_rationale(rationale) {
-            obj.insert("quantity".to_string(), json!(qty));
-            mutated = true;
-        }
-    }
-
-    // 3. estimated_amount_eur: only fill if null/missing AND both inputs
-    //    available (use the freshly-backfilled limit_price if applicable).
-    let est_missing = obj
-        .get("estimated_amount_eur")
-        .map(|v| v.is_null())
-        .unwrap_or(true);
-    if est_missing {
-        let price = read_positive_number(obj.get("limit_price"))
-            .or(if is_market { rationale_price } else { None });
-        let qty = read_positive_number(obj.get("quantity"));
-        if let (Some(p), Some(q)) = (price, qty) {
+    if obj.get("estimated_amount_eur").is_none_or(Value::is_null) {
+        let price = read_positive_number(obj.get("limit_price")).or(named.price.filter(|_| is_market));
+        if let (Some(p), Some(q)) = (price, quantity) {
             // Round to 2 decimals to avoid float artefacts in the JSON.
             let amount = (p * q * 100.0).round() / 100.0;
             obj.insert("estimated_amount_eur".to_string(), json!(amount));
@@ -245,26 +202,60 @@ pub fn backfill_action_immediate(action: &mut Value) -> bool {
     mutated
 }
 
-/// Apply `backfill_action_immediate` to every element of a JSON array.
-/// Non-object elements are skipped silently. Returns the number of actions
-/// that were mutated (for audit logging).
-pub fn backfill_actions_immediates(actions: &mut Value) -> usize {
+/// Apply `backfill_action_immediate` to every element of a JSON array, with
+/// the figures `run_state` has of each line. Non-object elements are skipped.
+/// Returns the number of actions that were mutated (for audit logging).
+pub(crate) fn backfill_actions_immediates(actions: &mut Value, run_state: &Value) -> usize {
     let Some(arr) = actions.as_array_mut() else {
         return 0;
     };
-    let mut count = 0;
-    for action in arr.iter_mut() {
-        if backfill_action_immediate(action) {
-            count += 1;
-        }
-    }
-    count
+    arr.iter_mut()
+        .filter_map(|action| {
+            let ticker = action.get("ticker").and_then(Value::as_str).unwrap_or_default().to_string();
+            backfill_action_immediate(action, &LineFigures::of(run_state, &ticker)).then_some(())
+        })
+        .count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Share prices of the actions below.
+    fn run() -> Value {
+        let quote = |price: f64| json!({ "prix_actuel": price, "currency": "EUR" });
+        json!({ "market": {
+            "AAA": quote(75.0), "OVH": quote(12.0), "MC": quote(142.0), "STMPA": quote(36.0), "ASML": quote(580.0),
+            "ALDNX": quote(9.0), "ALHAF": quote(142.0), "BBB": quote(50.0), "CCC": quote(120.0), "DDD": quote(28.0),
+            "EEE": quote(48.70),
+        } })
+    }
+
+    fn fill(action: &mut Value) -> bool {
+        let ticker = action["ticker"].as_str().unwrap_or_default().to_string();
+        backfill_action_immediate(action, &LineFigures::of(&run(), &ticker))
+    }
+
+    /// The amount to bring in was taken for the price of the order.
+    #[test]
+    fn the_first_euro_amount_is_not_the_limit_price() {
+        let rationale = "Dès un apport d'au moins 101,35 €, acheter 3 titres à 48,70 € maximum.";
+        let mut action = json!({ "ticker": "EEE", "action": "RENFORCEMENT", "limit_price": null, "rationale": rationale });
+        assert!(fill(&mut action));
+        assert_eq!((&action["limit_price"], &action["quantity"]), (&json!(48.70), &json!(3)));
+        assert_eq!(action["estimated_amount_eur"], json!(146.10));
+        // A run saved with the wrong price is shown with the right one.
+        let mut saved = json!({ "ticker": "EEE", "order_type": "LIMIT", "limit_price": 101.35, "quantity": 3,
+            "estimated_amount_eur": 304.05, "rationale": rationale });
+        assert!(fill(&mut saved));
+        assert_eq!((&saved["limit_price"], &saved["estimated_amount_eur"]), (&json!(48.70), &json!(146.10)));
+        assert!(!fill(&mut saved), "idempotent");
+        // No price at all rather than the amount.
+        let mut amount = json!({ "ticker": "EEE", "action": "RENFORCEMENT", "limit_price": null, "rationale": "Investir 101,35 € puis attendre." });
+        assert!(!fill(&mut amount));
+        assert!(amount["limit_price"].is_null());
+    }
 
     /// Run 01a2b270f2fd: a MARKET action whose rationale names a price got a
     /// `limit_price` backfilled → `price_limit_forbidden_for_market`.
@@ -275,7 +266,7 @@ mod tests {
             "limit_price": null, "quantity": 5, "estimated_amount_eur": null,
             "rationale": "Vendre 5 titres vers 75,00 EUR"
         });
-        backfill_action_immediate(&mut action);
+        fill(&mut action);
         assert!(action["limit_price"].is_null(), "MARKET keeps no limit price: {action}");
         assert_eq!(action["estimated_amount_eur"], json!(375.0), "estimate from rationale price");
     }
@@ -387,7 +378,7 @@ mod tests {
             "limit_price": null,
             "estimated_amount_eur": null,
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(mutated);
         assert_eq!(action["limit_price"], json!(12.09));
         // estimated_amount_eur is back-derived from price × qty
@@ -403,7 +394,7 @@ mod tests {
             "rationale": "Acheter 5 a 142.50 EUR",
             "limit_price": null,
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(mutated);
         assert_eq!(action["limit_price"], json!(142.50));
     }
@@ -417,7 +408,7 @@ mod tests {
             "rationale": "Allegement a 35,75€ pour securiser les gains",
             "limit_price": null,
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(mutated);
         assert_eq!(action["limit_price"], json!(35.75));
     }
@@ -432,7 +423,7 @@ mod tests {
             "rationale": "Acheter 10 titres",
             "estimated_amount_eur": null,
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(mutated);
         assert_eq!(action["estimated_amount_eur"], json!(120.90));
     }
@@ -447,7 +438,7 @@ mod tests {
             "estimated_amount_eur": 115.00,
             "rationale": "Vendre 10 titres OVH a 12,09 EUR",
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(!mutated, "must not overwrite populated fields");
         assert_eq!(action["limit_price"], json!(11.50));
         assert_eq!(action["estimated_amount_eur"], json!(115.00));
@@ -463,7 +454,7 @@ mod tests {
             "limit_price": null,
             "estimated_amount_eur": null,
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         assert!(!mutated, "no price in rationale → no backfill");
         assert!(action["limit_price"].is_null());
         assert!(action["estimated_amount_eur"].is_null());
@@ -479,7 +470,7 @@ mod tests {
             "estimated_amount_eur": null,
             // quantity intentionally missing
         });
-        let mutated = backfill_action_immediate(&mut action);
+        let mutated = fill(&mut action);
         // limit_price fills, estimated_amount_eur can't (no qty)
         assert!(mutated);
         assert_eq!(action["limit_price"], json!(580.40));
@@ -512,7 +503,7 @@ mod tests {
                 "limit_price": null,
             },
         ]);
-        let count = backfill_actions_immediates(&mut actions);
+        let count = backfill_actions_immediates(&mut actions, &run());
         assert_eq!(count, 2, "only OVH and STMPA should mutate; ALHAF was complete");
         assert_eq!(actions[0]["limit_price"], json!(12.09));
         assert_eq!(actions[1]["limit_price"], json!(142.50));
@@ -535,7 +526,7 @@ mod tests {
             { "ticker": "DDD", "action": "ALLEGEMENT", "limit_price": 28.0,
               "rationale": "Garder 10 titres, alléger plus tard si le cours dépasse 30 €." },
         ]);
-        backfill_actions_immediates(&mut actions);
+        backfill_actions_immediates(&mut actions, &run());
         assert_eq!(actions[0]["quantity"], json!(3));
         assert_eq!(actions[0]["estimated_amount_eur"], json!(91.5));
         assert_eq!(actions[1]["quantity"], json!(5));
@@ -544,7 +535,7 @@ mod tests {
         assert!(actions[3].get("quantity").is_none(), "no share count after an order verb → no quantity");
         // Never overwrites a model-supplied quantity.
         let mut explicit = json!({ "quantity": 2, "limit_price": 10.0, "rationale": "Vendre 4 titres" });
-        backfill_action_immediate(&mut explicit);
+        fill(&mut explicit);
         assert_eq!(explicit["quantity"], json!(2));
     }
 }

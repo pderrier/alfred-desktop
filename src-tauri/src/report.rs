@@ -207,7 +207,7 @@ fn rec_text<'a>(rec: &'a serde_json::Value, key: &str) -> &'a str {
 /// recommendation — valid by construction: the limit price and quantity come
 /// from the line's own `action_recommandee` (P2-7 extraction), and the order
 /// type follows the price (LIMIT when a limit price exists, else MARKET).
-fn action_from_recommendation(rec: &serde_json::Value) -> serde_json::Value {
+fn action_from_recommendation(rec: &serde_json::Value, run_state: &serde_json::Value) -> serde_json::Value {
     let signal = rec_text(rec, "signal").to_uppercase();
     let conviction = rec_text(rec, "conviction");
     let action_rec = rec_text(rec, "action_recommandee");
@@ -226,7 +226,10 @@ fn action_from_recommendation(rec: &serde_json::Value) -> serde_json::Value {
         "_source": "auto_from_recommendation",
         "_conviction": conviction,
     });
-    crate::llm_post_processing::backfill_action_immediate(&mut action);
+    crate::llm_post_processing::backfill_action_immediate(
+        &mut action,
+        &crate::card_figures::LineFigures::of(run_state, rec_text(rec, "ticker")),
+    );
     normalize_action_order_type(&mut action);
     action
 }
@@ -255,6 +258,7 @@ fn action_sort_key(action: &serde_json::Value) -> (u8, u8) {
 pub(crate) fn enrich_actions_from_recommendations(
     llm_actions: &[serde_json::Value],
     recommendations: &[serde_json::Value],
+    run_state: &serde_json::Value,
 ) -> Vec<serde_json::Value> {
     let mut actions = llm_actions.to_vec();
     let existing_tickers: std::collections::HashSet<String> = actions
@@ -274,7 +278,7 @@ pub(crate) fn enrich_actions_from_recommendations(
                 && ACTIONABLE_SIGNALS.iter().any(|s| signal.contains(s))
                 && !existing_tickers.contains(&ticker)
         })
-        .map(action_from_recommendation)
+        .map(|rec| action_from_recommendation(rec, run_state))
         .collect();
     candidates.sort_by_key(action_sort_key);
     let free_slots = MAX_IMMEDIATE_ACTIONS.saturating_sub(actions.len());
@@ -585,7 +589,7 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut actions = enrich_actions_from_recommendations(&llm_actions, &pending_recommendations);
+    let mut actions = enrich_actions_from_recommendations(&llm_actions, &pending_recommendations, &run_state);
     // P2-7 — backfill `limit_price` and `estimated_amount_eur` from rationale.
     // This is the SECOND funnel point (the first is `tool_validate_synthesis`
     // in the MCP path). All non-MCP synthesis flows converge here:
@@ -596,7 +600,7 @@ pub fn persist_retry_global_synthesis(run_id: &str, generated_draft: &serde_json
     {
         let mut actions_value = serde_json::Value::Array(actions);
         let mutated_count =
-            crate::llm_post_processing::backfill_actions_immediates(&mut actions_value);
+            crate::llm_post_processing::backfill_actions_immediates(&mut actions_value, &run_state);
         if mutated_count > 0 {
             crate::debug_log(&format!(
                 "[p2-7] backfilled {mutated_count} action_immediate(s) at persist for run {run_id}"

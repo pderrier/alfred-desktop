@@ -1486,17 +1486,18 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
 
     let mut actions: Vec<Value> = serde_json::from_str(&actions_str)
         .map_err(|e| anyhow!("invalid_actions_immediates_json:{e}"))?;
+    let run_state = load_run_state(data_dir, &run_id)?;
 
     // P2-7 — backfill `limit_price` and `estimated_amount_eur` from the
     // rationale string when the LLM left them null. Runs at this single
     // funnel point shared by both LLM modes (codex / native)
     // per the parity contract. Pure post-processing: never overwrites a
-    // populated value; never invents data when the rationale has no EUR
-    // price token.
+    // populated value; never invents data when the rationale names no
+    // plausible price.
     {
         let mut actions_value = Value::Array(actions);
         let mutated_count =
-            crate::llm_post_processing::backfill_actions_immediates(&mut actions_value);
+            crate::llm_post_processing::backfill_actions_immediates(&mut actions_value, &run_state);
         if mutated_count > 0 {
             crate::debug_log(&format!(
                 "[p2-7] backfilled {mutated_count} action_immediate(s) for run {run_id}"
@@ -1526,7 +1527,6 @@ fn tool_validate_synthesis(data_dir: &Path, params: &Value) -> Result<Value> {
     issues.extend(action_errors);
 
     // Cross-check: actions must be consistent with per-line signals
-    let run_state = load_run_state(data_dir, &run_id)?;
     issues.extend(crate::strategy_context::envelope_allocation_issues(&run_state, allocation.as_ref()));
     issues.extend(crate::strategy_context::oversold_action_issues(&run_state, &actions));
     let recs = run_state.get("pending_recommandations")
@@ -2632,7 +2632,7 @@ mod tests {
         let line_context = json!({
             "ticker": "AAPL",
             "type": "position",
-            "row": { "nom": "Apple", "quantite": 10.0, "pru": 100.0, "valeur": 1500.0 },
+            "row": { "nom": "Apple", "quantite": 10.0, "prix_revient": 100.0, "valeur_actuelle": 1500.0 },
             "market": {},
             "news": [],
             "shared_insights": null,

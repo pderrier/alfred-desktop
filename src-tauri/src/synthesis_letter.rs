@@ -14,15 +14,17 @@
 //! Bounds (characters of the rendered prompt sections):
 //! * conclusions: every analysed line, one row each — a KEY line gets its
 //!   conclusion, reason, risk and catalyst, any other line its conclusion
-//!   only ([`KEY_SUMMARY_CHARS`], [`OTHER_SUMMARY_CHARS`], [`DETAIL_CHARS`]),
-//!   plus its own order when its signal asks for one ([`ORDER_CHARS`]);
+//!   only. A line that asks for an order or changed signal has room for its
+//!   reasons ([`MOVING_SUMMARY_CHARS`]; else [`KEY_SUMMARY_CHARS`] or
+//!   [`OTHER_SUMMARY_CHARS`]; [`DETAIL_CHARS`]), and its own order when its
+//!   signal asks for one ([`ORDER_CHARS`]);
 //! * memory: KEY lines only, at most [`MAX_KEY_LINES`], each statement cut at
-//!   [`THESIS_CHARS`] / [`USER_WORDS_CHARS`];
+//!   [`THESIS_CHARS`] / [`USER_WORDS_CHARS`] (of the thesis, its last sentence);
 //! * themes: the [`MAX_THEMES`] heaviest shared by held lines of THIS account.
 
 use serde_json::{json, Value};
 
-use crate::llm_prompts::{signal_change_direction, truncate_chars};
+use crate::llm_prompts::{cut_at_sentence, last_sentence, signal_change_direction, truncate_chars};
 use crate::user_memory;
 
 // ── What the model is asked to write ────────────────────────────────────────
@@ -40,15 +42,30 @@ pub(crate) const SYNTHESIS_ROLE: &str = "Tu es Alfred, le conseiller financier d
 REGLE FONDAMENTALE : chaque ligne a deja ete analysee en detail (cours, secteur, actualites). Les signaux et les CONCLUSIONS PAR LIGNE ci-dessous sont des FAITS etablis : tu ne les re-evalues pas, tu ne les contredis pas, tu ne refais pas l'analyse, et tu ne fais ni recherche web ni commande. Ton travail commence la ou elles s'arretent : les mettre en perspective a l'echelle du portefeuille entier.";
 
 /// The `synthese_marche` brief, identical in both modes.
-pub(crate) const SYNTHESIS_BRIEF: &str = "synthese_marche — LA LETTRE DE SON CONSEILLER (1200 a 1800 caracteres, 3 ou 4 courts paragraphes, en francais accentue, avec \"tu\")
-Un seul raisonnement suivi, en prose, sans titres ni listes, qui tient ensemble :
-- LE CONTEXTE ECONOMIQUE qui compte pour CE portefeuille (taux, inflation, cycle d'un secteur, devise, geopolitique), explique simplement, avec sa consequence sur ce qu'il detient. Il est la parce qu'il justifie une recommandation, pas pour lui-meme. Il vient du CONTEXTE MACRO (s'il est fourni) et de ce que les conclusions par ligne ont deja etabli ; n'invente aucun fait economique absent de ces donnees.
-- OU EN EST L'HISTOIRE DU PORTEFEUILLE : ce qui a bouge depuis la derniere fois, et si la these d'alors tient toujours.
-- LES ACTIONS QUE TU PRONES, nommees, par ordre d'importance, chacune avec sa raison : pourquoi celle-la, pourquoi maintenant, ce qu'elle protege ou ce qu'elle ouvre, et ce qui te ferait changer d'avis. Si la bonne decision est de ne rien faire, dis-le et justifie-le.
-- SES SOUHAITS ET SA STRATEGIE, comme quelqu'un qui les connait et en tient compte : tu les soutiens ou tu argumentes ouvertement contre, mais tu prends position.
-La valeur de cette lettre est la vue d'ensemble qu'aucune ligne ne donne seule : quelles conclusions convergent ou se contredisent, quel moteur economique ou quel risque commun relie plusieurs lignes, ce que cela change pour l'equilibre de l'ensemble et pour sa strategie, et donc quelles actions passent d'abord. Ne paraphrase pas les lignes l'une apres l'autre.
-Quelques chiffres au plus, seulement quand ils portent l'argument. N'y mets PAS : d'inventaire ligne par ligne, de variations de valeur ou de plus-value au centime, de mecanique d'ordre (limites, quantites, precautions de courtier : elles vont dans les actions), ni de remarques sur la facon dont la lettre est produite (fiches, donnees transmises, historique fourni, couverture).
-La lettre et les champs structures disent la meme chose : les actions que tu y defends sont celles de `actions_immediates` et `allocation_enveloppe`.";
+pub(crate) const SYNTHESIS_BRIEF: &str = "synthese_marche — LA LETTRE DE SON CONSEILLER (1200 a 1800 caracteres, 3 ou 4 courts paragraphes, en francais accentue)
+Tu lui ecris a la premiere personne et tu le tutoies. Un seul raisonnement suivi, sans titres, listes ni numerotation :
+- Commence par ton avis : ce qu'il faut faire (ou ne pas faire) maintenant, et pourquoi. Jamais par un bilan chiffre.
+- Dis ce qui motive cet avis a l'echelle du portefeuille : le risque ou le moteur commun a plusieurs lignes, les conclusions qui se renforcent ou se contredisent, ce qui a change depuis ta derniere lettre.
+- Developpe au plus trois decisions, enchainees par leur logique (ce que l'une finance ou protege pour l'autre). Les autres tiennent en une seule phrase : le detail est deja dans les actions.
+- Parle de sa strategie et de ses souhaits seulement quand ils pesent sur une decision ; si tu t'opposes a un souhait, dis-le franchement. Termine par ce qui te ferait changer d'avis.
+CONTEXTE ECONOMIQUE : il sert a justifier une decision, jamais a decorer. Tu ne disposes que du CONTEXTE MACRO (s'il est fourni : une photo d'un jour, sans historique) et de ce que les conclusions par ligne etablissent. N'ecris jamais qu'un indicateur monte, baisse ou a change, et n'ajoute ni inflation, ni banque centrale, ni geopolitique absentes de ces donnees. Si les indicateurs ne changent aucune decision, n'en cite aucun et appuie-toi sur la situation des entreprises et des secteurs telle que les conclusions la decrivent.
+Au plus cinq chiffres. Pas d'inventaire ligne par ligne, pas de variations au centime, pas de mecanique d'ordre (limites, quantites, precautions de courtier), rien sur la facon dont la lettre est produite.
+La lettre, `actions_immediates` et `allocation_enveloppe` ne se contredisent jamais.";
+
+/// The other fields of the synthesis, identical in both modes.
+pub(crate) const OTHER_FIELDS_BRIEF: &str = "actions_immediates (tableau JSON, 5 actions au plus) — schema par action :
+  {\"ticker\": \"MC\", \"nom\": \"LVMH\", \"action\": \"ACHAT|VENTE|RENFORCEMENT|ALLEGEMENT\", \"order_type\": \"MARKET|LIMIT\", \"limit_price\": 512.0, \"quantity\": 3, \"estimated_amount_eur\": 1536.0, \"priority\": 1, \"rationale\": \"phrase courte et concrete\"}
+  - UNIQUEMENT les tickers dont le signal par ligne est ACHAT, ACHAT_FORT, VENTE, ALLEGEMENT ou RENFORCEMENT, et dans le sens de ce signal. CONSERVER ou SURVEILLANCE : PAS d'action, meme si tu penses le contraire. Des que des lignes ont un signal actionnable, le tableau n'est pas vide.
+  - quantity > 0 ; priorites de 1 a 5, toutes differentes.
+  - LIMIT : limit_price OBLIGATOIRE, repris de la rationale si elle nomme un prix (« Vendre 10 titres a 12,09 EUR » : 12.09). MARKET : limit_price = null.
+  - estimated_amount_eur OBLIGATOIRE = quantity x prix de l'ordre.
+  - Liquidites a 0 (montant connu) : uniquement VENTE ou ALLEGEMENT. Liquidites inconnues : aucune supposition sur la capacite d'achat, raisonne sur les merites de chaque ligne.
+
+prochaine_analyse : quand refaire le point et ce qui justifie cette date (ex: \"Relance après le 15 avril : résultats T1 Schneider et LVMH\").
+
+opportunites_watchlist : les 2 ou 3 meilleures opportunites de la watchlist, chaine vide s'il n'y en a pas. Une ligne de la watchlist n'est pas detenue : ne la presente jamais comme telle.
+
+Tous les textes que tu rediges (rationale, prochaine_analyse, opportunites_watchlist, justification_cash) s'adressent a lui avec « tu ».";
 
 /// The issue sent back for a letter that is far too long (`None`: fine).
 pub(crate) fn letter_length_issue(letter: &str) -> Option<String> {
@@ -68,6 +85,8 @@ pub(crate) fn letter_length_issue(letter: &str) -> Option<String> {
 pub(crate) const MAX_KEY_LINES: usize = 12;
 /// Heaviest held lines that are always key.
 const HEAVIEST_LINES: usize = 6;
+/// Conclusion of a line that asks for an order or whose signal changed.
+const MOVING_SUMMARY_CHARS: usize = 420;
 const KEY_SUMMARY_CHARS: usize = 220;
 const OTHER_SUMMARY_CHARS: usize = 120;
 const DETAIL_CHARS: usize = 80;
@@ -77,6 +96,9 @@ pub(crate) const USER_WORDS_CHARS: usize = 400;
 const MAX_THEMES: usize = 8;
 /// Held lines a theme must link to be a portfolio-level fact.
 const MIN_THEME_LINES: usize = 3;
+
+/// How to read the shared themes, under their heading.
+const THEMES_RULE: &str = "Ce sont des etiquettes brutes : ne parle d'un theme que s'il designe un vrai risque ou moteur economique commun.";
 
 /// Signals that ask for an order.
 const ACTIONABLE: [&str; 7] =
@@ -206,19 +228,25 @@ fn key_lines(lines: &[Line]) -> Vec<usize> {
 fn conclusion(line: &Line, key: bool) -> String {
     let name = truncate_chars(text(line.rec.get("nom")), 40);
     let head = if name.is_empty() { line.ticker.clone() } else { format!("{} ({name})", line.ticker) };
-    let max = if key { KEY_SUMMARY_CHARS } else { OTHER_SUMMARY_CHARS };
-    let mut parts = vec![format!("- {head}: {}", truncate_chars(text(line.rec.get("synthese")), max))];
+    let max = if line.actionable() || line.change.is_some() {
+        MOVING_SUMMARY_CHARS
+    } else if key {
+        KEY_SUMMARY_CHARS
+    } else {
+        OTHER_SUMMARY_CHARS
+    };
+    let mut parts = vec![format!("- {head}: {}", cut_at_sentence(text(line.rec.get("synthese")), max))];
     if key {
         for (label, field) in [("raison", "raisons_principales"), ("risque", "risques"), ("attendu", "catalyseurs")] {
             let value = first_text(line.rec.get(field));
             if !value.is_empty() {
-                parts.push(format!("{label}: {}", truncate_chars(&value, DETAIL_CHARS)));
+                parts.push(format!("{label}: {}", cut_at_sentence(&value, DETAIL_CHARS)));
             }
         }
     }
     let order = text(line.rec.get("action_recommandee"));
     if line.actionable() && !order.is_empty() {
-        parts.push(format!("ordre: {}", truncate_chars(order, ORDER_CHARS)));
+        parts.push(format!("ordre: {}", cut_at_sentence(order, ORDER_CHARS)));
     }
     parts.join(" | ")
 }
@@ -242,14 +270,14 @@ fn memory_lines(line: &Line) -> Vec<String> {
         .find(|t| !t.is_empty())
         .unwrap_or_default();
     if !thesis.is_empty() {
-        out.push(format!("- These en cours: {}", truncate_chars(thesis, THESIS_CHARS)));
+        out.push(format!("- These en cours: {}", cut_at_sentence(last_sentence(thesis), THESIS_CHARS)));
     }
     out.extend(user_memory::render(line.memory.get("user_action"), USER_WORDS_CHARS, 1));
     let after = text(line.rec.get("reanalyse_after"));
     let reason = text(line.rec.get("reanalyse_reason"));
     if !after.is_empty() || !reason.is_empty() {
         let after: String = after.chars().take(10).collect();
-        out.push(format!("- Prochain rendez-vous: {after} {}", truncate_chars(reason, DETAIL_CHARS)).trim_end().to_string());
+        out.push(format!("- Prochain rendez-vous: {after} {}", cut_at_sentence(reason, DETAIL_CHARS)).trim_end().to_string());
     }
     out
 }
@@ -305,6 +333,7 @@ pub(crate) fn build_letter_material(run_state: &Value, store: &Value) -> String 
     let themes = shared_themes(&lines);
     if !themes.is_empty() {
         out.push("=== THEMES COMMUNS A PLUSIEURS LIGNES DETENUES (poids cumule) ===".to_string());
+        out.push(THEMES_RULE.to_string());
         out.extend(themes);
         out.push(String::new());
     }
@@ -349,7 +378,7 @@ pub(crate) fn synthesis_input(run_state: &Value) -> String {
         crate::strategy_context::SYNTHESIS_DECISION_RULES.to_string(),
         crate::macro_briefing::build_macro_briefing_section(run_state),
         crate::native_mcp_analysis::build_cross_account_section_with_themes(run_state),
-        crate::llm_prompts::build_previous_syntheses_section(text(run_state.get("account"))),
+        crate::llm_prompts::build_previous_syntheses_section(run_state),
     ]
     .iter()
     .map(|section| section.trim())
@@ -446,6 +475,25 @@ mod tests {
     }
 
     #[test]
+    fn a_conclusion_keeps_its_reasons_and_the_thesis_its_last_word() {
+        let (mut run_state, store) = fixture();
+        let reasoned = "La marge recule pour le deuxieme trimestre. La dette, elle, monte encore, ce qui pese sur le dividende. \
+            Le carnet reste plein a 12.5 milliards. La valorisation integre deja une reprise que rien ne confirme a ce stade.";
+        for rec in run_state["pending_recommandations"].as_array_mut().unwrap() {
+            rec["synthese"] = json!(reasoned);
+            rec["memory_narrative"] = json!("Entree en 2024. Le rebond est acquis depuis mai.");
+        }
+        let material = build_letter_material(&run_state, &store);
+        assert!(material.contains(&format!("- AAA (AAA SA): {reasoned} |")), "an actionable line keeps it all: {material}");
+        assert!(
+            material.contains("- WWW (WWW SA): La marge recule pour le deuxieme trimestre. La dette, elle, monte encore, ce qui pese sur le dividende.\n"),
+            "cut at the end of a sentence: {material}"
+        );
+        assert!(material.contains("- These en cours: Le rebond est acquis depuis mai."), "{material}");
+        assert!(!material.contains("Entree en 2024"), "{material}");
+    }
+
+    #[test]
     fn themes_are_those_shared_by_the_held_lines_of_this_account() {
         let (run_state, mut store) = fixture();
         let themes = |list: &[&str]| json!({ "news_themes": list });
@@ -457,7 +505,7 @@ mod tests {
             store["by_ticker"][other] = themes(&["energie", "solo", "ailleurs"]);
         }
         let material = build_letter_material(&run_state, &store);
-        assert!(material.contains("- energie: 3 lignes, 100.0% (AAA, BBB, CCC)"), "{material}");
+        assert!(material.contains(&format!("{THEMES_RULE}\n- energie: 3 lignes, 100.0% (AAA, BBB, CCC)")), "{material}");
         assert!(!material.contains("- solo") && !material.contains("- ailleurs"), "{material}");
     }
 
@@ -477,9 +525,8 @@ mod tests {
         }
         let run_state = json!({ "run_id": "r", "portfolio": { "positions": positions }, "pending_recommandations": recs });
         let material = build_letter_material(&run_state, &json!({ "by_ticker": by_ticker }));
-        let bound = MAX_KEY_LINES * (KEY_SUMMARY_CHARS + 3 * DETAIL_CHARS + THESIS_CHARS + USER_WORDS_CHARS + DETAIL_CHARS + 300)
-            + (45 - MAX_KEY_LINES) * (OTHER_SUMMARY_CHARS + 60)
-            + 45 * (ORDER_CHARS + 12)
+        let bound = MAX_KEY_LINES * (3 * DETAIL_CHARS + THESIS_CHARS + USER_WORDS_CHARS + DETAIL_CHARS + 300)
+            + 45 * (MOVING_SUMMARY_CHARS + 60 + ORDER_CHARS + 12)
             + 800;
         assert!(material.chars().count() < bound, "{} >= {bound}", material.chars().count());
         assert_eq!(material.matches("- These en cours").count(), MAX_KEY_LINES);

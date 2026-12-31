@@ -2837,51 +2837,11 @@ WORKFLOW STRICT — suis ces etapes dans l'ordre :
 
 3. Genere la synthese avec ces 5 champs :
 
-   {synthesis_brief}
+{synthesis_brief}
 
-   actions_immediates (JSON array, 1-5 actions):
-   UNIQUEMENT les tickers dont le signal par ligne est ACHAT, ACHAT_FORT,
-   VENTE, ALLEGEMENT ou RENFORCEMENT. Si le signal est CONSERVER ou
-   SURVEILLANCE → PAS d'action pour ce ticker (meme si tu penses le contraire).
-   OBLIGATOIRE si des recommandations ont un signal actionnable.
-   Schema strict par action:
-   {{
-     "ticker": "MC",
-     "nom": "LVMH",
-     "action": "ACHAT|VENTE|RENFORCEMENT|ALLEGEMENT",
-     "order_type": "MARKET|LIMIT",
-     "limit_price": null,
-     "quantity": 3,
-     "estimated_amount_eur": 2400.0,
-     "priority": 1,
-     "rationale": "phrase courte et concrete"
-   }}
-   Regles: quantity > 0, estimated_amount_eur > 0, priorities 1-5 uniques,
-   LIMIT => limit_price > 0, MARKET => limit_price = null.
-   Si liquidites = 0 (montant connu): uniquement VENTE/ALLEGEMENT (ou 0 action).
-   Si liquidites inconnu (portfolio_summary.liquidites_known = false): ne fais
-   AUCUNE supposition sur la capacite d'achat — raisonne sur les merites de
-   chaque ligne sans contrainte de cash.
+{other_fields}
 
-   OBLIGATIONS de remplissage (P2-7):
-   - TU DOIS peupler `limit_price` pour TOUTE action VENTE / ALLEGEMENT /
-     ACHAT / RENFORCEMENT (order_type=LIMIT). Si la rationale mentionne un
-     prix (ex: "Vendre 10 titres OVH a 12,09 EUR"), reprends ce prix dans
-     `limit_price` — JAMAIS null si le prix existe dans la rationale.
-   - TU DOIS peupler `estimated_amount_eur` = quantity x limit_price (ou x
-     prix mentionne dans la rationale si MARKET). JAMAIS null si quantity
-     et un prix sont connus.
-   - Un post-processing detecte un prix oublie via regex sur la rationale,
-     mais comptes-y JAMAIS — peuple les champs explicitement.
-
-   prochaine_analyse: date + catalyseurs justifiant cette date
-   (ex: "Relancez apres le 15 avril — resultats T1 Schneider et LVMH")
-
-   opportunites_watchlist: resume des 2-3 meilleures opportunites watchlist
-   (si des lignes watchlist existent). Sinon, chaine vide.
-   Ne presente PAS les watchlist comme deja detenues.
-
-   {allocation_schema}
+{allocation_schema}
 
 4. Appelle `validate_synthesis(run_id="{run_id}",
      synthese_marche="...", actions_immediates=[...],
@@ -2893,10 +2853,7 @@ WORKFLOW STRICT — suis ces etapes dans l'ordre :
 
 REGLES:
 - Ne saute AUCUNE etape (get_run_context, check_coverage, validate_synthesis, finalize_report).
-- N'appelle PAS get_line_data ni validate_recommendation — les analyses par ligne
-  sont deja faites. Tu SYNTHETISES, tu ne re-analyses pas.
-- Aucune recherche web, aucune commande : seuls les 4 outils ci-dessus servent ici.
-- Ne presente PAS les watchlist comme deja detenues.
+- N'appelle PAS get_line_data ni validate_recommendation : seuls ces 4 outils servent ici.
 
 CRITIQUE — si tu ne fais pas les etapes 4 ET 5, le rapport est PERDU.
 Le travail d'analyse de toutes les lignes sera gache. Tu DOIS appeler
@@ -2904,6 +2861,7 @@ validate_synthesis puis finalize_report. Pas d'exception."#,
         run_id = run_id,
         synthesis_input = crate::synthesis_letter::synthesis_input(run_state),
         synthesis_brief = crate::synthesis_letter::SYNTHESIS_BRIEF,
+        other_fields = crate::synthesis_letter::OTHER_FIELDS_BRIEF,
         allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
     )
 }

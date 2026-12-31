@@ -1370,14 +1370,18 @@ fn top_positions_for(account_name: &str, all_positions: &[Value]) -> Value {
 /// (native path). Same text in both ensures 3-mode parity
 /// per `product_llm_mode_parity_2026_04.md`.
 ///
+/// Only what can weigh on an arbitration: an account without cash, listed
+/// position or valued financial content (property, empty or closed account)
+/// and a zero total are left out.
+///
 /// Returns empty string when:
 ///   - `context` is null or missing the `other_accounts` array
-///   - `other_accounts` is empty AND there are no cross-account themes
+///   - no other account is left AND there are no cross-account themes
 ///     (single-account user — no need to clutter the prompt).
 pub(crate) fn build_cross_account_prompt_section(context: &Value) -> String {
     let target = context.get("target_account").and_then(|v| v.as_str()).unwrap_or("");
-    let others = match context.get("other_accounts").and_then(|v| v.as_array()) {
-        Some(arr) => arr,
+    let others: Vec<String> = match context.get("other_accounts").and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().filter_map(cross_account_line).collect(),
         None => return String::new(),
     };
     let themes = context
@@ -1390,56 +1394,28 @@ pub(crate) fn build_cross_account_prompt_section(context: &Value) -> String {
         return String::new();
     }
 
+    let mut lines = vec![String::new(), "## Contexte cross-account (pour arbitrage uniquement)".to_string()];
     let totals = context.get("portfolio_totals").cloned().unwrap_or_else(|| json!({}));
-    let total_value = totals.get("total_value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let total_cash_eur = totals.get("total_cash_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-    let cash_by_currency = totals.get("cash_by_currency").cloned().unwrap_or_else(|| json!({}));
-    let value_by_kind = totals.get("value_by_kind").cloned().unwrap_or_else(|| json!({}));
-    let value_by_category = totals
-        .get("value_by_institution_provider_category")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let cash_curr_str = compact_map_inline(&cash_by_currency);
-    let kind_str = compact_map_inline(&value_by_kind);
-    let category_str = compact_map_inline(&value_by_category);
-
-    let mut lines = vec![
-        String::new(),
-        "## Contexte cross-account (pour arbitrage uniquement)".to_string(),
-        format!("- Valeur totale portefeuille (EUR): {total_value:.0}"),
-        format!("- Cash total mobilisable (EUR): {total_cash_eur:.0}"),
-        format!("- Cash multi-devises: {cash_curr_str}"),
-        format!("- Repartition par type structurel: {kind_str}"),
-        format!("- Repartition par categorie Finary: {category_str}"),
-        format!("- Autres comptes ({}):", others.len()),
-    ];
-    for entry in others {
-        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let inst = entry.get("institution_name").and_then(|v| v.as_str()).unwrap_or("?");
-        let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("other");
-        let cats = entry.get("institution_provider_categories").cloned().unwrap_or_else(|| json!([]));
-        let cats_str = cats.as_array()
-            .map(|arr| arr.iter().filter_map(|c| c.as_str()).collect::<Vec<_>>().join(","))
-            .unwrap_or_default();
-        let value = entry.get("total_value_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let cash_curr = entry.get("cash_by_currency").cloned().unwrap_or_else(|| json!({}));
-        let cash_curr_inline = compact_map_inline(&cash_curr);
-        let mut line = format!(
-            "  - \"{name}\" ({inst}, kind={kind}, categories=[{cats_str}]) valeur={value:.0}EUR, cash={cash_curr_inline}"
-        );
-        if let Some(tops) = entry.get("top_positions").and_then(|v| v.as_array()) {
-            if !tops.is_empty() {
-                let tops_str: Vec<String> = tops.iter().map(|p| {
-                    let t = p.get("ticker").and_then(|v| v.as_str()).unwrap_or("?");
-                    let w = p.get("weight_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    format!("{t}({w:.0}%)")
-                }).collect();
-                line.push_str(&format!(" top: {}", tops_str.join(", ")));
-            }
+    for (label, key) in [
+        ("Valeur totale portefeuille (EUR)", "total_value"),
+        ("Cash total mobilisable (EUR)", "total_cash_eur"),
+    ] {
+        if let Some(amount) = totals.get(key).and_then(|v| v.as_f64()).filter(|v| shows(*v)) {
+            lines.push(format!("- {label}: {amount:.0}"));
         }
-        lines.push(line);
+    }
+    for (label, key) in [
+        ("Cash multi-devises", "cash_by_currency"),
+        ("Repartition par type structurel", "value_by_kind"),
+        ("Repartition par categorie Finary", "value_by_institution_provider_category"),
+    ] {
+        if let Some(map) = totals.get(key).and_then(compact_map_inline) {
+            lines.push(format!("- {label}: {map}"));
+        }
+    }
+    if !others.is_empty() {
+        lines.push(format!("- Autres comptes ({}):", others.len()));
+        lines.extend(others);
     }
 
     if !themes.is_empty() {
@@ -1472,22 +1448,66 @@ pub(crate) fn build_cross_account_prompt_section(context: &Value) -> String {
     lines.join("\n")
 }
 
-fn compact_map_inline(value: &Value) -> String {
-    match value.as_object() {
-        Some(obj) if !obj.is_empty() => {
-            let mut entries: Vec<(String, f64)> = obj
-                .iter()
-                .map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(0.0)))
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let inner: Vec<String> = entries
-                .iter()
-                .map(|(k, v)| format!("{k}={v:.0}"))
-                .collect();
-            format!("{{{}}}", inner.join(", "))
-        }
-        _ => "{}".to_string(),
+/// Whether an amount is more than « 0 » once rounded to the euro.
+fn shows(amount: f64) -> bool {
+    amount.abs() >= 0.5
+}
+
+/// `{EUR=120, USD=800}`, without the zero entries (`None`: nothing left).
+fn compact_map_inline(value: &Value) -> Option<String> {
+    let mut entries: Vec<(&String, f64)> = value
+        .as_object()?
+        .iter()
+        .filter_map(|(k, v)| v.as_f64().filter(|v| shows(*v)).map(|v| (k, v)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let inner: Vec<String> = entries.iter().map(|(k, v)| format!("{k}={v:.0}")).collect();
+    (!inner.is_empty()).then(|| format!("{{{}}}", inner.join(", ")))
+}
+
+/// One other account of the cross-account section, `None` when it has nothing
+/// to arbitrate with.
+fn cross_account_line(entry: &Value) -> Option<String> {
+    let field = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("?");
+    let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("other");
+    let categories: Vec<&str> = entry
+        .get("institution_provider_categories")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|c| c.as_str()).collect())
+        .unwrap_or_default();
+    let value = entry.get("total_value_eur").and_then(|v| v.as_f64()).filter(|v| shows(*v));
+    let cash = entry.get("cash_by_currency").and_then(compact_map_inline);
+    let tops: Vec<String> = entry
+        .get("top_positions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let ticker = p.get("ticker").and_then(|v| v.as_str()).unwrap_or("?");
+            format!("{ticker}({:.0}%)", p.get("weight_pct").and_then(|v| v.as_f64()).unwrap_or(0.0))
+        })
+        .collect();
+    // A property has a value but no provider category.
+    let financial_value = value.filter(|v| *v > 0.0 && !categories.is_empty());
+    if cash.is_none() && tops.is_empty() && financial_value.is_none() {
+        return None;
     }
+    let mut line = format!(
+        "  - \"{}\" ({}, kind={kind}, categories=[{}])",
+        field("name"),
+        field("institution_name"),
+        categories.join(",")
+    );
+    if let Some(value) = value {
+        line.push_str(&format!(" valeur={value:.0}EUR"));
+    }
+    if let Some(cash) = cash {
+        line.push_str(&format!(" cash={cash}"));
+    }
+    if !tops.is_empty() {
+        line.push_str(&format!(" top: {}", tops.join(", ")));
+    }
+    Some(line)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -37,7 +37,7 @@ pub(crate) const ACCOUNT_MEMORY_KEY: &str = "account_memory";
 
 /// How the model must treat what the user said — one sentence for every
 /// prompt that carries user notes (line analysis, synthesis, chat).
-pub(crate) const USER_WORDS_RULE: &str = "Les notes de l'utilisateur sont SES mots : tiens-en compte et reponds-y. Tu peux etre d'accord ou argumenter ouvertement contre, mais ne recommande jamais l'inverse d'un souhait exprime sans le reconnaitre et dire pourquoi.";
+pub(crate) const USER_WORDS_RULE: &str = "Les notes de l'utilisateur sont SES mots (sauf « reformulé » : l'idee est de lui, pas les mots) : tiens-en compte et reponds-y. Tu peux etre d'accord ou argumenter ouvertement contre, mais ne recommande jamais l'inverse d'un souhait exprime sans le reconnaitre et dire pourquoi.";
 
 fn text<'a>(value: Option<&'a Value>) -> &'a str {
     value.and_then(Value::as_str).unwrap_or("").trim()

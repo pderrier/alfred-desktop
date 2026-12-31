@@ -296,7 +296,8 @@ ne raisonne PAS sur la capacite d'achat ni la liquidite disponible)"
 
 /// Load the last N global syntheses from report history for narrative continuity.
 /// When `account` is non-empty, only artifacts matching that account are included.
-pub(crate) fn load_previous_syntheses(limit: usize, account: &str) -> Vec<(String, String)> {
+/// `current_run_id`: never the run being written (its synthesis may be retried).
+fn load_previous_syntheses(limit: usize, account: &str, current_run_id: &str) -> Vec<(String, String)> {
     let history_dir = crate::paths::resolve_report_history_dir();
     if !history_dir.exists() { return Vec::new(); }
 
@@ -312,6 +313,9 @@ pub(crate) fn load_previous_syntheses(limit: usize, account: &str) -> Vec<(Strin
 
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(artifact) = serde_json::from_str::<Value>(&text) {
+                    if artifact.get("run_id").and_then(|v| v.as_str()).is_some_and(|id| id == current_run_id) {
+                        continue;
+                    }
                     if filter_active {
                         let artifact_account = artifact.get("account").and_then(|v| v.as_str()).unwrap_or("");
                         if artifact_account != account { continue; }
@@ -342,23 +346,23 @@ pub(crate) fn load_previous_syntheses(limit: usize, account: &str) -> Vec<(Strin
 /// (a letter is at most `synthesis_letter::LETTER_MAX_CHARS`, older and longer
 /// ones lose their tail), the one before as a reminder. Cut at 600 they were
 /// only their opening figures, which taught the model to open with figures.
-const PREVIOUS_LETTER_CHARS: [usize; 2] = [1800, 600];
+const PREVIOUS_LETTER_CHARS: usize = 900;
 
-/// The account's previous letters, for a story that goes on (both modes).
-pub(crate) fn build_previous_syntheses_section(account: &str) -> String {
-    let prev = load_previous_syntheses(PREVIOUS_LETTER_CHARS.len(), account);
-    if prev.is_empty() { return String::new(); }
-
-    let mut lines = vec!["\nTES LETTRES PRECEDENTES (l'histoire que tu poursuis):".to_string()];
-    for ((date, letter), max) in prev.iter().zip(PREVIOUS_LETTER_CHARS) {
-        let formatted_date = format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]);
-        lines.push(format!("[{formatted_date}] {}", truncate_chars(letter, max)));
-    }
-    lines.push("\nConsigne: poursuis cette histoire au lieu de la recommencer. Dis ce qui a change depuis, si ton avis d'alors tient toujours et ce que sont devenus tes conseils. N'imite ni leur forme ni leurs inventaires de chiffres.".to_string());
-    lines.join("\n")
+/// The account's previous letter, for a story that goes on (both modes).
+pub(crate) fn build_previous_syntheses_section(run_state: &Value) -> String {
+    let field = |key: &str| run_state.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let previous = load_previous_syntheses(1, field("account"), field("run_id"));
+    let Some((date, letter)) = previous.first() else { return String::new() };
+    format!(
+        "TES LETTRES PRECEDENTES (la derniere, l'histoire que tu poursuis):\n[{}-{}-{}] {}\n\n\
+         Consigne: poursuis cette histoire au lieu de la recommencer. Dis ce qui a change depuis, si ton avis d'alors tient \
+         toujours et ce que sont devenus tes conseils. N'imite ni leur forme, ni leur vouvoiement, ni leurs inventaires de chiffres.",
+        &date[..4],
+        &date[4..6],
+        &date[6..8],
+        cut_at_sentence(letter, PREVIOUS_LETTER_CHARS)
+    )
 }
-
-// ── Report synthesis prompt ──────────────────────────────────────
 
 pub(crate) fn build_report_prompt(run_state: &Value) -> String {
     format!(
@@ -378,37 +382,14 @@ Produis un JSON avec exactement ces champs:
 
 {synthesis_brief}
 
-actions_immediates — schema par action:
-  {{ "ticker": "MC", "nom": "LVMH",
-     "action": "ACHAT|VENTE|RENFORCEMENT|ALLEGEMENT",
-     "order_type": "MARKET|LIMIT", "limit_price": null,
-     "quantity": 3, "estimated_amount_eur": 2400.0,
-     "priority": 1, "rationale": "phrase courte" }}
+{other_fields}
 
 {allocation_schema}
-
-Regles strictes:
-- UNIQUEMENT les tickers dont le signal ci-dessus est ACHAT/ACHAT_FORT/VENTE/ALLEGEMENT/RENFORCEMENT
-- Si le signal est CONSERVER ou SURVEILLANCE → PAS d'action pour ce ticker
-- L'action DOIT correspondre au signal par ligne (pas de RENFORCEMENT si signal=SURVEILLANCE)
-- Chaque action DOIT etre chiffree (quantity > 0, estimated_amount_eur > 0)
-- Maximum 5 actions, priorites 1-5 uniques
-- Pour LIMIT: limit_price > 0. Pour MARKET: limit_price = null
-- Si liquidites = 0 (montant connu): uniquement VENTE/ALLEGEMENT (ou 0 action).
-  Si liquidites inconnu: ne fais AUCUNE supposition sur la capacite d'achat —
-  raisonne sur les merites de chaque ligne sans contrainte de cash.
-- Ne presente PAS les watchlist comme deja detenues
-
-OBLIGATIONS de remplissage (P2-7) — non negociable:
-- TU DOIS peupler `limit_price` pour chaque action LIMIT et `estimated_amount_eur`
-  pour CHAQUE action. Si la rationale mentionne un prix (ex: "Vendre 10 titres a
-  12,09 EUR"), reprends-le. JAMAIS `null` quand le prix est dans la rationale.
-- `estimated_amount_eur` = quantity x prix d'execution. JAMAIS `null` si
-  quantity et un prix existent.
 
 Reponds uniquement en JSON valide."#,
         synthesis_input = crate::synthesis_letter::synthesis_input(run_state),
         synthesis_brief = crate::synthesis_letter::SYNTHESIS_BRIEF,
+        other_fields = crate::synthesis_letter::OTHER_FIELDS_BRIEF,
         allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
     )
 }
@@ -1591,6 +1572,43 @@ fn as_text(v: Option<&Value>) -> String {
     v.and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
+/// Byte offsets where a sentence of `s` ends (its punctuation followed by a
+/// space or the end; « 12.5 » is not an end).
+fn sentence_ends(s: &str) -> impl Iterator<Item = usize> + '_ {
+    s.char_indices().filter_map(|(i, c)| {
+        let end = i + c.len_utf8();
+        (matches!(c, '.' | '!' | '?' | '…') && s[end..].chars().next().is_none_or(char::is_whitespace)).then_some(end)
+    })
+}
+
+/// `s` in at most `max` characters: whole sentences when at least a third of
+/// the room is used, else whole words and an ellipsis.
+pub(crate) fn cut_at_sentence(s: &str, max: usize) -> String {
+    let s = s.trim();
+    let Some((limit, _)) = s.char_indices().nth(max) else {
+        return s.to_string();
+    };
+    if let Some(end) = sentence_ends(s).take_while(|end| *end <= limit).last() {
+        if s[..end].chars().count() * 3 >= max {
+            return s[..end].to_string();
+        }
+    }
+    let head = &s[..limit];
+    let words = if s[limit..].starts_with(char::is_whitespace) {
+        head
+    } else {
+        head.rfind(char::is_whitespace).map_or(head, |space| &head[..space])
+    };
+    format!("{}…", words.trim_end_matches(|c: char| c.is_whitespace() || ",;:".contains(c)))
+}
+
+/// The last sentence of `s`.
+pub(crate) fn last_sentence(s: &str) -> &str {
+    let s = s.trim();
+    let start = sentence_ends(s).take_while(|end| *end < s.len()).last().unwrap_or(0);
+    s[start..].trim()
+}
+
 /// `s` cut at `max` characters, with an ellipsis when something was cut.
 pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
@@ -1712,6 +1730,7 @@ mod tests {
     /// Write a mock report history artifact to a temp dir.
     fn write_history_artifact(dir: &std::path::Path, filename: &str, account: &str, synthese: &str) {
         let artifact = json!({
+            "run_id": filename.trim_end_matches(".json"),
             "account": account,
             "payload": {
                 "synthese_marche": synthese
@@ -1741,6 +1760,19 @@ mod tests {
     }
 
     #[test]
+    fn texts_are_cut_where_they_can_be_read() {
+        let s = "La marge recule. Le carnet vaut 12.5 milliards et il reste solide.";
+        assert_eq!(cut_at_sentence(s, 200), s);
+        assert_eq!(cut_at_sentence(s, 40), "La marge recule.");
+        assert_eq!(cut_at_sentence(s, 16), "La marge recule.");
+        // A first sentence too short for the room: whole words instead.
+        assert_eq!(cut_at_sentence("Oui. Le titre progresse, encore et toujours sans aucune pause", 30), "Oui. Le titre progresse…");
+        assert_eq!(cut_at_sentence("é".repeat(50).as_str(), 10), format!("{}…", "é".repeat(10)));
+        assert_eq!(last_sentence(s), "Le carnet vaut 12.5 milliards et il reste solide.");
+        assert_eq!(last_sentence("Une seule phrase"), "Une seule phrase");
+    }
+
+    #[test]
     fn load_previous_syntheses_filters_by_account() {
         with_history_dir(|dir| {
             // 2 PEA entries, 1 CTO entry
@@ -1748,11 +1780,18 @@ mod tests {
             write_history_artifact(dir, "20260402_run2.json", "PEA", "Synthese PEA second");
             write_history_artifact(dir, "20260403_run3.json", "CTO", "Synthese CTO");
 
-            let result = load_previous_syntheses(2, "PEA");
+            let result = load_previous_syntheses(2, "PEA", "");
             assert_eq!(result.len(), 2, "should return 2 PEA entries");
             for (_, synthese) in &result {
                 assert!(synthese.contains("PEA"), "synthese should be from PEA account");
             }
+
+            // The prompt carries the latest one; a retried run never reads its own.
+            let newest = build_previous_syntheses_section(&json!({ "account": "PEA", "run_id": "other" }));
+            assert!(newest.contains("[2026-04-02] Synthese PEA second") && !newest.contains("premier"), "{newest}");
+            let without_own = load_previous_syntheses(2, "PEA", "20260402_run2");
+            assert_eq!(without_own.len(), 1);
+            assert_eq!(without_own[0].1, "Synthese PEA premier");
         });
     }
 
@@ -1763,7 +1802,7 @@ mod tests {
             write_history_artifact(dir, "20260402_run2.json", "CTO", "CTO synthese");
             write_history_artifact(dir, "20260403_run3.json", "PEA", "PEA synthese 2");
 
-            let result = load_previous_syntheses(2, "");
+            let result = load_previous_syntheses(2, "", "");
             assert_eq!(result.len(), 2, "empty account filter should return 2 most recent");
             // Dates are sorted descending (most recent first)
             assert!(result[0].0 >= result[1].0, "should be sorted most-recent-first");
@@ -1775,7 +1814,7 @@ mod tests {
         with_history_dir(|dir| {
             write_history_artifact(dir, "20260401_run1.json", "PEA", "PEA synthese");
 
-            let result = load_previous_syntheses(2, "UNKNOWN");
+            let result = load_previous_syntheses(2, "UNKNOWN", "");
             assert!(result.is_empty(), "unknown account should return empty");
         });
     }
@@ -1784,7 +1823,7 @@ mod tests {
     fn load_previous_syntheses_nonexistent_dir_returns_empty() {
         let _guard = crate::helpers::test_env_lock();
         std::env::set_var("ALFRED_REPORT_HISTORY_DIR", "/tmp/nonexistent-dir-alfred-test-xyz");
-        let result = load_previous_syntheses(2, "PEA");
+        let result = load_previous_syntheses(2, "PEA", "");
         std::env::remove_var("ALFRED_REPORT_HISTORY_DIR");
         assert!(result.is_empty(), "nonexistent dir should return empty");
     }

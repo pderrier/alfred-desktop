@@ -4408,6 +4408,42 @@ use crate::storage::read_json_file;
     }
 
     #[test]
+    fn cross_account_section_leaves_out_what_cannot_weigh_on_a_decision() {
+        use crate::native_collection_helpers::build_cross_account_prompt_section;
+        let other = |name: &str, kind: &str, categories: &[&str], value: f64, cash: serde_json::Value| json!({
+            "name": name, "institution_name": "Demo", "kind": kind, "institution_provider_categories": categories,
+            "total_value_eur": value, "cash_by_currency": cash,
+        });
+        let mut context = json!({
+            "target_account": "Compte Demo A",
+            "other_accounts": [
+                other("Livret Demo", "cash_only", &["savings"], 0.0, json!({ "EUR": 900.0, "USD": 0.0 })),
+                other("Crypto Demo", "other", &["cryptos"], 40.0, json!({})),
+                other("1 rue Exemple", "other", &[], 200000.0, json!({})),
+                other("Compte clos", "other", &["checkings"], 0.0, json!({ "EUR": 0.0 })),
+            ],
+            "portfolio_totals": {
+                "total_value": 0.0, "total_cash_eur": 900.0, "cash_by_currency": { "EUR": 900.0 },
+                "value_by_kind": { "cash_only": 0.0, "other": 0.0 }, "value_by_institution_provider_category": {},
+            },
+        });
+        let section = build_cross_account_prompt_section(&context);
+        for expected in [
+            "- Cash total mobilisable (EUR): 900\n",
+            "- Autres comptes (2):",
+            "  - \"Livret Demo\" (Demo, kind=cash_only, categories=[savings]) cash={EUR=900}\n",
+            "  - \"Crypto Demo\" (Demo, kind=other, categories=[cryptos]) valeur=40EUR\n",
+        ] {
+            assert!(section.contains(expected), "missing `{expected}`:\n{section}");
+        }
+        for noise in ["rue Exemple", "Compte clos", "Valeur totale", "Repartition", "=0"] {
+            assert!(!section.contains(noise), "`{noise}`:\n{section}");
+        }
+        context["other_accounts"] = json!([other("Compte clos", "other", &[], 0.0, json!({}))]);
+        assert!(build_cross_account_prompt_section(&context).is_empty());
+    }
+
+    #[test]
     fn test_cross_account_prompt_section_empty_when_no_others() {
         // Single-account user: no other_accounts and no themes → skip section
         // entirely to avoid prompt noise.

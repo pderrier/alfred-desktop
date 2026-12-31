@@ -1021,25 +1021,20 @@ mod run_diff_tests {
 
 pub fn run_account_positions(account: String) -> Result<serde_json::Value> {
     // 1. Try Finary snapshot store
-    let snapshot_path = crate::paths::resolve_source_snapshot_store_path();
-    if snapshot_path.exists() {
-        if let Ok(store) = crate::storage::read_json_file(&snapshot_path) {
-            let positions: Vec<_> = store
-                .get("latest_by_source")
-                .and_then(|v| v.get("finary_local_default"))
-                .and_then(|v| v.get("snapshot"))
-                .and_then(|v| v.get("positions"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|p| p.get("compte").and_then(|v| v.as_str()).unwrap_or_default() == account)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !positions.is_empty() {
-                return Ok(json!({ "positions": positions, "source": "finary_snapshot" }));
-            }
+    if let Ok(Some(entry)) = crate::native_collection::latest_finary_snapshot_entry() {
+        let positions: Vec<_> = entry
+            .get("snapshot")
+            .and_then(|v| v.get("positions"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|p| p.get("compte").and_then(|v| v.as_str()).unwrap_or_default() == account)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !positions.is_empty() {
+            return Ok(json!({ "positions": positions, "source": "finary_snapshot" }));
         }
     }
 

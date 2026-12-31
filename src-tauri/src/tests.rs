@@ -2816,6 +2816,8 @@ use crate::storage::read_json_file;
             audit_dir.join("events.jsonl").as_os_str(),
         );
         std::env::set_var("ALFRED_STACK_HEALTH_TIMEOUT_MS", "500");
+        // Closed local port: the health probe never reaches the real API.
+        std::env::set_var("ALFRED_API_URL", "http://127.0.0.1:9");
 
         let payload = crate::command_handlers::run_dashboard_overview().expect("dashboard overview should succeed");
 
@@ -2824,6 +2826,7 @@ use crate::storage::read_json_file;
         std::env::remove_var("ALFRED_SOURCE_SNAPSHOTS_PATH");
         std::env::remove_var("ALFRED_AUDIT_LOG_PATH");
         std::env::remove_var("ALFRED_STACK_HEALTH_TIMEOUT_MS");
+        std::env::remove_var("ALFRED_API_URL");
         let _ = fs::remove_dir_all(&base_dir);
 
         assert_eq!(payload["action"], "dashboard:overview-local");

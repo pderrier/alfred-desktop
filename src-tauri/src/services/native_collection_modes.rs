@@ -56,7 +56,8 @@ pub(crate) fn execute_refresh_synthesis_mode(
     let mut market_by_ticker = Map::new();
     let mut news_by_ticker = Map::new();
     let mut technicals_by_ticker: Map<String, Value> = Map::new();
-    let collection_issues = Vec::new();
+    let mut collection_issues = Vec::new();
+    let mut positions = positions.to_vec();
     let failures = Vec::new();
     let hydration_totals = json!({
         "tickers_hydrated": 0,
@@ -75,32 +76,36 @@ pub(crate) fn execute_refresh_synthesis_mode(
         max_missing,
         request_fn,
     );
+    let mut absorb = |result: crate::native_collection_dispatch::CollectionResult, positions: &mut [Value]| {
+        if let Some(position) = positions.get_mut(result.index) {
+            crate::native_collection::record_spot_divergence(
+                position, &result.market_row, snapshot, &mut collection_issues, run_id,
+            );
+        }
+        let _ = crate::update_line_status(run_id, &result.ticker, "done");
+        if let Some(snap) = result.technical_snapshot {
+            technicals_by_ticker.insert(result.ticker.clone(), snap);
+        }
+        market_by_ticker.insert(result.ticker.clone(), result.market_row);
+        news_by_ticker.insert(result.ticker, result.news_row);
+    };
     let mut completed = 0usize;
-    for (index, row) in positions.iter().enumerate() {
+    for index in 0..positions.len() {
+        let row = positions[index].clone();
         let ticker = as_text(row.get("ticker"));
         if !ticker.is_empty() {
             let _ = crate::update_line_status(run_id, &ticker, "collecting");
         }
-        dispatch.push(index, row.clone())?;
+        dispatch.push(index, row)?;
         for result in dispatch.drain_ready() {
             completed += 1;
-            market_by_ticker.insert(result.ticker.clone(), result.market_row.clone());
-            news_by_ticker.insert(result.ticker.clone(), result.news_row.clone());
-            if let Some(snap) = result.technical_snapshot.clone() {
-                technicals_by_ticker.insert(result.ticker.clone(), snap);
-            }
-            let _ = crate::update_line_status(run_id, &result.ticker, "done");
+            absorb(result, &mut positions);
         }
     }
     while completed < positions.len() {
         let result = dispatch.recv_blocking()?;
         completed += 1;
-        market_by_ticker.insert(result.ticker.clone(), result.market_row.clone());
-        news_by_ticker.insert(result.ticker.clone(), result.news_row.clone());
-        if let Some(snap) = result.technical_snapshot.clone() {
-            technicals_by_ticker.insert(result.ticker.clone(), snap);
-        }
-        let _ = crate::update_line_status(run_id, &result.ticker, "done");
+        absorb(result, &mut positions);
     }
     crate::run_state_cache::flush_to_disk();
 
@@ -171,6 +176,11 @@ pub(crate) fn execute_refresh_synthesis_mode(
             );
             obj.insert("market".to_string(), Value::Object(market_by_ticker.clone()));
             obj.insert("news".to_string(), Value::Object(news_by_ticker.clone()));
+            // The re-analysed lines read their position (price-divergence
+            // marker included) from the run state.
+            if let Some(portfolio) = obj.entry("portfolio").or_insert_with(|| json!({})).as_object_mut() {
+                portfolio.insert("positions".to_string(), json!(positions));
+            }
         }
     });
 
@@ -213,11 +223,10 @@ pub(crate) fn execute_refresh_synthesis_mode(
         }
     }
 
-    let incremental_positions: Vec<Value> = positions.to_vec();
     let quality = diagnose_run_quality(
         &market_by_ticker,
         &news_by_ticker,
-        &incremental_positions,
+        &positions,
         news_quality_threshold,
         max_missing,
     );
@@ -229,7 +238,7 @@ pub(crate) fn execute_refresh_synthesis_mode(
         .and_then(|rs| rs.get("cross_account_context").cloned());
     let final_collection_state = build_collection_state(
         snapshot,
-        &incremental_positions,
+        &positions,
         &market_by_ticker,
         &news_by_ticker,
         &technicals_by_ticker,

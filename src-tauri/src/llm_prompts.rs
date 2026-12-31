@@ -924,13 +924,13 @@ fn build_activity_section(activity: Option<&Value>) -> String {
     for item in arr.iter().take(10) {
         let date = item.get("date").and_then(|v| v.as_str()).unwrap_or("?");
         let action = item.get("action").and_then(|v| v.as_str()).unwrap_or("?");
-        let amount = item.get("amount_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let amount = crate::finary_valuation::activity_amount_text(item);
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let qty_str = item.get("quantity")
             .and_then(|v| v.as_f64())
             .map(|q| format!(" x{q:.0}"))
             .unwrap_or_default();
-        lines.push(format!("- {date}: {action}{qty_str} — {amount:.0}€ ({name})"));
+        lines.push(format!("- {date}: {action}{qty_str} — {amount} ({name})"));
     }
 
     lines.push("\nConsigne: analyse les decisions passees (bon timing? prix moyen d'achat vs cours actuel? renforcements/allegements pertinents?). Commente les bonnes et mauvaises decisions, et utilise-les pour calibrer ta recommandation.".to_string());

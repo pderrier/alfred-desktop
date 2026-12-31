@@ -463,9 +463,9 @@ pub(crate) fn build_native_line_prompt(_run_id: &str, ticker: &str, nom: &str, l
                 for item in arr.iter().take(10) {
                     let date = item.get("date").and_then(|v| v.as_str()).unwrap_or("?");
                     let action = item.get("action").and_then(|v| v.as_str()).unwrap_or("?");
-                    let amount = item.get("amount_eur").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let amount = crate::finary_valuation::activity_amount_text(item);
                     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    lines.push(format!("- {date}: {action} — {amount:.0}€ ({name})"));
+                    lines.push(format!("- {date}: {action} — {amount} ({name})"));
                 }
                 lines.join("\n")
             }

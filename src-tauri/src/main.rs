@@ -25,6 +25,9 @@ mod native_collection_modes;
 // Finary archived-history accounts / deleted positions / user-hidden accounts.
 #[path = "services/finary_account_visibility.rs"]
 mod finary_account_visibility;
+#[path = "services/finary_valuation.rs"]
+mod finary_valuation;
+#[path = "services/operation_match.rs"]
 // P0-58 (2026-05-23) — re-analysis predicate (date / cold / drift / news).
 #[path = "services/force_reanalyse.rs"]
 mod force_reanalyse;

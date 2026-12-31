@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.4 (unreleased)
+
+Correct euro amounts for foreign-currency shares and cash from Finary.
+
+### Fixed
+
+- **Your totals can change, often downwards.** Some shares and cash held in a foreign currency were counted as if their amounts were already in euros: 1,000 yen counted as 1,000 €. Alfred now uses the euro amounts Finary provides. **Your holdings have not moved**: only the way they were counted was wrong. The new totals appear as soon as Alfred starts.
+- **Run a new analysis.** Advice already written for these accounts was based on the wrong amounts and is not rewritten. Launch a new analysis to get advice based on the right ones.
+- **One line per share in each account.** When Finary lists the same share twice in an account, Alfred now shows a single line.
+- **No invented gain.** When the purchase price of a line is unknown, its gain shows « — » instead of being calculated as if the shares had been free.
+- **Buys and sells on the right line.** An operation on another company whose name contained the line's ticker could appear in its history, and dividends, taxes and fees could be read as sales or purchases.
+- **Overall wealth is known to the synthesis again.** The totals of your other accounts were read as 0. Loans are now counted as debts.
+
+### New
+
+- **« Écart de cours à vérifier ».** When Finary's price for a share is far from the market price, the line says so and gives both prices in euros. Its value still comes from Finary.
+
 ## v0.5.3
 
 **Required update.** Correct values for stocks quoted in another currency, a global synthesis that follows your strategy, and a calmer analysis view.

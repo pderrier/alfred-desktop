@@ -24,7 +24,7 @@ export const CHAT_NO_ANSWER = "Je n'ai pas de réponse à te donner cette fois. 
 
 /** A failed message, said plainly (never presented as an answer). */
 export function chatErrorText(err) {
-  return `Je n'ai pas pu te répondre : ${err?.message || err}. Tu peux renvoyer ton message.`;
+  return `Je n'ai pas pu te répondre. Renvoie ton message dans un instant. (Détail technique : ${err?.message || err})`;
 }
 
 /**

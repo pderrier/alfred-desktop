@@ -21,6 +21,25 @@ import { CASH_WIZARD_COPY, buildCashWizardRows } from "/desktop-shell/cash-accou
 import { buildNarrationContext, buildLinesProgressContext, gateRunProgressPopup } from "/desktop-shell/app-alfred-narration-context.js";
 import { buildRunStageContext } from "/desktop-shell/app-alfred-run-stage-context.js";
 
+// ── Positions not analysed recently ────────────────────────────
+
+/** « 3 positions n'ont pas été analysées récemment. » */
+export function stalePositionsSentence(count) {
+  return count > 1
+    ? `${count} positions n'ont pas été analysées récemment.`
+    : `${count} position n'a pas été analysée récemment.`;
+}
+
+/** The discussion offered with a count of stale positions (only the count is known). */
+export function stalePositionsChat(count, message = stalePositionsSentence(count)) {
+  return {
+    chatTopic:
+      `Des positions n'ont pas été analysées récemment (${count}). Tu ne sais pas lesquelles : ` +
+      "conseille-lui de relancer une analyse, et de regarder d'abord ses lignes les plus lourdes.",
+    chatMessage: `${message} Veux-tu qu'on commence par tes lignes les plus lourdes ?`
+  };
+}
+
 // ── Onboarding chat wizard ─────────────────────────────────────
 
 const ONBOARDING_TOPIC = `L'utilisateur vient de lancer l'application pour la première fois et n'a pas encore configuré son compte.
@@ -50,7 +69,7 @@ Règles :
 - Sois encourageant et montre que la configuration est simple.
 - Ne demande PAS de données sensibles. La connexion Finary se fait via le navigateur, pas par token.`;
 
-const ONBOARDING_INITIAL_MESSAGE = `Bienvenue dans Alfred ! Je suis ton conseiller pour ce portefeuille.
+const ONBOARDING_INITIAL_MESSAGE = `Bienvenue ! Je suis Alfred, ton conseiller.
 
 Je te guide dans la configuration, en 3 étapes rapides :
 1. Connecter ton portefeuille (Finary ou CSV)
@@ -268,7 +287,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
         const staleCount = result?.stale_count || 0;
         if (staleCount === 0) return null; // nothing to show
         const oldestDays = result?.oldest_days_overdue || result?.oldest_days || 0;
-        let message = `${staleCount} position${staleCount > 1 ? "s n'ont" : " n'a"} pas été analysée${staleCount > 1 ? "s" : ""} récemment.`;
+        let message = stalePositionsSentence(staleCount);
         if (oldestDays > 0) {
           message += ` La plus ancienne a ${oldestDays} jour${oldestDays > 1 ? "s" : ""} de retard.`;
         }
@@ -290,8 +309,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
             },
             { label: "Fermer", dismiss: true }
           ],
-          chatTopic: `${message} Aide-le à choisir lesquelles revoir en premier.`,
-          chatMessage: `${message} Voyons lesquelles revoir en premier.`
+          ...stalePositionsChat(staleCount, message)
         };
       } catch (e) {
         console.warn("[Alfred] get_stale_positions_local failed:", e);
@@ -330,8 +348,7 @@ export function registerDefaultTriggers(overlay, { isLiveRunOnScreen = () => fal
             { label: "En parler avec Alfred", chat: true },
             { label: "Plus tard", dismiss: true }
           ],
-          chatTopic: `Positions à réanalyser : ${staleCount}. Aide-le à choisir lesquelles revoir en premier.`,
-          chatMessage: `${staleCount} position${staleCount > 1 ? "s" : ""} à réanalyser. Veux-tu que je te dise par lesquelles commencer ?`
+          ...stalePositionsChat(staleCount)
         };
       }
       return {

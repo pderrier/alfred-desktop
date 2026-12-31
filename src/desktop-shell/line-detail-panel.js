@@ -92,7 +92,7 @@ function histPane(rec) {
   if (memory.deep_news_memory_summary) parts.push(dataBlock("Ce qu'Alfred retient de l'actualité", para(memory.deep_news_memory_summary)));
   parts.push('<div class="blk hidden" data-scorecard><h4>Justesse des signaux</h4><div data-scorecard-body></div></div>');
   parts.push(`<div class="blk"><h4>Notes et discussions</h4>
-    ${memory.user_note ? `<div class="data-txt"><p>${escapeHtml(memory.user_note)}</p></div>` : '<p class="hint">Pas encore de note personnelle sur cette ligne.</p>'}
+    ${memory.user_note ? `<div class="data-txt"><p>${memory.user_note_date ? `<b>${escapeHtml(longDate(memory.user_note_date) || memory.user_note_date)}</b> · ` : ""}${escapeHtml(memory.user_note)}</p></div>` : '<p class="hint">Pas encore de note personnelle sur cette ligne.</p>'}
     <ul class="discussions" data-discussions></ul>
     <div class="ctrl"><button class="btn" type="button" data-act="discuss">En discuter</button><button class="btn" type="button" data-act="history">Discussions précédentes</button></div>
   </div>`);

@@ -1,58 +1,17 @@
 /**
- * Tests for normalizeLineMemory() from report-view-model.js
- *
- * The function is module-private, so we replicate the exact logic here
- * (same pattern as apps/desktop-ui/test/ legacy tests). The source of truth
- * is apps/alfred-desktop/src/desktop-shell/report-view-model.js lines 39-89.
+ * Tests for normalizeLineMemory() from report-view-model.js.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// ── Replicated helpers (exact copies from report-view-model.js) ──
+import { normalizeLineMemory } from "../src/desktop-shell/report-view-model.js";
 
-function asText(value, fallback = "") {
-  const normalized = String(value || "").trim();
-  return normalized || fallback;
-}
-
-function normalizeLineMemory(raw = {}, fallback = {}) {
-  const nested = raw && typeof raw === "object" ? raw : {};
-  const base = fallback && typeof fallback === "object" ? fallback : {};
-  return {
-    deep_news_memory_summary: asText(
-      nested?.deep_news_memory_summary || base?.deep_news_memory_summary || base?.deep_news_summary
-    ),
-    deep_news_selected_url: asText(nested?.deep_news_selected_url || base?.deep_news_selected_url),
-    deep_news_seen_urls: Array.isArray(nested?.deep_news_seen_urls)
-      ? nested.deep_news_seen_urls
-      : Array.isArray(base?.deep_news_seen_urls)
-        ? base.deep_news_seen_urls
-        : [],
-    deep_news_banned_urls: Array.isArray(nested?.deep_news_banned_urls)
-      ? nested.deep_news_banned_urls
-      : Array.isArray(base?.deep_news_banned_urls)
-        ? base.deep_news_banned_urls
-        : [],
-    // V2 fields — pass through from raw line memory
-    signal_history: Array.isArray(nested?.signal_history)
-      ? nested.signal_history
-      : Array.isArray(base?.signal_history)
-        ? base.signal_history
-        : [],
-    memory_narrative: asText(nested?.memory_narrative || nested?.key_reasoning || base?.memory_narrative || base?.key_reasoning),
-    price_tracking: (nested?.price_tracking && typeof nested.price_tracking === "object")
-      ? nested.price_tracking
-      : (base?.price_tracking && typeof base.price_tracking === "object")
-        ? base.price_tracking
-        : null,
-    news_themes: Array.isArray(nested?.news_themes)
-      ? nested.news_themes
-      : Array.isArray(base?.news_themes)
-        ? base.news_themes
-        : [],
-    trend: asText(nested?.trend || base?.trend)
-  };
-}
+test("normalizeLineMemory: the user's note is read from user_action, with its date", () => {
+  const result = normalizeLineMemory({ user_action: { note: "Je vise 45 EUR.", date: "2026-05-04" } });
+  assert.equal(result.user_note, "Je vise 45 EUR.");
+  assert.equal(result.user_note_date, "2026-05-04");
+  assert.equal(normalizeLineMemory({}).user_note, "");
+});
 
 // ── Tests: deep news fields ─────────────────────────────────────
 

@@ -52,34 +52,38 @@ fn lm_path() -> std::path::PathBuf {
     crate::resolve_runtime_state_dir().join("line-memory.json")
 }
 
-/// Load line-memory.json from disk into cache (first access or reload).
-fn line_memory_load() -> Value {
-    let mut guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if guard.loaded {
-        return guard.store.clone();
+/// The store as it is on disk — notes once written under a bare ticker folded
+/// into their line (`user_memory::fold_bare_ticker_stubs`) — and whether that
+/// changed it.
+fn lm_read_disk(path: &std::path::Path) -> (Value, bool) {
+    let mut store = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(lm_default_store);
+    let healed = crate::user_memory::fold_bare_ticker_stubs(&mut store);
+    (store, healed)
+}
+
+/// Fill the cache from disk unless it is already loaded.
+fn lm_ensure_loaded(cache: &mut LineMemoryCache) {
+    if cache.loaded {
+        return;
     }
-    let path = lm_path();
-    guard.store = if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or_else(lm_default_store)
-    } else {
-        lm_default_store()
-    };
-    guard.loaded = true;
-    guard.dirty = false;
-    guard.store.clone()
+    (cache.store, cache.dirty) = lm_read_disk(&lm_path());
+    cache.loaded = true;
+}
+
+/// The store on disk, bypassing the cache: for a long-lived reader in another
+/// process (the chat's MCP server), whose cache would go stale.
+pub(crate) fn line_memory_from_disk(path: &std::path::Path) -> Value {
+    lm_read_disk(path).0
 }
 
 /// Read cached line-memory store. Falls back to disk if not yet loaded.
 pub fn line_memory_read() -> Value {
-    let guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if guard.loaded {
-        return guard.store.clone();
-    }
-    drop(guard); // release lock before disk I/O
-    line_memory_load()
+    let mut guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
+    lm_ensure_loaded(&mut guard);
+    guard.store.clone()
 }
 
 /// Mutate the cached line-memory store in memory. No disk I/O.
@@ -88,18 +92,7 @@ where
     F: FnOnce(&mut Value),
 {
     let mut guard = lm_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if !guard.loaded {
-        let path = lm_path();
-        guard.store = if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .unwrap_or_else(lm_default_store)
-        } else {
-            lm_default_store()
-        };
-        guard.loaded = true;
-    }
+    lm_ensure_loaded(&mut guard);
     mutator(&mut guard.store);
     guard.dirty = true;
 }
@@ -812,28 +805,71 @@ pub(crate) fn canonical_line_memory_key(ticker: &str, resolved_symbol: Option<&s
     ticker.trim().to_uppercase()
 }
 
-/// Read a `by_ticker` entry honouring v0.3 canonical-key dedup with legacy
-/// fallback. Tries `canonical_key` first (where new v0.3 writes land), then
-/// falls back to the raw ticker (so pre-v0.3 entries keyed by broker ticker
-/// remain readable without an eager migration). Returns `Value::Null` when
-/// neither key exists.
+/// The entry stored under the bare broker ticker, when it belongs to the line
+/// whose canonical key is `canonical_key`:
+/// * a pre-v0.3 entry not migrated yet (no canonical entry exists), or a stub
+///   holding only a note (no run ever wrote it);
+/// * never another security sharing the bare ticker (`AI` on one exchange,
+///   `AI.PA` on another): an entry that records another `resolved_symbol`, or
+///   one with its own run history next to the canonical entry.
+fn bare_entry_of_line<'a>(by_ticker: &'a Value, raw_key: &str, canonical_key: &str) -> Option<&'a Value> {
+    if raw_key == canonical_key {
+        return None;
+    }
+    let entry = by_ticker.get(raw_key)?;
+    let recorded = as_str(entry.get("resolved_symbol"));
+    let same_line = if recorded.is_empty() {
+        let has_history = entry.get("signal_history").and_then(|v| v.as_array()).is_some_and(|h| !h.is_empty());
+        by_ticker.get(canonical_key).is_none() || !has_history
+    } else {
+        recorded.eq_ignore_ascii_case(canonical_key)
+    };
+    same_line.then_some(entry)
+}
+
+/// Read a line's `by_ticker` entry: the canonical one, else the pre-v0.3 one
+/// under the bare ticker. Notes the user left under either key are merged
+/// into `user_action` (`user_memory::merge`), so none is lost whichever entry
+/// is served. A line the run could not resolve to a symbol and that has no
+/// entry of its own still gets the user's notes (an object with `user_action`
+/// only) when exactly one entry carries its ticker. `Null`: nothing known.
 pub(crate) fn read_line_memory_entry(store: &Value, ticker: &str, resolved_symbol: Option<&str>) -> Value {
     let canonical_key = canonical_line_memory_key(ticker, resolved_symbol);
-    let by_ticker = match store.get("by_ticker") {
-        Some(bt) => bt,
-        None => return Value::Null,
-    };
-    if let Some(entry) = by_ticker.get(&canonical_key) { // LINT-ALLOW: canonical-key helper itself
-        return entry.clone();
-    }
-    // Legacy fallback: pre-v0.3 entries written under the raw ticker key.
     let raw_key = ticker.trim().to_uppercase();
-    if raw_key != canonical_key {
-        if let Some(entry) = by_ticker.get(&raw_key) { // LINT-ALLOW: canonical-key helper itself
-            return entry.clone();
+    let Some(by_ticker) = store.get("by_ticker") else {
+        return Value::Null;
+    };
+    let canonical = by_ticker.get(&canonical_key); // LINT-ALLOW: canonical-key helper itself
+    let bare = bare_entry_of_line(by_ticker, &raw_key, &canonical_key);
+    match (canonical, bare) {
+        (Some(entry), Some(bare)) => {
+            let mut entry = entry.clone();
+            let said = [entry.get("user_action"), bare.get("user_action")].into_iter().flatten();
+            entry["user_action"] = crate::user_memory::merge(said);
+            entry
         }
+        (Some(entry), None) | (None, Some(entry)) => entry.clone(),
+        (None, None) if resolved_symbol.is_none() => {
+            match sole_entry_of_ticker(by_ticker, &raw_key).and_then(|(_, entry)| entry.get("user_action")) {
+                Some(said) if crate::user_memory::speaks(Some(said)) => json!({ "user_action": said }),
+                _ => Value::Null,
+            }
+        }
+        _ => Value::Null,
     }
-    Value::Null
+}
+
+/// The only entry whose body carries the broker ticker `raw_key`, with its
+/// key (`None`: no entry, or several securities share the ticker).
+fn sole_entry_of_ticker<'a>(by_ticker: &'a Value, raw_key: &str) -> Option<(&'a String, &'a Value)> {
+    let mut entries = by_ticker
+        .as_object()?
+        .iter()
+        .filter(|(key, entry)| !key.starts_with('_') && as_str(entry.get("ticker")).eq_ignore_ascii_case(raw_key));
+    match (entries.next(), entries.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// Canonical-aware reader for line-memory entries when the caller does not
@@ -1301,6 +1337,8 @@ fn sync_line_memory(
     let entry = json!({
         "schema_version": 2,
         "ticker": ticker,
+        // Which security this is: two of them can share a broker ticker.
+        "resolved_symbol": resolved_symbol.map(|_| canonical_key.clone()),
         "updated_at": &now,
         "run_id_last_update": run_id,
         "signal": signal,
@@ -1342,7 +1380,7 @@ fn sync_line_memory(
             "synthese": truncate(synthese.as_str(), 420),
         },
         "run_history": run_history,
-        // user_action preserved if it existed
+        // What the user said: only carried forward, never written by a run.
         "user_action": current.get("user_action").cloned().unwrap_or(Value::Null),
     });
 
@@ -1355,13 +1393,14 @@ fn sync_line_memory(
         if !store.get("by_ticker").and_then(|v| v.as_object()).is_some() {
             store["by_ticker"] = json!({});
         }
+        // v0.3 (#22): write under canonical key so cross-account dups
+        // collapse into a single entry. This line's bare-ticker entry is
+        // removed so reads don't bifurcate — its history and its notes are
+        // carried forward by the `current` snapshot read above.
+        let merged_bare_key =
+            legacy_key.filter(|raw_key| bare_entry_of_line(&store["by_ticker"], raw_key, &write_key).is_some());
         if let Some(bt) = store.get_mut("by_ticker").and_then(|v| v.as_object_mut()) {
-            // v0.3 (#22): write under canonical key so cross-account dups
-            // collapse into a single entry. Remove any pre-v0.3 raw-ticker
-            // entry so reads don't bifurcate after the first canonical write
-            // — the merged content is already carried forward by the
-            // `current` snapshot read above.
-            if let Some(raw_key) = legacy_key.as_ref() {
+            if let Some(raw_key) = merged_bare_key.as_ref() {
                 bt.remove(raw_key);
             }
             bt.insert(write_key.clone(), entry);
@@ -1459,105 +1498,74 @@ pub(crate) fn compute_theme_concentration(_run_id: &str) -> serde_json::Value {
     })
 }
 
-/// Build a human-readable French text block for theme concentration.
-/// Returns empty string when no concentrated themes exist.
-pub(crate) fn build_theme_concentration_text(concentration: &Value) -> String {
-    let themes = match concentration.get("themes").and_then(|v| v.as_array()) {
-        Some(arr) if !arr.is_empty() => arr,
-        _ => return String::new(),
-    };
+// ── Chat-to-Memory: what the user wants kept of a discussion ──
 
-    let mut lines = vec![
-        "\nCONCENTRATION THEMATIQUE:".to_string(),
-    ];
-    for entry in themes {
-        let theme = entry.get("theme").and_then(|v| v.as_str()).unwrap_or("?");
-        let count = entry.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-        let tickers = entry.get("tickers").and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
-            .unwrap_or_default();
-        lines.push(format!("- \"{theme}\" ({count} positions): {tickers}"));
-    }
-    lines.push("Attention: risque de concentration thematique.".to_string());
-    lines.join("\n")
-}
-
-// ── Chat-to-Memory: partial update of line memory fields ──────
-
-/// Update specific fields in the line-memory.json store for a given ticker.
-/// Only the fields that are `Some` are overwritten; others are left untouched.
-/// Called from the "Save to Memory" panel after a Position Chat session.
-pub fn update_line_memory_fields(
+/// Save what the user said about a line: his note and the conclusion of the
+/// discussion go to `user_action` (dated today, never written by a run), the
+/// themes to follow to `news_themes`. Written to the entry the line's runs
+/// use: the canonical one, else the not yet migrated bare one.
+/// `resolved_symbol` comes from the run the discussion was about; without it
+/// the entry is found by its broker ticker.
+pub fn save_line_statement(
     ticker: &str,
-    memory_narrative: Option<&str>,
-    user_note: Option<&str>,
+    resolved_symbol: Option<&str>,
+    note: Option<&str>,
+    reasoning: Option<&str>,
     news_themes: Option<Vec<String>>,
 ) -> Result<()> {
     let ticker = ticker.trim().to_uppercase();
     if ticker.is_empty() {
-        return Err(anyhow::anyhow!("update_line_memory_fields: empty ticker"));
+        return Err(anyhow::anyhow!("save_line_statement: empty ticker"));
     }
-
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let today = now[..10].to_string(); // safe — ASCII only
-
-    // Prepare owned values for the closure (captures must be 'static-compatible)
-    let memory_narrative_owned = memory_narrative.map(|s| s.to_string());
-    let user_note_owned = user_note.map(|s| s.to_string());
-    let ticker_key = ticker.clone();
-
-    // C-1: Mutate via in-memory cache — flush is deferred or explicit
-    line_memory_patch(move |store| {
-        // Ensure by_ticker exists
-        if !store.get("by_ticker").and_then(|v| v.as_object()).is_some() {
+    let mut written_key = String::new();
+    line_memory_patch(|store| {
+        if !store.get("by_ticker").is_some_and(Value::is_object) {
             store["by_ticker"] = json!({});
         }
-
-        let entry = store
-            .get_mut("by_ticker")
-            .and_then(|v| v.as_object_mut())
-            .and_then(|bt| bt.entry(&ticker_key).or_insert_with(|| json!({"schema_version": 2, "ticker": &ticker_key})).as_object_mut());
-
-        let entry = match entry {
-            Some(e) => e,
-            None => { crate::debug_log("update_line_memory_fields: failed to access ticker entry"); return; }
-        };
-
-        if let Some(reasoning) = memory_narrative_owned {
-            entry.insert("memory_narrative".to_string(), Value::String(reasoning));
-        }
-
-        if let Some(note) = user_note_owned {
-            // Merge into user_action — preserve `followed` and `date` if they exist
-            let mut action = entry.get("user_action")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            action.insert("note".to_string(), Value::String(note));
-            if !action.contains_key("date") {
-                action.insert("date".to_string(), Value::String(today));
+        let said = read_line_memory_entry(store, &ticker, resolved_symbol);
+        let action = crate::user_memory::record(
+            said.get("user_action").unwrap_or(&Value::Null),
+            note,
+            reasoning,
+            &now[..10],
+        );
+        let by_ticker = &store["by_ticker"];
+        let canonical_key = canonical_line_memory_key(&ticker, resolved_symbol);
+        written_key = if by_ticker.get(&canonical_key).is_some() { // LINT-ALLOW: canonical-key helper itself
+            canonical_key
+        } else if bare_entry_of_line(by_ticker, &ticker, &canonical_key).is_some() {
+            ticker.clone()
+        } else {
+            match sole_entry_of_ticker(by_ticker, &ticker) {
+                Some((key, _)) if resolved_symbol.is_none() => key.clone(),
+                _ => canonical_key,
             }
-            entry.insert("user_action".to_string(), Value::Object(action));
+        };
+        let entry = &mut store["by_ticker"][&written_key];
+        if !entry.is_object() {
+            *entry = json!({ "schema_version": 2, "ticker": ticker });
         }
-
-        if let Some(themes) = news_themes {
-            let merged = merge_string_list(
-                themes.iter().map(|s| s.as_str()),
-                15,
-            );
-            entry.insert(
-                "news_themes".to_string(),
-                Value::Array(merged.into_iter().map(Value::String).collect()),
-            );
+        entry["user_action"] = action;
+        if let Some(themes) = &news_themes {
+            entry["news_themes"] = json!(merge_string_list(themes.iter().map(String::as_str), 15));
         }
-
-        entry.insert("updated_at".to_string(), Value::String(now));
+        entry["updated_at"] = json!(now);
     });
-
-    // For UI-triggered writes (Save to Memory panel), flush immediately
-    // so the user sees updated data on next read without waiting for run completion.
+    // UI-triggered write: on disk before the panel closes.
     line_memory_flush_now();
-    crate::debug_log(&format!("update_line_memory_fields: updated {ticker}"));
+    crate::debug_log(&format!("save_line_statement: {ticker} (key={written_key})"));
+    Ok(())
+}
+
+/// Save what the user said about an account while discussing its synthesis.
+pub fn save_account_statement(account: &str, note: Option<&str>, reasoning: Option<&str>) -> Result<()> {
+    if account.trim().is_empty() {
+        return Err(anyhow::anyhow!("save_account_statement: this analysis has no account"));
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    line_memory_patch(|store| crate::user_memory::record_account(store, account, note, reasoning, &now));
+    line_memory_flush_now();
     Ok(())
 }
 
@@ -2774,6 +2782,9 @@ Vocabulaire par type de ligne :
 `get_line_data` renvoie `portfolio_context` (strategie de l'investisseur, liquidites, poids de la ligne) :
 juge chaque ligne par rapport a cette strategie et a l'argent disponible, pas isolement.
 
+`line_memory.user_action` (dans get_line_data) porte ce que l'utilisateur a dit de la ligne, date : `note`, `previous_notes`,
+et `reasoning` (conclusion de votre derniere discussion). {user_words_rule}
+
 Regles :
 - Analyse CHAQUE ligne. Ne saute aucune.
 - N'appelle PAS check_coverage ni les outils de synthese : ce lot ne couvre que les lignes ci-dessus,
@@ -2788,6 +2799,7 @@ Regles :
         run_id = run_id,
         lines_list = lines_list,
         line_kind_rules = line_kind_rules,
+        user_words_rule = crate::user_memory::USER_WORDS_RULE,
         conviction_rubric = crate::strategy_context::CONVICTION_RUBRIC,
         attractiveness_line = crate::strategy_context::ATTRACTIVENESS_SCHEMA_LINE,
         conformity_line = crate::strategy_context::STRATEGY_CONFORMITY_SCHEMA_LINE,
@@ -2796,80 +2808,33 @@ Regles :
 
 fn build_synthesis_prompt(run_id: &str) -> String {
     let run_state = crate::load_run_by_id_direct(run_id).ok().unwrap_or_else(|| json!({}));
-    let concentration = compute_theme_concentration(run_id);
-    let concentration_section = build_theme_concentration_text(&concentration);
-    build_synthesis_prompt_from_state(run_id, &run_state, &concentration_section)
+    build_synthesis_prompt_from_state(run_id, &run_state)
 }
 
 /// Pure renderer for the synthesis prompt — extracted so unit tests can
 /// drive arbitrary `run_state` fixtures and assert prompt contents
 /// (e.g. macro section presence/absence per P1-60) without touching
-/// `load_run_by_id_direct` or the theme-concentration disk path.
+/// `load_run_by_id_direct`.
 ///
-/// `concentration_section` is precomputed by the caller so this helper
-/// has zero I/O dependencies. The cross-account section IS computed
-/// here (off `run_state` only) since it has no disk side effects.
-pub(crate) fn build_synthesis_prompt_from_state(
-    run_id: &str,
-    run_state: &Value,
-    concentration_section: &str,
-) -> String {
-    let account = run_state.get("account").and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
-    let previous_syntheses = crate::llm_prompts::build_previous_syntheses_section_public(&account);
-
-    // Phase 1 cross-account section — same renderer as the native
-    // path so 3-mode LLM parity holds. Cross-account themes are computed at
-    // prompt build time (not collection time) so they reflect the current
-    // line_memory state.
-    let cross_account_section = build_cross_account_section_with_themes(run_state);
-
-    // P1-60 — macro briefing (US 10Y / VIX / EUR-USD / Brent). Rendered
-    // BEFORE the cross-account section so the LLM reads the wider macro
-    // backdrop first, then the portfolio rollup against that backdrop.
-    // Returns "" when the briefing is absent (server unavailable or older
-    // API), so the format-string injection is a clean no-op in that case.
-    let macro_section = crate::macro_briefing::build_macro_briefing_section(run_state);
-
+/// What the model writes from (`synthesis_letter::synthesis_input`) and the
+/// brief of the letter are shared with the native `build_report_prompt`; only
+/// the tool workflow is specific to codex.
+pub(crate) fn build_synthesis_prompt_from_state(run_id: &str, run_state: &Value) -> String {
     format!(
-        r#"Tu es Alfred, un gestionnaire de portefeuille qui conseille un investisseur particulier.
-Tu dois produire la synthese globale du portefeuille pour le run "{run_id}".
-
-REGLE FONDAMENTALE : les signaux par ligne (ACHAT, VENTE, CONSERVER, etc.)
-sont des FAITS produits par l'analyse detaillee. Tu ne dois PAS les
-re-evaluer, les contredire ou les changer. Ta synthese les RESUME et
-les MET EN PERSPECTIVE — elle ne reinvente pas l'analyse.
-
-{decision_context}
-
-{decision_rules}
+        r#"{synthesis_input}
 
 WORKFLOW STRICT — suis ces etapes dans l'ordre :
 
 1. Appelle `get_run_context(run_id="{run_id}")` (liste des lignes, watchlist, contexte
-   multi-comptes). Signaux, poids et strategie sont deja dans le CONTEXTE DE DECISION ci-dessus.
+   multi-comptes). Tout ce qu'il faut pour ecrire est deja ci-dessus.
 
 2. Appelle `check_coverage(run_id="{run_id}")` pour verifier la couverture.
-   Si des lignes manquent, note-les mais continue avec les recommandations disponibles.
-   Une synthese partielle est mieux que pas de synthese.
+   Si des lignes manquent, continue avec les recommandations disponibles (l'application
+   le signale deja a l'utilisateur) : une synthese partielle est mieux que pas de synthese.
 
 3. Genere la synthese avec ces 5 champs :
 
-   synthese_marche (minimum 300 caracteres):
-   IMPORTANT — ne repete PAS les donnees ligne par ligne (l'utilisateur les voit
-   deja dans le detail de chaque position). Concentre-toi sur :
-   - La NARRATIVE : quel est le fil conducteur du portefeuille ? Quel profil de
-     risque se dessine ? Est-ce coherent avec la strategie annoncee ?
-   - Les DECISIONS A PRENDRE : quels arbitrages concrets, dans quel ordre, et
-     pourquoi maintenant plutot que dans un mois ?
-   - Les RISQUES CROISES : correlations entre lignes, exposition sectorielle ou
-     geographique desequilibree, impact d'un scenario macro (hausse des taux,
-     recession, change EUR/USD).
-   - Le TON : parle comme un conseiller bienveillant a un particulier, pas a un pro.
-     Pas de jargon financier inutile. Sois direct et opinione, pas descriptif.
-     Exemple : "Vous avez trop mise sur la tech US sans protection. Avant
-     de renforcer NVDA, securisez vos gains sur VZ et vendez les lignes
-     qui ne bougent plus — ca libere du cash pour de vraies opportunites."
-   - Si ecart entre execution et strategie, le mentionner explicitement.
+   {synthesis_brief}
 
    actions_immediates (JSON array, 1-5 actions):
    UNIQUEMENT les tickers dont le signal par ligne est ACHAT, ACHAT_FORT,
@@ -2923,27 +2888,20 @@ WORKFLOW STRICT — suis ces etapes dans l'ordre :
 
 5. Appelle `finalize_report(run_id="{run_id}")` pour composer et persister le rapport.
 
-{previous_syntheses}
-{concentration_section}
-{macro_section}
-{cross_account_section}
 REGLES:
 - Ne saute AUCUNE etape (get_run_context, check_coverage, validate_synthesis, finalize_report).
 - N'appelle PAS get_line_data ni validate_recommendation — les analyses par ligne
   sont deja faites. Tu SYNTHETISES, tu ne re-analyses pas.
-- Sois concret: chiffres, montants, dates. Pas de generalites.
+- Aucune recherche web, aucune commande : seuls les 4 outils ci-dessus servent ici.
 - Ne presente PAS les watchlist comme deja detenues.
 
 CRITIQUE — si tu ne fais pas les etapes 4 ET 5, le rapport est PERDU.
 Le travail d'analyse de toutes les lignes sera gache. Tu DOIS appeler
 validate_synthesis puis finalize_report. Pas d'exception."#,
         run_id = run_id,
-        decision_context = crate::strategy_context::build_synthesis_decision_context(run_state),
-        decision_rules = crate::strategy_context::SYNTHESIS_DECISION_RULES,
+        synthesis_input = crate::synthesis_letter::synthesis_input(run_state),
+        synthesis_brief = crate::synthesis_letter::SYNTHESIS_BRIEF,
         allocation_schema = crate::strategy_context::ALLOCATION_SCHEMA,
-        concentration_section = concentration_section,
-        macro_section = macro_section,
-        cross_account_section = cross_account_section,
     )
 }
 
@@ -3980,7 +3938,7 @@ fn run_native_synthesis(run_id: &str, data_dir: &str) -> Result<Value> {
             prompt,
             300_000,
             Some(crate::llm_backend::forward_progress(&progress)),
-            crate::llm_backend::ToolScope::WebSearchOnly,
+            crate::llm_backend::ToolScope::NoTools,
         )
     })
 }

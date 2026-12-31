@@ -58,6 +58,7 @@ pub const DROPPED_FIELDS: &[(&str, &str)] = &[
     ("deep_news_banned_urls", "already applied: banned articles are filtered out of news"),
     ("deep_news_ban_reasons", "bookkeeping of the ban filter"),
     ("ticker", "the payload carries the line's ticker"),
+    ("resolved_symbol", "identity of the entry, not a fact about the line"),
     ("updated_at", "write bookkeeping"),
     ("run_id_last_update", "write bookkeeping"),
 ];

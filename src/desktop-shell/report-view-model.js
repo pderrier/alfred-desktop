@@ -39,7 +39,7 @@ function normalizeNewsItem(item) {
   };
 }
 
-function normalizeLineMemory(raw = {}, fallback = {}) {
+export function normalizeLineMemory(raw = {}, fallback = {}) {
   const nested = raw && typeof raw === "object" ? raw : {};
   const base = fallback && typeof fallback === "object" ? fallback : {};
   return {
@@ -65,8 +65,10 @@ function normalizeLineMemory(raw = {}, fallback = {}) {
         ? base.signal_history
         : [],
     memory_narrative: asText(nested?.memory_narrative || nested?.key_reasoning || base?.memory_narrative || base?.key_reasoning),
-    // Personal note saved from a discussion (« Enregistrer dans la mémoire »).
-    user_note: asText(nested?.user_note || base?.user_note),
+    // What the user saved from a discussion (user_memory.rs `user_action`),
+    // with the day he said it.
+    user_note: asText(nested?.user_action?.note || base?.user_action?.note),
+    user_note_date: asText(nested?.user_action?.date || base?.user_action?.date),
     price_tracking: (nested?.price_tracking && typeof nested.price_tracking === "object")
       ? nested.price_tracking
       : (base?.price_tracking && typeof base.price_tracking === "object")
@@ -227,6 +229,8 @@ function normalizeRecommendation(rec, index, latestRun) {
   return {
     id,
     lineId: asText(rec?.line_id || id, id),
+    // The run this line was analysed in (« En discuter » reads its facts there).
+    runId: asText(rec?.run_id),
     ticker,
     name,
     signal,
@@ -267,6 +271,7 @@ function buildCollectedOnlyRecommendation(row, index, latestRun) {
   return {
     id: asText(row?.id, lineId || `collected_${index + 1}`),
     lineId,
+    runId: asText(latestRun?.run_id),
     ticker,
     name: asText(row?.nom || row?.name),
     signal: "COLLECTED",
@@ -716,6 +721,7 @@ export function buildReportViewModel(dashboardPayload, extras = {}) {
         latestRunSummary?.updated_at,
       "n/a"
     ),
+    runId: effectiveRunId,
     artifactState,
     artifactLabel:
       artifactState === "partial"

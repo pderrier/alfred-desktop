@@ -111,7 +111,7 @@ export function buildDiscussionGuidance(scopePrefix, maxInsights = 8) {
   return `User saved summaries/notes to consider in this analysis:\n${lines.slice(0, maxInsights).join("\n")}`;
 }
 
-export function openDiscussionHistoryModal({ scopePrefix = "", title = "Previous discussions", onApplyInsight, onAfterEdit } = {}) {
+export function openDiscussionHistoryModal({ scopePrefix = "", title = "Discussions précédentes", onApplyInsight, onAfterEdit } = {}) {
   const threads = getDiscussionThreads(scopePrefix);
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -125,33 +125,33 @@ export function openDiscussionHistoryModal({ scopePrefix = "", title = "Previous
         <article class="discussion-thread" data-thread-id="${escapeHtml(thread.id)}">
           <header>
             <strong>${escapeHtml(thread.title || thread.scope || "Discussion")}</strong>
-            <span class="welcome-meta">${escapeHtml(new Date(thread.updated_at || thread.created_at).toLocaleString())}</span>
+            <span class="welcome-meta">${escapeHtml(new Date(thread.updated_at || thread.created_at).toLocaleString("fr-FR"))}</span>
           </header>
           <ul class="discussion-insight-list">
             <li class="discussion-insight-row" data-thread-id="${escapeHtml(thread.id)}" data-field="summary">
-              <span class="discussion-insight-text"><strong>Summary:</strong> ${escapeHtml(summary || "(empty)")}</span>
-              <button class="ghost-btn discussion-insight-edit" type="button">Edit</button>
-              <button class="ghost-btn discussion-insight-delete" type="button">Delete</button>
-              ${onApplyInsight ? '<button class="ghost-btn discussion-insight-apply" type="button">Use</button>' : ''}
+              <span class="discussion-insight-text"><strong>Conclusion :</strong> <span class="discussion-insight-value">${escapeHtml(summary)}</span></span>
+              <button class="ghost-btn discussion-insight-edit" type="button">Modifier</button>
+              <button class="ghost-btn discussion-insight-delete" type="button">Supprimer</button>
+              ${onApplyInsight ? '<button class="ghost-btn discussion-insight-apply" type="button">Reprendre</button>' : ''}
             </li>
             <li class="discussion-insight-row" data-thread-id="${escapeHtml(thread.id)}" data-field="note">
-              <span class="discussion-insight-text"><strong>Note:</strong> ${escapeHtml(note || "(empty)")}</span>
-              <button class="ghost-btn discussion-insight-edit" type="button">Edit</button>
-              <button class="ghost-btn discussion-insight-delete" type="button">Delete</button>
-              ${onApplyInsight ? '<button class="ghost-btn discussion-insight-apply" type="button">Use</button>' : ''}
+              <span class="discussion-insight-text"><strong>Note :</strong> <span class="discussion-insight-value">${escapeHtml(note)}</span></span>
+              <button class="ghost-btn discussion-insight-edit" type="button">Modifier</button>
+              <button class="ghost-btn discussion-insight-delete" type="button">Supprimer</button>
+              ${onApplyInsight ? '<button class="ghost-btn discussion-insight-apply" type="button">Reprendre</button>' : ''}
             </li>
           </ul>
-          <div style="display:flex;justify-content:flex-end"><button class="ghost-btn discussion-thread-delete" type="button">Delete discussion</button></div>
+          <div style="display:flex;justify-content:flex-end"><button class="ghost-btn discussion-thread-delete" type="button">Supprimer la discussion</button></div>
         </article>
       `;
     }).join("")
-    : `<p class="welcome-global-loading">No saved summaries yet.</p>`;
+    : `<p class="welcome-global-loading">Aucune discussion enregistrée pour l'instant.</p>`;
 
   overlay.innerHTML = `
     <div class="modal-card" style="width:min(52rem,calc(100vw - 2rem));max-height:min(82vh,52rem);display:flex;flex-direction:column;">
       <div class="run-wizard-head" style="margin:0 0 0.8rem">
         <h2 style="font-size:1rem">${escapeHtml(title)}</h2>
-        <button class="modal-close-btn discussion-close" type="button" aria-label="Close">&times;</button>
+        <button class="modal-close-btn discussion-close" type="button" aria-label="Fermer">&times;</button>
       </div>
       <div style="overflow:auto;display:grid;gap:0.6rem">${rows}</div>
     </div>
@@ -178,11 +178,10 @@ export function openDiscussionHistoryModal({ scopePrefix = "", title = "Previous
     if (!row) return;
     const threadId = row.getAttribute("data-thread-id");
     const field = row.getAttribute("data-field") || "summary";
-    const textNode = row.querySelector(".discussion-insight-text");
-    const currentText = (textNode?.textContent || "").replace(/^Summary:\s*|^Note:\s*/, "");
+    const currentText = row.querySelector(".discussion-insight-value")?.textContent || "";
 
     if (target.classList.contains("discussion-insight-edit")) {
-      const next = window.prompt(`Edit ${field}`, currentText);
+      const next = window.prompt(field === "note" ? "Modifier la note" : "Modifier la conclusion", currentText);
       if (next !== null && updateDiscussionInsight(threadId, field, next)) {
         close();
         onAfterEdit?.();

@@ -217,6 +217,24 @@ If `cargo test` fails with:
 
 install the Linux packages above (notably `pkg-config` + `libglib2.0-dev` on Debian/Ubuntu), then retry.
 
+### Headless CLI
+
+`alfred-cli/` is the same application without a window, for servers and scripts. It does not need the Tauri/WebKit libraries.
+
+```bash
+# Build, then list the commands (answers are JSON)
+cargo build --release --manifest-path alfred-cli/Cargo.toml
+alfred-cli/target/release/alfred-cli --help
+
+# Or use the wrapper, which reads and writes ~/.alfred-desktop
+./alfred reports latest
+
+# Its tests
+npm run test:cli
+```
+
+Both binaries compile the module list of `src-tauri/src/app_modules.rs`: declare a new module there. A module in that list cannot use Tauri. A dependency added to `src-tauri/Cargo.toml` also goes in `alfred-cli/Cargo.toml` (`npm run test:js` checks it).
+
 ## Configuration
 
 Alfred stores data in `<exe_dir>/data/` (production) or `src-tauri/../data/` (development).

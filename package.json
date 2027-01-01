@@ -12,7 +12,8 @@
     "check": "cd src-tauri && cargo check",
     "test": "cd src-tauri && cargo test",
     "test:js": "node --test test/*.test.js",
-    "test:all": "npm run test:js && npm run test"
+    "test:cli": "cd alfred-cli && cargo test",
+    "test:all": "npm run test:js && npm run test && npm run test:cli"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

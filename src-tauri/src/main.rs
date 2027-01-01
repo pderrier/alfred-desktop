@@ -7,96 +7,10 @@
 //! wrappers (required by `tauri::generate_handler![]`), and `fn main()`.
 //! All domain logic lives in the extracted modules below.
 
-mod models;
+// Every domain module and the `crate::…` names they use. Shared with
+// `alfred-cli`: a new module is declared in that file, never here.
+include!("app_modules.rs");
 
-// ── Pre-existing service modules (path-redirected) ──────────────────────────
-#[path = "services/local_db_service.rs"]
-mod local_db_service;
-#[path = "services/local_http.rs"]
-mod local_http;
-#[path = "services/native_collection.rs"]
-mod native_collection;
-#[path = "services/native_collection_dispatch.rs"]
-mod native_collection_dispatch;
-#[path = "services/native_collection_helpers.rs"]
-mod native_collection_helpers;
-// Finary archived-history accounts / deleted positions / user-hidden accounts.
-#[path = "services/finary_account_visibility.rs"]
-mod finary_account_visibility;
-#[path = "services/finary_valuation.rs"]
-mod finary_valuation;
-#[path = "services/operation_match.rs"]
-mod operation_match;
-// Whether a line already analysed is analysed in full again, and the light
-// check of the lines that are not.
-#[path = "services/force_reanalyse.rs"]
-mod force_reanalyse;
-#[path = "services/stable_lines.rs"]
-mod stable_lines;
-#[path = "services/native_line_analysis.rs"]
-mod native_line_analysis;
-// P2-24 (2026-05-23) — cross-portfolio signal accuracy aggregator.
-#[path = "services/signal_accuracy.rs"]
-mod signal_accuracy;
-// node_bridge_support removed — Playwright/Node replaced by native Rust CDP
-#[path = "repositories/sqlite/migrations.rs"]
-mod sqlite_migrations;
-
-// ── Extracted domain modules ────────────────────────────────────────────────
-// P0-16 (2026-05-23) — `admin_config` deleted, admin visibility now
-// uses a server probe (`admin_check_local`) backed by `/admin/check`.
-mod agentos_artifacts;
-mod alfred_api_client;
-mod analysis_ops;
-mod card_figures;
-mod chat_context;
-mod chat_wizard;
-mod cli;
-mod codex;
-mod command_handlers;
-mod enrichment;
-mod finary;
-mod health;
-mod helpers;
-mod line_memory_view;
-mod line_provenance;
-mod llm;
-mod llm_backend;
-mod llm_models;
-mod llm_parsing;
-mod llm_prompts;
-mod llm_usage;
-mod mcp_progress_relay;
-mod mcp_server;
-mod model_text;
-mod net;
-#[path = "services/macro_briefing.rs"]
-mod macro_briefing;
-#[path = "services/native_mcp_analysis.rs"]
-mod native_mcp_analysis;
-#[path = "services/llm_post_processing.rs"]
-mod llm_post_processing;
-#[path = "services/run_deletion.rs"]
-mod run_deletion;
-mod openai_client;
-mod paths;
-mod report;
-mod run_index;
-mod run_activity;
-mod run_narrator;
-mod run_progress;
-mod run_state;
-mod run_state_cache;
-mod run_stats;
-mod runtime_settings;
-mod siwc;
-mod slot_gate;
-mod storage;
-mod storage_cleanup;
-mod strategy_context;
-mod synthesis_letter;
-mod updater;
-mod user_memory;
 #[cfg(test)]
 mod test_http;
 
@@ -189,17 +103,6 @@ where
     *guard = retained;
     matched
 }
-
-// ── Re-exports for service modules that still use `crate::function_name` ─────
-pub use helpers::{debug_log, now_epoch_ms, now_iso_string, pick_json_fields};
-pub use local_http::request_http_json;
-pub use paths::{resolve_runtime_state_dir, resolve_source_snapshot_store_path};
-pub use run_state::{
-    load_run_by_id as load_run_by_id_direct, patch_run_state_with as patch_run_state_direct_with,
-    set_native_run_stage, update_line_status,
-};
-pub use runtime_settings::integer_direct as runtime_setting_integer_direct;
-pub use storage::write_json_file;
 
 // ── Tauri async command wrappers ────────────────────────────────────────────
 // These must live here because `tauri::generate_handler![]` resolves function
@@ -522,49 +425,6 @@ async fn codex_has_oauth_backup_local() -> Result<serde_json::Value, String> {
 }
 
 // ── Application bootstrap ───────────────────────────────────────────────────
-
-/// Load env vars from `.alfred.local.env` (repo root) if it exists.
-/// Only sets vars that are not already set in the environment.
-fn load_local_env() {
-    // Try repo root (two levels up from src-tauri, or APP_ROOT)
-    let candidates = [
-        std::env::var("APP_ROOT").ok().map(std::path::PathBuf::from),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .and_then(|p| p.parent().map(|d| d.to_path_buf())),
-        std::env::current_dir().ok(),
-        // Common dev layout: apps/desktop-ui/src-tauri -> repo root
-        std::env::current_dir()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .and_then(|p| p.parent().map(|d| d.to_path_buf())),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        let env_path = candidate.join(".alfred.local.env");
-        if env_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&env_path) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    if let Some((key, value)) = trimmed.split_once('=') {
-                        let key = key.trim();
-                        let value = value.trim();
-                        if !key.is_empty() && std::env::var(key).is_err() {
-                            std::env::set_var(key, value);
-                        }
-                    }
-                }
-                helpers::debug_log(&format!("loaded env from {}", env_path.display()));
-            }
-            return;
-        }
-    }
-}
 
 // ── API auth check ──────────────────────────────────────────────────────
 
@@ -1193,7 +1053,7 @@ fn url_decode(s: &str) -> String {
 }
 
 fn run_tauri_app() -> anyhow::Result<()> {
-    load_local_env();
+    bootstrap::load_local_env();
 
     tauri::Builder::default()
         // Deep-link plugin (v0.4.0 P0-15). Registers the `alfred://` URI
@@ -1378,48 +1238,9 @@ fn run_tauri_app() -> anyhow::Result<()> {
 fn main() {
     let args: Vec<String> = env::args().collect();
 
-    // MCP server mode — run as stdio JSON-RPC server for Codex tool calls
-    if args.iter().any(|a| a == "--mcp-server") {
-        let data_dir = args
-            .windows(2)
-            .find(|w| w[0] == "--data-dir")
-            .map(|w| std::path::PathBuf::from(&w[1]))
-            .unwrap_or_else(|| {
-                paths::resolve_runtime_state_dir()
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .to_path_buf()
-            });
-        // Pin the run-session bridge dir for this MCP subprocess to
-        // `<data-dir>/runtime-state` — the SAME absolute path the main
-        // process writes `active-run-session.json` to (the main process
-        // uses `resolve_runtime_state_dir()`, and codex.rs spawns us with
-        // `--data-dir = resolve_runtime_state_dir().parent()`, so
-        // `<data-dir>/runtime-state == resolve_runtime_state_dir()` for the
-        // canonical layout). Without this, the subprocess's in-memory
-        // ACTIVE_RUN_SESSION slot is never set, `apply_auth` omits
-        // `X-Run-Session`, and every codex `persist_*` write 401s and is
-        // silently swallowed (the bug this fixes). The MCP tool handlers
-        // already key every other `runtime-state/<run_id>_*` file off this
-        // same `<data-dir>/runtime-state` join.
-        alfred_api_client::set_mcp_runtime_state_dir(data_dir.join("runtime-state"));
-        let tool_filter: Option<Vec<String>> = args
-            .windows(2)
-            .find(|w| w[0] == "--tools")
-            .map(|w| w[1].split(',').map(|s| s.trim().to_string()).collect());
-        let server_result = if let Some(filter) = tool_filter {
-            mcp_server::run_stdio_server_filtered(data_dir, filter)
-        } else {
-            mcp_server::run_stdio_server(data_dir)
-        };
-        if let Err(error) = server_result {
-            eprintln!("mcp_server_failed:{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    let result = if cli::should_run_cli(&args) {
+    let result = if bootstrap::is_mcp_server(&args) {
+        bootstrap::run_mcp_server(&args)
+    } else if cli::should_run_cli(&args) {
         cli::run(&args)
     } else {
         run_tauri_app()

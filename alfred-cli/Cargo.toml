@@ -3,6 +3,15 @@ name = "alfred-cli"
 version = "0.5.4"
 edition = "2021"
 
+# The binary compiles the desktop's own modules, whose unit tests run in
+# `src-tauri`. The CLI's tests drive the built binary (`tests/`).
+[[bin]]
+name = "alfred-cli"
+path = "src/main.rs"
+test = false
+
+# Same specifications as `src-tauri/Cargo.toml`, minus Tauri (checked by
+# `test/cli-crate-contract.test.js`).
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -12,3 +21,10 @@ ureq = { version = "2", features = ["json", "tls"] }
 tungstenite = "0.24"
 regex = "1"
 machine-uid = "0.6"
+ring = "0.17"
+base64 = "0.22"
+url = "2"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
+
+[dev-dependencies]
+tempfile = "3"

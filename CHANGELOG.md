@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The command-line version (`alfred-cli`) builds again.** It had not compiled since v0.4.17. It now takes its modules from the same list as the desktop app, so the two can no longer drift apart. `--help` lists its commands.
+- **Shared-data writes of an analysis started from the command line.** With a custom data folder, they could be sent without their run session and refused by the server.
+- **`scripts/bump-version.sh` stops, with the compiler error, when the desktop app or the CLI does not compile.** It used to hide the error and carry on.
+
 ## v0.5.4 (2026-12-31)
 
 **Required update.** Correct euro amounts for foreign-currency shares and cash, a synthesis written like a letter from your adviser, and an Alfred who can answer from your portfolio.

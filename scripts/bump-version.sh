@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # bump-version.sh — Single source of truth for version bumping.
-# Usage: ./scripts/bump-version.sh 0.2.6
+# Usage: ./scripts/bump-version.sh 0.2.6 [--manifests-only]
+#
+# Both crates (desktop, CLI) must compile first: otherwise the compiler error
+# is printed and no version is changed. `--manifests-only` edits the version
+# fields and nothing else; the release workflows use it
+# (sync-version-from-tag.sh) because they compile the app right after.
 #
 # Updates version in all 6 manifest files + README download links.
 # Source of truth: the version argument. No file is "primary".
@@ -9,8 +14,11 @@
 
 set -euo pipefail
 
-if [ $# -ne 1 ]; then
-  echo "Usage: $0 <new-version>"
+MANIFESTS_ONLY=false
+if [ $# -eq 2 ] && [ "$2" = "--manifests-only" ]; then
+  MANIFESTS_ONLY=true
+elif [ $# -ne 1 ]; then
+  echo "Usage: $0 <new-version> [--manifests-only]"
   echo "Example: $0 0.2.6"
   exit 1
 fi
@@ -48,6 +56,16 @@ if [ "$OLD" = "$NEW" ]; then
   exit 0
 fi
 
+if [ "$MANIFESTS_ONLY" = false ]; then
+  for crate in src-tauri alfred-cli; do
+    echo "Checking that $crate compiles..."
+    if ! (cd "$DIR/$crate" && cargo check --quiet); then
+      echo "Error: $crate does not compile (see above). Version left at $OLD." >&2
+      exit 1
+    fi
+  done
+fi
+
 echo "Bumping $OLD → $NEW"
 
 # 1. package.json
@@ -74,10 +92,14 @@ sed_in_place "0,/^version = \"[^\"]*\"/{s/^version = \"[^\"]*\"/version = \"$NEW
 # `[0-9]\{1,\}` is portable BRE (works under both GNU and BSD sed).
 sed_in_place "/alfred\/release\//s/v[0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}/v$NEW/g" "$DIR/README.md"
 
-# 8. Rebuild Cargo.lock files
-echo "Rebuilding Cargo.lock files..."
-(cd "$DIR/src-tauri" && cargo check --quiet 2>/dev/null) || true
-(cd "$DIR/alfred-cli" && cargo check --quiet 2>/dev/null) || true
+# 8. Cargo.lock files: only the crates' own version moves. `--offline` is safe,
+# the checks above have fetched every dependency.
+if [ "$MANIFESTS_ONLY" = false ]; then
+  echo "Updating Cargo.lock files..."
+  for crate in src-tauri alfred-cli; do
+    (cd "$DIR/$crate" && cargo update --workspace --offline --quiet)
+  done
+fi
 
 # Verify
 echo ""

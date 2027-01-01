@@ -26,6 +26,6 @@ fi
 NEW="${TAG#v}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
-"$DIR/scripts/bump-version.sh" "$NEW"
+"$DIR/scripts/bump-version.sh" "$NEW" --manifests-only
 
 echo "Synchronized versions from tag $TAG"
